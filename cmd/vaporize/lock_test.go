@@ -596,6 +596,59 @@ func TestPinOutputDir_AcceptsUnswappedParent(t *testing.T) {
 	_ = root.Close()
 }
 
+// The identity check is never skipped. When the parent was absent while the
+// output was resolved there is no captured identity to validate against, so a
+// directory that appeared under the same path since is refused rather than
+// pinned and published into.
+func TestPinOutputDir_RefusesParentWithoutCapturedIdentity(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	options := &lockOptions{output: filepath.Join(parent, "image.lock.yaml")}
+	root, err := options.pinOutputDir(parent, nil)
+	if err == nil {
+		_ = root.Close()
+		t.Fatal("pin accepted a parent with no captured identity")
+	}
+	if !strings.Contains(err.Error(), "no captured identity") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("pin touched the directory: %v", entries)
+	}
+}
+
+// The output is resolved exactly once, in resolve, and that resolved path is
+// what the spec guard, the alias check and the pinned publication all use — a
+// symlinked spelling of the output is never re-resolved later against a
+// changed symlink.
+func TestResolve_PinsOutputToOneResolvedPath(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	specPath := filepath.Join(dir, "image.yaml")
+	options := &lockOptions{specPath: specPath, cacheDir: filepath.Join(dir, "cache"),
+		output: filepath.Join(alias, "custom.lock.yaml")}
+	if err := options.resolve(nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dir, "custom.lock.yaml"); options.output != want {
+		t.Fatalf("output = %q, want the single resolved path %q", options.output, want)
+	}
+	refused := &lockOptions{specPath: specPath, cacheDir: filepath.Join(dir, "cache"),
+		output: filepath.Join(alias, "image.yaml")}
+	err := refused.resolve(nil)
+	if err == nil || !strings.Contains(err.Error(), "a lock cannot replace its input") {
+		t.Fatalf("aliased spec output: err=%v, want the spec refusal", err)
+	}
+}
+
 func TestRun_InspectMissingLock(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer

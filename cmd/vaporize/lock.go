@@ -91,7 +91,11 @@ func (options *lockOptions) resolve(args []string) error {
 	if options.output == "" {
 		options.output = defaultLockPath(options.specPath)
 	}
-	if resolvePath(options.output) == resolvePath(options.specPath) {
+	// Resolve the output once, here, and keep the resolved path: the spec guard,
+	// the input-alias check and the pinned publication must all see the same
+	// location, so the output is never re-resolved against a changed symlink.
+	options.output = resolvePath(options.output)
+	if options.output == resolvePath(options.specPath) {
 		return fmt.Errorf("output %q is the spec path; a lock cannot replace its input", options.output)
 	}
 	if options.cacheDir == "" {
@@ -137,8 +141,9 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	if aliasErr := options.refuseInputOutput(loaded); aliasErr != nil {
 		return aliasErr
 	}
-	// Pin the validated parent directory and publish through the same pin, so a
-	// directory swapped during the run cannot redirect the lock elsewhere.
+	// Pin the directory the alias check validated and publish through the same
+	// pin, so a directory swapped during the run cannot redirect the lock
+	// elsewhere.
 	lockRoot, err := options.pinOutputDir(parent, checked)
 	if err != nil {
 		return err
@@ -178,14 +183,13 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	return options.finish(cmd, reporter, assembled, lockRoot)
 }
 
-// loadSpecWithOutput loads the spec and resolves the output path once, capturing
-// the identity of the output's parent directory. The preflight guard validates
-// paths against this resolution and the pin must land on this same directory, so
-// a symlinked component or a parent swapped after the checks cannot make
-// validation and publication diverge. A parent that does not exist yet is left
-// uncaptured: the guard still runs, and the pin fails on it later.
+// loadSpecWithOutput loads the spec and captures the identity of the output's
+// parent directory. The output was resolved once in resolve, so the spec guard,
+// the alias check and the pin all see the same path and are never re-resolved
+// against a changed symlink. A parent that does not exist yet is left uncaptured:
+// the alias guard still runs on the resolved path, and the pin refuses on it
+// later because there is no identity to validate against.
 func (options *lockOptions) loadSpecWithOutput() (*spec.Spec, string, os.FileInfo, error) {
-	options.output = resolvePath(options.output)
 	parent := filepath.Dir(options.output)
 	checked, statErr := os.Stat(parent)
 	if statErr != nil && !os.IsNotExist(statErr) {
@@ -202,10 +206,13 @@ func (options *lockOptions) loadSpecWithOutput() (*spec.Spec, string, os.FileInf
 // refuses when the open did not land on checked, the directory the preflight
 // checks saw, or when the path no longer names the pinned directory. Both halves
 // are needed: a parent replaced between the checks and the open still resolves
-// through the path, so only the comparison against checked catches it. A nil
-// checked means the parent did not exist when the output was resolved; the pin
-// fails on that case by itself.
+// through the path, so only the comparison against checked catches it. The
+// identity check is never skipped: without a captured checked there is nothing
+// to validate the pin against, so the pin is refused rather than trusted.
 func (options *lockOptions) pinOutputDir(parent string, checked os.FileInfo) (*os.Root, error) {
+	if checked == nil {
+		return nil, fmt.Errorf("output directory %q has no captured identity; refusing to lock", parent)
+	}
 	lockRoot, err := lock.PinLockDir(parent)
 	if err != nil {
 		return nil, err
@@ -215,13 +222,10 @@ func (options *lockOptions) pinOutputDir(parent string, checked os.FileInfo) (*o
 		_ = lockRoot.Close()
 		return nil, err
 	}
-	checkedRoot := true
-	if checked != nil {
-		checkedRoot, err = lock.PinnedToFile(lockRoot, checked)
-		if err != nil {
-			_ = lockRoot.Close()
-			return nil, err
-		}
+	checkedRoot, err := lock.PinnedToFile(lockRoot, checked)
+	if err != nil {
+		_ = lockRoot.Close()
+		return nil, err
 	}
 	if !pinned || !checkedRoot {
 		_ = lockRoot.Close()
@@ -352,8 +356,9 @@ func streamAcquired(reporter *ui.Reporter) func(acquire.Acquired, int64) {
 // lock snapshots, so no declared input is exempt — not even a catalogue rooted at the
 // specification directory itself.
 func (options *lockOptions) refuseInputOutput(specification *spec.Spec) error {
-	// options.output was already resolved once in execute and its parent is pinned;
-	// resolving again here could validate a different location than the one published.
+	// options.output was resolved once in resolve and publication is pinned to
+	// that same path afterwards; resolving again here could validate a different
+	// location than the one published.
 	output := options.output
 	specDir := resolvePath(filepath.Dir(options.specPath))
 	for _, declared := range snapshot.LocalPaths(specification) {
