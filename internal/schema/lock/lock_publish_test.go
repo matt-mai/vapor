@@ -228,6 +228,70 @@ func TestPublishLockfileIn_PinnedRootSurvivesParentSwap(t *testing.T) {
 	assertOnlyLockFile(t, moved, "image.lock.yaml")
 }
 
+// PinnedToFile must distinguish the directory a check captured from a replacement
+// swapped in before the pin: the path still resolves to the replacement, so
+// PinnedTo alone reports it as pinned while PinnedToFile reports false.
+func TestPinnedToFile_DetectsReplacementBeforePin(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	original := filepath.Join(parent, "original")
+	moved := filepath.Join(parent, "moved")
+	target := filepath.Join(parent, "target")
+	if err := os.Mkdir(original, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	checked, err := os.Stat(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := PinLockDir(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := PinnedToFile(root, checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !same {
+		t.Fatal("unchanged directory not reported as the checked one")
+	}
+	_ = root.Close()
+
+	// Replace the checked directory before pinning: move it away and re-point its
+	// path at a different directory.
+	if err = os.Rename(original, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(target, original); err != nil {
+		t.Fatal(err)
+	}
+	root, err = PinLockDir(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	same, err = PinnedToFile(root, checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same {
+		t.Fatal("replacement directory reported as the checked one")
+	}
+	// The path still resolves to the pinned replacement, which is exactly why the
+	// identity comparison is needed on top of PinnedTo.
+	pinned, err := PinnedTo(root, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pinned {
+		t.Fatal("path should still resolve to the pinned replacement")
+	}
+}
+
 func TestPinLockDir_MissingDirectoryFails(t *testing.T) {
 	t.Parallel()
 	missing := filepath.Join(t.TempDir(), "missing")

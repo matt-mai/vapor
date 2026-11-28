@@ -130,10 +130,7 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	if err != nil {
 		return err
 	}
-	// Resolve the output once: the preflight guard and the final rename must act
-	// on the same directory, so a symlinked component cannot make them diverge.
-	options.output = resolvePath(options.output)
-	loaded, err := spec.LoadSpec(options.specPath)
+	loaded, parent, checked, err := options.loadSpecWithOutput()
 	if err != nil {
 		return err
 	}
@@ -142,7 +139,7 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	}
 	// Pin the validated parent directory and publish through the same pin, so a
 	// directory swapped during the run cannot redirect the lock elsewhere.
-	lockRoot, err := options.pinOutputDir()
+	lockRoot, err := options.pinOutputDir(parent, checked)
 	if err != nil {
 		return err
 	}
@@ -181,22 +178,54 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	return options.finish(cmd, reporter, assembled, lockRoot)
 }
 
+// loadSpecWithOutput loads the spec and resolves the output path once, capturing
+// the identity of the output's parent directory. The preflight guard validates
+// paths against this resolution and the pin must land on this same directory, so
+// a symlinked component or a parent swapped after the checks cannot make
+// validation and publication diverge. A parent that does not exist yet is left
+// uncaptured: the guard still runs, and the pin fails on it later.
+func (options *lockOptions) loadSpecWithOutput() (*spec.Spec, string, os.FileInfo, error) {
+	options.output = resolvePath(options.output)
+	parent := filepath.Dir(options.output)
+	checked, statErr := os.Stat(parent)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return nil, "", nil, fmt.Errorf("stat lock output directory: %w", statErr)
+	}
+	loaded, err := spec.LoadSpec(options.specPath)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return loaded, parent, checked, nil
+}
+
 // pinOutputDir opens the resolved output's parent directory as a pinned root and
-// refuses when that path no longer names the pinned directory, so validation and
-// publication cannot be split across two different locations.
-func (options *lockOptions) pinOutputDir() (*os.Root, error) {
-	lockRoot, err := lock.PinLockDir(filepath.Dir(options.output))
+// refuses when the open did not land on checked, the directory the preflight
+// checks saw, or when the path no longer names the pinned directory. Both halves
+// are needed: a parent replaced between the checks and the open still resolves
+// through the path, so only the comparison against checked catches it. A nil
+// checked means the parent did not exist when the output was resolved; the pin
+// fails on that case by itself.
+func (options *lockOptions) pinOutputDir(parent string, checked os.FileInfo) (*os.Root, error) {
+	lockRoot, err := lock.PinLockDir(parent)
 	if err != nil {
 		return nil, err
 	}
-	pinned, err := lock.PinnedTo(lockRoot, filepath.Dir(options.output))
+	pinned, err := lock.PinnedTo(lockRoot, parent)
 	if err != nil {
 		_ = lockRoot.Close()
 		return nil, err
 	}
-	if !pinned {
+	checkedRoot := true
+	if checked != nil {
+		checkedRoot, err = lock.PinnedToFile(lockRoot, checked)
+		if err != nil {
+			_ = lockRoot.Close()
+			return nil, err
+		}
+	}
+	if !pinned || !checkedRoot {
 		_ = lockRoot.Close()
-		return nil, fmt.Errorf("output directory %q changed while pinning; refusing to lock", filepath.Dir(options.output))
+		return nil, fmt.Errorf("output directory %q changed while pinning; refusing to lock", parent)
 	}
 	return lockRoot, nil
 }

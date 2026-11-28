@@ -534,6 +534,68 @@ platforms: [linux/amd64]
 	}
 }
 
+// The preflight guard validates the directory the resolved output names at check
+// time. A parent replaced after that check but before the pin still resolves
+// through the same path — PinnedTo alone would confirm the replacement — so the
+// pin must also land on the directory the checks saw.
+func TestPinOutputDir_RefusesParentSwappedBeforePin(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	original := filepath.Join(parent, "original")
+	moved := filepath.Join(parent, "moved")
+	target := filepath.Join(parent, "target")
+	if err := os.Mkdir(original, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	options := &lockOptions{output: filepath.Join(original, "image.lock.yaml")}
+	checked, err := os.Stat(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace the checked directory before the pin: move it away and re-point its
+	// path at a different directory.
+	if err = os.Rename(original, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(target, original); err != nil {
+		t.Fatal(err)
+	}
+	root, err := options.pinOutputDir(original, checked)
+	if err == nil {
+		_ = root.Close()
+		t.Fatal("pin accepted a parent swapped after the checks")
+	}
+	if !strings.Contains(err.Error(), "changed while pinning") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("pin touched the swapped-in directory: %v", entries)
+	}
+}
+
+// Without a swap the pin lands on the checked directory and stays usable.
+func TestPinOutputDir_AcceptsUnswappedParent(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	checked, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := &lockOptions{output: filepath.Join(dir, "image.lock.yaml")}
+	root, err := options.pinOutputDir(dir, checked)
+	if err != nil {
+		t.Fatalf("pin refused an unchanged parent: %v", err)
+	}
+	_ = root.Close()
+}
+
 func TestRun_InspectMissingLock(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer

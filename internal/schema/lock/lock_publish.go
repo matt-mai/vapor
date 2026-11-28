@@ -56,6 +56,18 @@ func PinnedTo(root *os.Root, dir string) (bool, error) {
 	return os.SameFile(pinned, current), nil
 }
 
+// PinnedToFile reports whether root was opened on the same directory that info
+// describes. A directory replaced after info was captured but before the pin is
+// reported as false even when the path still resolves to the replacement, so a
+// caller that validated one directory cannot publish into its replacement.
+func PinnedToFile(root *os.Root, info os.FileInfo) (bool, error) {
+	pinned, err := root.Stat(".")
+	if err != nil {
+		return false, fmt.Errorf("stat pinned lock output directory: %w", err)
+	}
+	return os.SameFile(pinned, info), nil
+}
+
 // PublishLockfile writes the canonical YAML encoding to path. It does not verify
 // the lock against a spec; callers must do that first.
 //
