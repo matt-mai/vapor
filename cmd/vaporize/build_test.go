@@ -745,6 +745,128 @@ func TestAttestationImageDirIsUnambiguous(t *testing.T) {
 	}
 }
 
+// TestAttestationImageDirFitsTheNameLimit checks that an image name too long for one
+// directory cell still gets a directory: the encoding keeps a readable prefix and the
+// digest of the full name, stays within the file system's name limit, and never lands
+// on the directory of a short name or of another long name.
+func TestAttestationImageDirFitsTheNameLimit(t *testing.T) {
+	t.Parallel()
+	// Valid as a repository (under 255 characters), but its encoding triples every
+	// separator and exceeds the file system's name limit.
+	long := "example.invalid/" + strings.Repeat("a/", 100) + "a"
+	dir := attestationImageDir(long)
+	if len(dir) > 255 {
+		t.Fatalf("directory name is %d bytes, want at most 255", len(dir))
+	}
+	if strings.ContainsAny(dir, `/\\`) || dir == "." || dir == ".." {
+		t.Fatalf("long name becomes the unsafe directory %q", dir)
+	}
+	if !strings.HasPrefix(dir, "example.invalid%2F") {
+		t.Fatalf("long name loses its readable prefix: %q", dir)
+	}
+	if dir != attestationImageDir(long) {
+		t.Fatalf("directory name of a long name is not deterministic")
+	}
+	other := "example.invalid/" + strings.Repeat("a/", 99) + "b/a"
+	if attestationImageDir(other) == dir {
+		t.Fatalf("two long names share the directory %q", dir)
+	}
+	// The digest form carries '=', which no encoded short name can hold.
+	short := attestationImageDir("example.invalid/built")
+	if !strings.Contains(dir, "=") || strings.Contains(short, "=") || short == dir {
+		t.Fatalf("long-name directory %q can collide with short-name directory %q", dir, short)
+	}
+}
+
+// TestRun_BuildRefusesASymlinkedImageDirectory checks that a symlink planted at the
+// image's own directory is refused instead of followed: the build fails, and neither
+// a write nor the retirement of stale statements reaches the link's target.
+func TestRun_BuildRefusesASymlinkedImageDirectory(t *testing.T) {
+	t.Parallel()
+	fixture := newBuildFixture(t)
+	var stdout, stderr bytes.Buffer
+	if code := run(fixture.args("lock"), &stdout, &stderr); code != 0 {
+		t.Fatalf("lock code=%d stderr=%q", code, stderr.String())
+	}
+	attestationsDir := filepath.Join(fixture.dir, "out", "attestations")
+	stdout.Reset()
+	stderr.Reset()
+	args := append(fixture.args("build"), "--oci-dir", filepath.Join(fixture.dir, "out", "first"),
+		"--attestations-dir", attestationsDir)
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
+	}
+	dir := filepath.Join(attestationsDir, "example.invalid%2Fbuilt")
+	// A foreign directory holding a statement this build could have written, so a
+	// followed symlink would both write into it and retire from it.
+	foreign := t.TempDir()
+	stale := filepath.Join(foreign, "linux-amd64-vex.json")
+	if err := os.WriteFile(stale, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(foreign, dir); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	args = append(fixture.args("build"), "--oci-dir", filepath.Join(fixture.dir, "out", "second"),
+		"--attestations-dir", attestationsDir)
+	if code := run(args, &stdout, &stderr); code == 0 {
+		t.Fatalf("build through a symlinked image directory succeeded: stdout=%q", stdout.String())
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the planted symlink was replaced: mode=%v err=%v", info.Mode(), err)
+	}
+	if body, readErr := os.ReadFile(stale); readErr != nil || string(body) != "{}" {
+		t.Fatalf("the link target's statement was touched: body=%q err=%v", body, readErr)
+	}
+	entries, err := os.ReadDir(foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("the link target holds %d entries, want only the stale statement", len(entries))
+	}
+}
+
+// TestRun_BuildWritesALongImageName checks that an image name whose encoding exceeds
+// the file system's name limit still gets its statements written, into the digest
+// named directory that stands in for it.
+func TestRun_BuildWritesALongImageName(t *testing.T) {
+	t.Parallel()
+	fixture := newBuildFixture(t)
+	long := "example.invalid/" + strings.Repeat("a/", 100) + "a"
+	rewriteImage(t, fixture.specPath, long)
+	var stdout, stderr bytes.Buffer
+	if code := run(fixture.args("lock"), &stdout, &stderr); code != 0 {
+		t.Fatalf("lock code=%d stderr=%q", code, stderr.String())
+	}
+	attestationsDir := filepath.Join(fixture.dir, "out", "attestations")
+	stdout.Reset()
+	stderr.Reset()
+	args := append(fixture.args("build"), "--oci-dir", filepath.Join(fixture.dir, "out", "oci"),
+		"--attestations-dir", attestationsDir)
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
+	}
+	dir := filepath.Join(attestationsDir, attestationImageDir(long))
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("attestations directory for the long name: info=%v err=%v", info, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatalf("no statements written for the long image name into %q", dir)
+	}
+}
+
 // TestRun_BuildKeepsAnotherImagesStatements is the shared-directory case. Two images
 // are built into one attestations directory, one of them named as an extension of the
 // other, and neither build removes or replaces a file of the other.

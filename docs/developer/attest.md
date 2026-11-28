@@ -227,13 +227,18 @@ the directory carries the document they wrap, because a file is read by a scanne
   SPDX document, the SLSA predicate or the OpenVEX document, without the in-toto
   wrapper — with `0o600` files in a `0o750` directory. The image part of the name is
   percent-encoded, so `/` and `:` become `%2F` and `%3A` and two images that differ
-  never share a directory. A build retires the files it could have written in its own
+  never share a directory. A name whose encoding exceeds the file system's name limit
+  keeps a readable prefix plus the digest of the full name, so it still gets exactly
+  one directory. A build retires the files it could have written in its own
   directory and nothing else, so images building into one directory leave each other
   alone. `--sign-key` does not change
   these files: a signature covers the attachment, and wrapping a document a scanner
   reads would defeat the purpose of the plain output. A file is written beside its
   destination and renamed into place, so a rerun replaces the previous document instead
   of truncating it, and a symlink at the destination is replaced rather than followed.
+  Everything happens inside a root confined to the attestations directory, and a
+  symlink at the image's own directory is refused, so neither a write nor a removal can
+  be redirected into a directory the build does not own.
 - **`--oci-dir`** writes each statement as a blob and lists its manifest as an extra
   descriptor in `index.json`. The build index blob is unchanged. The loadable archive
   from `--tarball` does not include statements.

@@ -83,6 +83,8 @@ grype sbom:out/attestations/example.invalid%2Fapp/linux-amd64-spdx.json
 
 Each image gets its own directory, named after the image with `/` and `:` written as
 `%2F` and `%3A`, so images that build into one directory never touch each other's files.
+A name too long for a directory entry is shortened with a digest suffix, and a symlink
+planted at an image's directory is refused rather than followed.
 
 A scanner reads these files directly. The copies inside the image are wrapped in a
 statement that names the image digest, which is what a verifier needs and what a

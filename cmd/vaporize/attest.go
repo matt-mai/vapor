@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -221,32 +224,64 @@ var attestationKinds = []string{kindSPDX, kindProvenance, kindVEX}
 //
 // Every image writes into its own directory, and one the build reused is cleaned of the
 // statements this build did not write: a claim this build withdrew would otherwise stay
-// behind and be read beside the new statements as if it still held.
+// behind and be read beside the new statements as if it still held. Everything happens
+// through a root confined to the attestations directory, and a symlink at the image's
+// own directory is refused, so neither a write nor a removal can be redirected into a
+// directory the build does not own.
 func (options *buildOptions) writeAttestations(rendered []platformStatement) error {
 	if options.attestationsDir == "" {
 		return nil
 	}
-	dir := filepath.Join(options.attestationsDir, attestationImageDir(options.spec.Image))
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(options.attestationsDir, 0o750); err != nil {
 		return fmt.Errorf("create attestations directory: %w", err)
+	}
+	root, err := os.OpenRoot(options.attestationsDir)
+	if err != nil {
+		return fmt.Errorf("open attestations directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	dir := attestationImageDir(options.spec.Image)
+	if err := ensureImageDir(root, dir); err != nil {
+		return err
 	}
 	written := make(map[string]bool, len(rendered))
 	for position := range rendered {
 		entry := &rendered[position]
 		name := attestationFileName(entry.platform, entry.statement.kind)
 		written[name] = true
-		if err := writeFileAtomic(filepath.Join(dir, name), entry.statement.document); err != nil {
+		if err := writeAtomic(root, dir, name, entry.statement.document); err != nil {
 			return fmt.Errorf("write attestation %s: %w", name, err)
 		}
 	}
-	return retireAttestations(dir, written)
+	return retireAttestations(root, dir, written)
+}
+
+// ensureImageDir creates the image's own directory inside root, or accepts the plain
+// directory already there. A symlink at that name is refused: following it would
+// redirect the build's writes and retirement into a directory it does not own.
+func ensureImageDir(root *os.Root, name string) error {
+	err := root.Mkdir(name, 0o750)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("create attestations directory: %w", err)
+	}
+	info, statErr := root.Lstat(name)
+	if statErr != nil {
+		return fmt.Errorf("inspect attestations directory: %w", statErr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("attestations directory %s is not a plain directory", name)
+	}
+	return nil
 }
 
 // retireAttestations removes the statements of one image that this build did not write.
 // The directory holds that image's files alone, and only a name its build could have
 // produced is removed, so a file a scan or a person left there keeps its own name.
-func retireAttestations(dir string, written map[string]bool) error {
-	entries, err := os.ReadDir(dir)
+func retireAttestations(root *os.Root, dir string, written map[string]bool) error {
+	entries, err := fs.ReadDir(root.FS(), dir)
 	if err != nil {
 		return fmt.Errorf("read attestations directory: %w", err)
 	}
@@ -255,19 +290,32 @@ func retireAttestations(dir string, written map[string]bool) error {
 		if written[name] || entry.IsDir() || !couldHaveWritten(name) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+		if err := root.Remove(filepath.Join(dir, name)); err != nil {
 			return fmt.Errorf("remove retired attestation %s: %w", name, err)
 		}
 	}
 	return nil
 }
 
+// maxImageDirName is the longest name a file system accepts for one directory cell
+// (NAME_MAX), so an image's directory is never rejected as too long.
+const maxImageDirName = 255
+
 // attestationImageDir is the directory one image's statements are written to. The
 // separators of an image name, and the escape character itself, are percent-encoded,
 // so two images that differ never share a directory: without the escape, 'reg/a-b' and
-// 'reg/a/b' would both become 'reg-a-b'.
+// 'reg/a/b' would both become 'reg-a-b'. A name whose encoding exceeds the file
+// system's name limit keeps a readable prefix and the digest of the full name; '='
+// cannot occur in an encoded name, so a long name never shares a directory with a
+// short one.
 func attestationImageDir(name string) string {
-	return strings.NewReplacer("%", "%25", "/", "%2F", ":", "%3A").Replace(name)
+	encoded := strings.NewReplacer("%", "%25", "/", "%2F", ":", "%3A").Replace(name)
+	if len(encoded) <= maxImageDirName {
+		return encoded
+	}
+	digest := sha256.Sum256([]byte(name))
+	encodedDigest := hex.EncodeToString(digest[:])
+	return encoded[:maxImageDirName-len(encodedDigest)-1] + "=" + encodedDigest
 }
 
 // couldHaveWritten reports whether a name is one this image's build produces. The set is

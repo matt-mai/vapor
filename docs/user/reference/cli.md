@@ -171,7 +171,9 @@ statements, which wrap those documents. A loadable `--tarball` contains the imag
 not the statements. `--attestations-dir` writes the documents themselves, without the
 wrapper, as plain JSON files in a directory per image: `example.org/app` on
 `linux/amd64` becomes `<dir>/example.org%2Fapp/linux-amd64-spdx.json`. The `/` and `:`
-of the image name are percent-encoded, so two images never share a directory.
+of the image name are percent-encoded, so two images never share a directory; a name
+too long for a directory entry is shortened with a digest suffix, and a symlink at an
+image's directory is refused rather than followed.
 
 By default, `--push` uploads the image and statements by digest before it writes any
 tags. If the registry does not support the Referrers API, the command fails without
