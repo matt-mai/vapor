@@ -379,6 +379,85 @@ func TestAcquireIndexStopsTheFallbackOnCancellation(t *testing.T) {
 	}
 }
 
+// TestAcquireIndexRefusesAnAlreadyCanceledContext covers the check before acquisition:
+// a run that is over before it starts neither fetches nor reads the cache.
+func TestAcquireIndexRefusesAnAlreadyCanceledContext(t *testing.T) {
+	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fetcher := &recordingFetcher{data: map[string][]byte{}}
+	for _, path := range index.AcquirePaths {
+		fetcher.data[path] = compressed
+	}
+	data, err := deb.AcquireIndex(ctx, fetcher, store, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if data != nil {
+		t.Fatalf("data = %q, want none", data)
+	}
+	if len(fetcher.calls) != 0 {
+		t.Fatalf("fetch calls = %v, want none", fetcher.calls)
+	}
+}
+
+// TestAcquireIndexCacheHitAfterCancellationReturnsNoBytes covers the check before a
+// cache hit is returned: the cached blob decodes cleanly, but the run ended while it
+// was read, so the bytes are not handed back for parsing.
+func TestAcquireIndexCacheHitAfterCancellationReturnsNoBytes(t *testing.T) {
+	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
+	fetcher := &recordingFetcher{data: map[string][]byte{index.AcquirePaths[0]: compressed}}
+	if _, err := deb.AcquireIndex(context.Background(), fetcher, store, &index); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	canceling := &cancelOnOpenStore{IndexStore: store, cancel: cancel}
+	fetcher.calls = nil
+	data, err := deb.AcquireIndex(ctx, fetcher, canceling, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if data != nil {
+		t.Fatalf("data = %q, want none", data)
+	}
+	if len(fetcher.calls) != 0 {
+		t.Fatalf("fetch calls = %v, want none", fetcher.calls)
+	}
+}
+
+// TestAcquireIndexSuccessfulFetchAfterCancellationReturnsNoBytes covers the check
+// before fetched bytes are returned: the fetcher answers with valid, verified bytes
+// after the run was canceled, and those bytes must not reach the caller.
+func TestAcquireIndexSuccessfulFetchAfterCancellationReturnsNoBytes(t *testing.T) {
+	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fetcher := fetchFunc(func(context.Context, string) (io.ReadCloser, error) {
+		cancel()
+		return io.NopCloser(bytes.NewReader(compressed)), nil
+	})
+	data, err := deb.AcquireIndex(ctx, fetcher, store, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if data != nil {
+		t.Fatalf("data = %q, want none", data)
+	}
+}
+
+// cancelOnOpenStore cancels the context the first time the cache is opened, so the
+// cache-hit path in AcquireIndex runs to completion after the run ended.
+type cancelOnOpenStore struct {
+	deb.IndexStore
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnOpenStore) Open(digest string, size int64) (io.ReadCloser, error) {
+	s.cancel()
+	return s.IndexStore.Open(digest, size)
+}
+
 // TestAcquireIndexKeepsTheCancellationWhenTheLastPathFailedForItsOwnReason covers
 // the gap the fetch-side join cannot reach: the context ends while a path is being
 // verified, so the path's own failure is what the loop holds. The cancellation must

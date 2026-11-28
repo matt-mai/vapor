@@ -33,6 +33,9 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 	if ctx == nil {
 		return nil, errors.New("index acquisition context is nil")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if fetcher == nil || store == nil {
 		return nil, errors.New("index acquisition requires a fetcher and store")
 	}
@@ -40,13 +43,41 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 		return nil, errors.New("index size is outside the acquisition bound")
 	}
 	digest := strings.ToLower(index.SHA256)
-	if data, ok := readCachedIndex(store, index, digest); ok {
+	data, ok, err := cachedIndex(ctx, store, index, digest)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
 		return data, nil
 	}
+	return acquireIndexFallback(ctx, fetcher, store, index, digest)
+}
+
+// cachedIndex reads the verified cache, but a run that ended while the blob was
+// read does not get its bytes back: the caller must not parse them.
+func cachedIndex(ctx context.Context, store IndexStore, index *Index, digest string) ([]byte, bool, error) {
+	data, ok := readCachedIndex(store, index, digest)
+	if !ok {
+		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
+// acquireIndexFallback tries each acquisition path in order. A path that verifies
+// while the run was canceled still fails the acquisition: a fetcher can return
+// bytes after cancellation, and the caller must not parse them.
+func acquireIndexFallback(ctx context.Context, fetcher IndexFetcher, store IndexStore,
+	index *Index, digest string) ([]byte, error) {
 	var failures []error
 	for _, path := range index.AcquirePaths {
 		data, err := acquireIndexPath(ctx, fetcher, store, index, digest, path)
 		if err == nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			return data, nil
 		}
 		failures = append(failures, err)

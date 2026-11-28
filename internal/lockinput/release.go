@@ -110,6 +110,11 @@ func acquireIndexes(ctx context.Context, request *Request, state *repository, re
 		if err != nil {
 			return err
 		}
+		// Acquisition can succeed with a context that ended during it; the bytes
+		// are verified but belong to a run that is over, so they are not parsed.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		// Each stanza is charged and retained as it is decoded, so a set of indexes
 		// is refused at the aggregate cap instead of after every index was retained.
 		err = deb.ScanPackages(data, &index, state.record.Suite, func(pkg deb.Package) error {
