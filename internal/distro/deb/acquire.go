@@ -66,16 +66,19 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 }
 
 // cachedIndex reads the verified cache, but a run that ended does not get its
-// bytes back: the cancellation is checked before the blob is read and verified,
-// and again after, for a run that ended while it was read. Either way the caller
-// must not parse the bytes. A blob that Open proved but that fails the signed
-// check comes back as warmErr — not a hit, but a reason a failed fallback can
-// name instead of dropping it.
+// bytes back: the cancellation is checked before the blob is read, again between
+// the read and the signed verification, and once more after, for a run that ended
+// while it was verified. Either way the caller must not parse the bytes. A blob
+// that Open proved but that fails the signed check comes back as warmErr — not a
+// hit, but a reason a failed fallback can name instead of dropping it.
 func cachedIndex(ctx context.Context, store IndexStore, index *Index, digest string) (data []byte, ok bool, warmErr, err error) {
-	if err := ctx.Err(); err != nil {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, false, nil, ctxErr
+	}
+	data, ok, warmErr, err = readCachedIndex(ctx, store, index, digest)
+	if err != nil {
 		return nil, false, nil, err
 	}
-	data, ok, warmErr = readCachedIndex(store, index, digest)
 	if !ok {
 		return nil, false, warmErr, nil
 	}
@@ -139,6 +142,11 @@ func acquireIndexPath(ctx context.Context, fetcher IndexFetcher, store IndexStor
 	if err != nil {
 		return nil, fmt.Errorf("verify %q: %w", path, err)
 	}
+	// The run may have ended while the index was being verified: bytes verified
+	// during a canceled run are not stored.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err := store.Store(bytes.NewReader(compressed), digest, index.Size); err != nil {
 		return nil, fmt.Errorf("store %q: %w", path, err)
 	}
@@ -148,29 +156,35 @@ func acquireIndexPath(ctx context.Context, fetcher IndexFetcher, store IndexStor
 // readCachedIndex is the warm path. Open already proved the cached blob's digest, and
 // the bytes then go through VerifyIndex — the same size, digest, decode and plain-record
 // checks a fetched blob gets — so a warm hit cannot accept anything a cold run refuses.
-// A blob that fails that check is reported, not dropped: the fallback may still answer,
-// but if it does not, the caller must see the signed-data problem.
-func readCachedIndex(store IndexStore, index *Index, digest string) ([]byte, bool, error) {
-	reader, err := store.Open(digest, index.Size)
-	if err != nil {
+// A run that ended while the blob was being read does not start that verification: the
+// cancellation is checked between the read and the signed check. A blob that fails the
+// check is reported, not dropped: the fallback may still answer, but if it does not,
+// the caller must see the signed-data problem.
+func readCachedIndex(ctx context.Context, store IndexStore, index *Index,
+	digest string) (data []byte, ok bool, warmErr, err error) {
+	reader, openErr := store.Open(digest, index.Size)
+	if openErr != nil {
 		if reader != nil {
 			_ = reader.Close()
 		}
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	if reader == nil {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	compressed, readErr := io.ReadAll(io.LimitReader(reader, index.Size+1))
 	closeErr := reader.Close()
 	if readErr != nil || closeErr != nil || int64(len(compressed)) != index.Size {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
-	data, err := VerifyIndex(index, compressed)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, false, nil, ctxErr
+	}
+	data, err = VerifyIndex(index, compressed)
 	if err != nil {
-		return nil, false, fmt.Errorf("cached index %s: %w", digest, err)
+		return nil, false, fmt.Errorf("cached index %s: %w", digest, err), nil
 	}
-	return data, true, nil
+	return data, true, nil, nil
 }
 
 func fetchIndex(ctx context.Context, fetcher IndexFetcher, path string, size int64) ([]byte, error) {

@@ -549,6 +549,128 @@ func (s *cancelOnOpenStore) Open(digest string, size int64) (io.ReadCloser, erro
 	return s.IndexStore.Open(digest, size)
 }
 
+// TestAcquireIndexCanceledCacheReadDoesNotStartVerification covers the warm handoff:
+// the run ends while the cached blob is being read, so the signed verification must
+// not start. The planted blob would fail the plain-record check, so a run that did
+// start verification would report that failure and fall back to fetching — neither
+// may happen for a canceled run.
+func TestAcquireIndexCanceledCacheReadDoesNotStartVerification(t *testing.T) {
+	content := []byte("Package: demo\nVersion: 1.0-1\nArchitecture: amd64\nFilename: pool/main/d/demo/demo_1.0-1_amd64.deb\nSize: 1\nSHA256: " + validSHA256 + "\n\n")
+	other := bytes.Replace(content, []byte("Version: 1.0-1"), []byte("Version: 9.9-9"), 1)
+	compressed := gzipData(t, content)
+	canonical := "main/binary-amd64/Packages.gz"
+	release := releaseWithFiles(map[string]deb.ReleaseFile{
+		canonical:                    releaseFile(compressed),
+		"main/binary-amd64/Packages": releaseFile(other),
+	}, true)
+	index, err := deb.SelectIndex(release, "main", "amd64", deb.ByHashPrefer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	store, err := cache.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mkdirErr := os.MkdirAll(filepath.Join(dir, "sha256", index.SHA256[:2]), 0o700); mkdirErr != nil {
+		t.Fatal(mkdirErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(dir, "sha256", index.SHA256[:2], index.SHA256), compressed, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	canceling := &cancelOnReadStore{IndexStore: store, cancel: cancel}
+	fetcher := &recordingFetcher{errs: map[string]error{}}
+	for _, path := range index.AcquirePaths {
+		fetcher.errs[path] = errors.New("archive unreachable")
+	}
+	data, err := deb.AcquireIndex(ctx, fetcher, canceling, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if data != nil {
+		t.Fatalf("data = %q, want none", data)
+	}
+	if strings.Contains(err.Error(), "signed plain index") {
+		t.Fatalf("a canceled read still ran the signed verification: %v", err)
+	}
+	if len(fetcher.calls) != 0 {
+		t.Fatalf("fetch calls = %v, want none after a canceled cache read", fetcher.calls)
+	}
+}
+
+// cancelOnReadStore cancels the context while the cached blob is being read, so the
+// warm path finishes the read after the run ended.
+type cancelOnReadStore struct {
+	deb.IndexStore
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnReadStore) Open(digest string, size int64) (io.ReadCloser, error) {
+	reader, err := s.IndexStore.Open(digest, size)
+	if err != nil {
+		return nil, err
+	}
+	return &cancelOnReadReader{ReadCloser: reader, cancel: s.cancel}, nil
+}
+
+type cancelOnReadReader struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	fired  bool
+}
+
+func (r *cancelOnReadReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 && !r.fired {
+		r.fired = true
+		r.cancel()
+	}
+	return n, err
+}
+
+// TestAcquireIndexCanceledVerificationDoesNotStore covers the cold handoff: the run
+// ends while the fetched index is being verified, so the verified bytes must not
+// enter the cache.
+func TestAcquireIndexCanceledVerificationDoesNotStore(t *testing.T) {
+	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
+	ctx := &cancelDuringVerifyContext{Context: context.Background()}
+	fetcher := fetchFunc(func(context.Context, string) (io.ReadCloser, error) {
+		ctx.armed = true
+		return io.NopCloser(bytes.NewReader(compressed)), nil
+	})
+	data, err := deb.AcquireIndex(ctx, fetcher, store, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if data != nil {
+		t.Fatalf("data = %q, want none", data)
+	}
+	if _, err := store.Open(index.SHA256, index.Size); err == nil {
+		t.Fatal("bytes verified during a canceled run entered the cache")
+	}
+}
+
+// cancelDuringVerifyContext simulates a run that ends while VerifyIndex scans the
+// fetched bytes: the fetcher arms the context, the check after the fetch still
+// passes, and the next check — the one after verification — sees the cancellation.
+type cancelDuringVerifyContext struct {
+	context.Context
+	armed  bool
+	checks int
+}
+
+func (c *cancelDuringVerifyContext) Err() error {
+	if c.armed {
+		c.checks++
+		if c.checks > 1 {
+			return context.Canceled
+		}
+	}
+	return c.Context.Err()
+}
+
 // TestAcquireIndexKeepsTheCancellationWhenTheLastPathFailedForItsOwnReason covers
 // the gap the fetch-side join cannot reach: the context ends while a path is being
 // verified, so the path's own failure is what the loop holds. The cancellation must
