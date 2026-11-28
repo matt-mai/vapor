@@ -3,6 +3,8 @@ package mutation
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"os"
 	"strconv"
 	"testing"
@@ -142,6 +144,34 @@ func TestRunScriptRejectsOversizedMessageBeforeHashing(t *testing.T) {
 		FileIndex: []fileMetadata{{Name: "/data", Size: 3}},
 		Mutable:   []string{"/data"},
 	}
+	opens := 0
+	_, err := runScript(t.Context(), request, &limits, func(string) (*bytes.Reader, error) {
+		opens++
+		return bytes.NewReader([]byte("abc")), nil
+	})
+	requireReadError(t, err, FailureMessage)
+	if opens != 0 {
+		t.Fatalf("hashed %d files for a request refused by the message bound", opens)
+	}
+}
+
+// A request that only exceeds the bound once the digests preparation will
+// generate are reserved must be refused before any body is opened: one byte
+// under the reserved wire size is still over the bound.
+func TestRunScriptRejectsNearLimitMessageBeforeHashing(t *testing.T) {
+	if err := SandboxSupported(); err != nil {
+		t.Skipf("sandbox unavailable: %v", err)
+	}
+	limits := DefaultSandboxLimits()
+	request := &ScriptRequest{
+		Script:    []byte("pass"),
+		MaxSteps:  10,
+		FileIndex: []fileMetadata{{Name: "/data", Size: 3}},
+		Mutable:   []string{"/data"},
+	}
+	limits.MaxMessageBytes = int64(base64.StdEncoding.EncodedLen(len(request.Script))) + maxWireOverhead +
+		escapedLength("/data") + 48 + int64(base64.StdEncoding.EncodedLen(sha256.Size)) + 16 +
+		escapedLength("/data") + 4 - 1
 	opens := 0
 	_, err := runScript(t.Context(), request, &limits, func(string) (*bytes.Reader, error) {
 		opens++

@@ -2,6 +2,7 @@ package mutation
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"math"
@@ -463,5 +464,31 @@ func TestCheckMessageBoundChargesEncodedScript(t *testing.T) {
 	limits.MaxMessageBytes = encoded
 	if err := checkMessageBound(request, limits.MaxMessageBytes); err != nil {
 		t.Fatalf("a request of exactly the bound was refused: %v", err)
+	}
+}
+
+// Preparation hashes mutable files and attaches a digest to each, so the bound
+// must reserve those digest bytes even when no digest is set yet: a request
+// that only fits without them is refused instead of hashed and then truncated
+// by the worker's stdin reader.
+func TestCheckMessageBoundReservesGeneratedDigests(t *testing.T) {
+	limits := DefaultSandboxLimits()
+	request := &ScriptRequest{
+		Script:    []byte("pass"),
+		MaxSteps:  10,
+		FileIndex: []fileMetadata{{Name: "/data", Size: 3}},
+		Mutable:   []string{"/data"},
+	}
+	reserved := int64(base64.StdEncoding.EncodedLen(len(request.Script))) + maxWireOverhead +
+		escapedLength("/data") + 48 + int64(base64.StdEncoding.EncodedLen(sha256.Size)) + 16 +
+		escapedLength("/data") + 4
+	limits.MaxMessageBytes = reserved - 1
+	if err := checkMessageBound(request, limits.MaxMessageBytes); err == nil {
+		t.Fatalf("a request needing %d reserved bytes was admitted under a %d bound", reserved,
+			limits.MaxMessageBytes)
+	}
+	limits.MaxMessageBytes = reserved
+	if err := checkMessageBound(request, limits.MaxMessageBytes); err != nil {
+		t.Fatalf("a request of exactly the reserved bound was refused: %v", err)
 	}
 }

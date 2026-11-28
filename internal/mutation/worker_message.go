@@ -1,6 +1,7 @@
 package mutation
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"math"
@@ -12,9 +13,11 @@ func checkMessageBound(request *ScriptRequest, bound int64) error {
 	wire := int64(base64.StdEncoding.EncodedLen(len(request.Script))) + maxWireOverhead
 	for _, file := range request.FileIndex {
 		wire += escapedLength(file.Name) + 48
-		if len(file.Digest) > 0 {
-			wire += int64(base64.StdEncoding.EncodedLen(len(file.Digest))) + 16
-		}
+		// Preparation hashes eligible files and attaches a digest to each, so
+		// every entry reserves the digest bytes even when none is set yet: a
+		// request that only fits without them is refused before any body opens.
+		digest := max(len(file.Digest), sha256.Size)
+		wire += int64(base64.StdEncoding.EncodedLen(digest)) + 16
 	}
 	for _, name := range request.Dirs {
 		wire += escapedLength(name) + 4
