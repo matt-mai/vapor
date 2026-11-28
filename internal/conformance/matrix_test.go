@@ -4,7 +4,6 @@
 package conformance_test
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -564,14 +563,19 @@ const taggedRunTag = "vaporconformance"
 // TestCollectTestFilesFollowsInvokingBuildTags is the regression for discovery
 // using build.Default, which ignores the -tags and -race of the invoking go test
 // command and so could disagree with the suite that was compiled. The outer run
-// re-invokes this test with a non-default tag and the race detector; the inner
-// run then verifies that files gated on that tag and on race are discovered.
+// re-invokes this test with a non-default tag and, when the race detector can be
+// built, with -race; the inner run then verifies that the files gated on those
+// flags are discovered.
 func TestCollectTestFilesFollowsInvokingBuildTags(t *testing.T) {
 	if os.Getenv(taggedRunEnv) != "1" {
 		if _, err := exec.LookPath("go"); err != nil {
 			t.Skip("go tool not in PATH; run via go test to exercise the tagged rerun")
 		}
-		cmd := exec.CommandContext(context.Background(), "go", "test", "-race", "-tags="+taggedRunTag, "-run", "^"+t.Name()+"$", ".")
+		args := []string{"test", "-run", "^" + t.Name() + "$", "-tags=" + taggedRunTag}
+		if raceBuildable(t) {
+			args = append(args, "-race")
+		}
+		cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
 		cmd.Env = append(os.Environ(), taggedRunEnv+"=1")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -594,9 +598,29 @@ func TestCollectTestFilesFollowsInvokingBuildTags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 3 {
-		t.Fatalf("files = %v, want all three including the tag- and race-gated ones", got)
+	// The race-gated file is compiled only when the rerun itself was built with
+	// -race, which needs cgo; a CGO-disabled rerun discovers the other two only.
+	want := 2
+	for _, tag := range discoveryContext().BuildTags {
+		if tag == "race" {
+			want = 3
+		}
 	}
+	if len(got) != want {
+		t.Fatalf("files = %v, want %d: the plain and tag-gated ones, plus the race-gated one under -race", got, want)
+	}
+}
+
+// raceBuildable reports whether the go tool can build the race detector in this
+// environment: -race needs cgo, so a CGO-disabled run drops the flag from the
+// tagged rerun instead of failing before the inner discovery check.
+func raceBuildable(t *testing.T) bool {
+	t.Helper()
+	out, err := exec.CommandContext(t.Context(), "go", "env", "CGO_ENABLED").Output()
+	if err != nil {
+		t.Fatalf("go env CGO_ENABLED: %v", err)
+	}
+	return strings.TrimSpace(string(out)) == "1"
 }
 
 // Only the designated columns count: a test or status word in the description cell
