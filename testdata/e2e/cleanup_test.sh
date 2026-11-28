@@ -124,6 +124,8 @@ case "$1" in
             [ "${RUN_FAILS:-0}" = 1 ] && exit 125
             if [ -n "${HANG_RUN:-}" ]; then
                 # A wedged engine can ignore TERM; only the kill grace stops it.
+                # Log the branch so the test can prove it was actually reached.
+                echo 'run: wedged, ignoring TERM' >> "$ENGINE_LOG"
                 trap '' TERM
                 exec sleep 30
             fi
@@ -192,14 +194,23 @@ grep -Fxq 'rm -f foreground-container' "$ENGINE_LOG" || {
     exit 1
 }
 # Every engine call went through timeout with a kill grace, so a call that ignores
-# TERM still dies instead of hanging the run.
-grep -q '^timeout -k ' "$ENGINE_LOG" || {
-    echo 'no engine call was bounded through timeout at all' >&2
-    cat "$ENGINE_LOG" >&2
-    exit 1
-}
+# TERM still dies instead of hanging the run. The mock timeout logs the wrapped
+# command and then execs it, so every engine line must be exactly the arguments of
+# one timeout line: a call that bypassed the wrapper has no matching timeout line.
 if grep '^timeout ' "$ENGINE_LOG" | grep -qv -- '-k '; then
     echo 'an engine call was bounded without a kill grace' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
+engine_calls=$(grep -v '^timeout ' "$ENGINE_LOG" | LC_ALL=C sort)
+if [ -z "$engine_calls" ]; then
+    echo 'no engine call was logged at all' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
+wrapped=$(sed -n 's/^timeout -k [^ ]* [^ ]* [^ ]* //p' "$ENGINE_LOG" | LC_ALL=C sort)
+if [ "$wrapped" != "$engine_calls" ]; then
+    echo 'an engine call bypassed the timeout wrapper' >&2
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
@@ -329,6 +340,11 @@ if ((SECONDS - started > 10)); then
 fi
 grep -Fxq 'rm -f foreground-container' "$ENGINE_LOG" || {
     echo 'the interrupted run did not remove the foreground container it started' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}
+grep -Fq 'run: wedged, ignoring TERM' "$ENGINE_LOG" || {
+    echo 'the mock never reached its TERM-ignoring branch, so the fast failure proved nothing about the kill grace' >&2
     cat "$ENGINE_LOG" >&2
     exit 1
 }
