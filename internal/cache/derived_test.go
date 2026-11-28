@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"os"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // plainOf is the digest and length a signed release names for a decoded index.
@@ -171,5 +173,34 @@ func TestDerivedRejectsAnInvalidDigest(t *testing.T) {
 	}
 	if _, ok := c.ReadDerived("not-a-digest", plainSHA256, plainSize, 1<<20); ok {
 		t.Fatal("ReadDerived accepted an invalid digest")
+	}
+}
+
+// TestDerivedMissesOnANonRegularEntry keeps a FIFO named like a decoded entry from
+// blocking a decode: an entry this store cannot read is a miss, not a hang.
+func TestDerivedMissesOnANonRegularEntry(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestCache(t)
+	blob := []byte("compressed index")
+	digest := digestOf(blob)
+	if err := c.Store(bytes.NewReader(blob), digest, int64(len(blob))); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(c.derivedPath(digest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plainSHA256, plainSize := plainOf([]byte("Package: hello\nVersion: 1\n"))
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := c.ReadDerived(digest, plainSHA256, plainSize, 1<<20)
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("ReadDerived accepted a FIFO entry")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadDerived blocked on a FIFO entry")
 	}
 }

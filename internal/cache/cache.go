@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // Cache is a rooted content-addressed blob store. Blobs live under
@@ -203,7 +204,8 @@ func (c *Cache) Open(digest string, size int64) (io.ReadCloser, error) {
 }
 
 func (c *Cache) open(digest string, size int64) (io.ReadCloser, error) {
-	file, err := os.Open(c.blobPath(digest))
+	// O_NONBLOCK prevents a replacement FIFO from blocking before its type is checked.
+	file, err := os.OpenFile(c.blobPath(digest), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open cache blob %q: %w", digest, err)
 	}

@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestOpenVerifiedBlob(t *testing.T) {
@@ -230,5 +232,37 @@ func TestOpenHandleSurvivesReplacement(t *testing.T) {
 	}
 	if _, err := c.Open(digest, int64(len(oldData))); err == nil {
 		t.Fatal("Open accepted replaced bytes")
+	}
+}
+
+// TestOpenRejectsFIFOWithoutBlocking is the reason the open is nonblocking: a blob name
+// replaced by a FIFO must be refused by its type, not waited on for a writer.
+func TestOpenRejectsFIFOWithoutBlocking(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestCache(t)
+	data := []byte("verified cache blob")
+	digest := digestOf(data)
+	if err := c.Store(bytes.NewReader(data), digest, int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	path := c.blobPath(digest)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Open(digest, int64(len(data)))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Open accepted a FIFO blob")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Open blocked on a FIFO blob")
 	}
 }

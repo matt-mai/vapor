@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // derivedSuffix marks an entry that holds the decoded text of an authenticated package
@@ -35,7 +36,8 @@ func (c *Cache) ReadDerived(digest, plainSHA256 string, plainSize, limit int64) 
 		!plainDigestOK(plainSHA256, plainSize) {
 		return nil, false
 	}
-	file, err := os.Open(c.derivedPath(digest))
+	// O_NONBLOCK prevents a replacement FIFO from blocking before its type is checked.
+	file, err := os.OpenFile(c.derivedPath(digest), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, false
 	}
@@ -118,6 +120,13 @@ func (c *Cache) storeDerived(digest string, payload []byte) error {
 // derivedSize reads the header and returns the payload length it declares, refusing an
 // entry that is shorter than its own header or larger than the caller allows.
 func derivedSize(file *os.File, limit int64) (int64, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("stat cache derived entry: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, errors.New("derived entry is not a regular file")
+	}
 	var header [derivedHeader]byte
 	if _, err := io.ReadFull(file, header[:]); err != nil {
 		return 0, errors.New("derived entry has no length header")
@@ -129,10 +138,6 @@ func derivedSize(file *os.File, limit int64) (int64, error) {
 		return 0, errors.New("derived entry length is outside the allowed bound")
 	}
 	size := declared
-	info, err := file.Stat()
-	if err != nil {
-		return 0, fmt.Errorf("stat cache derived entry: %w", err)
-	}
 	if info.Size() != derivedHeader+size {
 		return 0, errors.New("derived entry does not match the length it declares")
 	}
