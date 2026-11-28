@@ -178,6 +178,8 @@ func loadedObjects(tree *vfs.Tree, t target, p string, from *inherited,
 	if err != nil {
 		return nil, from
 	}
+	// The chain is passed on nearest loader first: glibc walks it from the
+	// requesting object's loader toward the oldest ancestor.
 	next := extendChain(from, own)
 	needed, err := importedLibraries(file)
 	if err != nil {

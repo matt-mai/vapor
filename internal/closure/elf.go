@@ -15,8 +15,9 @@ import (
 // inherited is the RPATH chain an object inherits from the objects that loaded
 // it, as a persistent list: extending a chain is one allocation per directory,
 // so a chain of any length is carried without copying the directories it
-// already holds. The head is the directory added last, so walking the list
-// yields the search path back to front and chainDirs reverses it.
+// already holds. The head is the nearest loader's directory, so walking the
+// list from the head yields the search path from the nearest loader toward the
+// oldest ancestor, which is the order chainDirs returns.
 //
 // glibc consults a loader's DT_RPATH for that loader's own dependencies and for
 // everything they pull in, so a library is allowed to find its sibling through the
@@ -27,24 +28,25 @@ type inherited struct {
 	next *inherited
 }
 
-// extendChain returns from extended with own. Each directory of own is
-// prepended, so walking the result yields the new chain back to front.
+// extendChain returns from extended with own. The directories of own are
+// prepended in order, so the head of the result is own's first directory and
+// walking the list from the head yields the new chain from the nearest loader
+// toward the oldest ancestor.
 func extendChain(from *inherited, own []string) *inherited {
 	next := from
-	for _, dir := range own {
-		next = &inherited{dir: dir, next: next}
+	for _, o := range slices.Backward(own) {
+		next = &inherited{dir: o, next: next}
 	}
 	return next
 }
 
-// chainDirs returns the directories of a chain in search order: the root's
-// directories first, the object's own last.
+// chainDirs returns the directories of a chain in search order: the nearest
+// loader's directories first, walking toward the oldest ancestor.
 func chainDirs(from *inherited) []string {
 	var dirs []string
 	for c := from; c != nil; c = c.next {
 		dirs = append(dirs, c.dir)
 	}
-	slices.Reverse(dirs)
 	return dirs
 }
 
@@ -256,7 +258,9 @@ func interpSegment(prog *elf.Prog) (string, error) {
 }
 
 // searchDirs returns the directories a name-only dependency is looked up in,
-// which is glibc's order with the runtime-only sources left out.
+// which is glibc's order with the runtime-only sources left out: the requesting
+// object's own DT_RPATH first, then the inherited chain from the nearest loader
+// toward the oldest ancestor.
 //
 // DT_RUNPATH takes precedence over DT_RPATH when the tag is present, even when it
 // holds no usable directory: glibc checks for the tag, not for a non-empty list.
@@ -281,7 +285,7 @@ func searchDirs(file *elf.File, t target, objectDir string, from *inherited) ([]
 		if rpathErr != nil {
 			return nil, rpathErr
 		}
-		dirs = append(chainDirs(from), rpath...)
+		dirs = slices.Concat(rpath, chainDirs(from))
 	}
 	expanded, err := expandDirs(dirs, objectDir)
 	if err != nil {

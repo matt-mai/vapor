@@ -839,6 +839,77 @@ func TestCheck_ChildRunpathSuppressesInheritedRpath(t *testing.T) {
 	}
 }
 
+// glibc searches the requesting object's own DT_RPATH before the RPATH it
+// inherited from its loader, so when both hold the same library name, the
+// object's own copy is the one loaded and the one that must be valid.
+func TestCheck_OwnRpathTakesPrecedenceOverInherited(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	// The library's own RPATH copy is sound; the inherited copy is not loadable.
+	addLibrary(t, tree, "/own/liby.so.2", build(t, elfSpec{}))
+	addLibrary(t, tree, "/inherited/liby.so.2", build(t, elfSpec{machine: machineARM64}))
+	addLibrary(t, tree, "/usr/lib/x86_64-linux-gnu/libx.so.1", build(t, elfSpec{
+		needed: []string{"liby.so.2"},
+		rpath:  "/own",
+	}))
+	add(t, tree, "/opt/app/bin/app", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libx.so.1"},
+		rpath:       "/inherited",
+	}))
+	if err := closure.Check(tree, "linux/amd64"); err != nil {
+		t.Fatalf("the own RPATH copy is the one loaded, so the check must pass: %v", err)
+	}
+}
+
+// The precedence runs the other way too: when the own-RPATH copy is the broken
+// one and the inherited copy is sound, the loader still selects the own copy,
+// so the defect must be reported against it.
+func TestCheck_OwnRpathShadowsASoundInheritedCopy(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	addLibrary(t, tree, "/own/liby.so.2", build(t, elfSpec{machine: machineARM64}))
+	addLibrary(t, tree, "/inherited/liby.so.2", build(t, elfSpec{}))
+	addLibrary(t, tree, "/usr/lib/x86_64-linux-gnu/libx.so.1", build(t, elfSpec{
+		needed: []string{"liby.so.2"},
+		rpath:  "/own",
+	}))
+	add(t, tree, "/opt/app/bin/app", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libx.so.1"},
+		rpath:       "/inherited",
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "needs liby.so.2 (/own/liby.so.2)") {
+		t.Fatalf("error = %v, want the own-RPATH copy reported", err)
+	}
+}
+
+// The inherited chain is walked from the nearest loader toward the oldest
+// ancestor: app -> liba -> libb searches liba's RPATH before app's. When both
+// hold the same library name, the nearer loader's copy is the one loaded.
+func TestCheck_InheritedChainWalksFromNearestLoader(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	// libb has no RPATH of its own, so its dependency resolves through the chain:
+	// liba's /mid first, app's /root second. The /mid copy is sound.
+	addLibrary(t, tree, "/mid/liby.so.2", build(t, elfSpec{}))
+	addLibrary(t, tree, "/root/liby.so.2", build(t, elfSpec{machine: machineARM64}))
+	addLibrary(t, tree, "/mid/libb.so.2", build(t, elfSpec{needed: []string{"liby.so.2"}}))
+	addLibrary(t, tree, "/root/liba.so.1", build(t, elfSpec{
+		needed: []string{"libb.so.2"},
+		rpath:  "/mid",
+	}))
+	add(t, tree, "/opt/app/bin/app", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"liba.so.1"},
+		rpath:       "/root",
+	}))
+	if err := closure.Check(tree, "linux/amd64"); err != nil {
+		t.Fatalf("the nearest loader's RPATH is searched first, so the check must pass: %v", err)
+	}
+}
+
 // Distribution packages ship ELF test fixtures that no loader will ever map.
 // Go's source tree alone carries objects for a dozen machines; treating them as
 // image executables rejects a correct image.
