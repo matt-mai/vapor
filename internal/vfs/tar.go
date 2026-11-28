@@ -160,13 +160,12 @@ type importState struct {
 }
 
 func (s *importState) entry(archive *tar.Reader, header *tar.Header) error {
-	s.count++
-	if s.count > s.limits.MaxEntries {
-		return fmt.Errorf("vfs tar import exceeds %d entries", s.limits.MaxEntries)
-	}
 	name, skip, err := importPath(header.Name, header.Typeflag == tar.TypeDir, s.limits.MaxPathSize)
 	if err != nil || skip {
 		return err
+	}
+	if chargeErr := s.charge(name); chargeErr != nil {
+		return chargeErr
 	}
 	attrs, err := s.attrs(header)
 	if err != nil {
@@ -190,6 +189,20 @@ func (s *importState) entry(archive *tar.Reader, header *tar.Header) error {
 	default:
 		return fmt.Errorf("vfs tar entry %q has unsupported type %q", name, header.Typeflag)
 	}
+}
+
+// charge counts what name would insert — its own node and every implicit parent —
+// before anything is inserted, because one header can create a whole chain of
+// directories.
+func (s *importState) charge(name string) error {
+	s.count += len(s.tree.missingParents(name))
+	if _, exists := s.tree.entries[name]; !exists {
+		s.count++
+	}
+	if s.count > s.limits.MaxEntries {
+		return fmt.Errorf("vfs tar import exceeds %d entries", s.limits.MaxEntries)
+	}
+	return nil
 }
 
 func (s *importState) file(archive *tar.Reader, header *tar.Header, name string, attrs Attrs) error {

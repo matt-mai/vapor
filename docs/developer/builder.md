@@ -68,6 +68,11 @@ The stage also does three checks:
 - origins accumulate on every path, so later passes can tell declared content from
   package content.
 
+Each platform's content has a budget of its own, since the import limits bound one
+archive and an image is the sum of many. Every payload is imported with the remaining
+budget as its entry and content bound, so a later archive is refused while it streams
+instead of after it is already held in memory.
+
 A sliced package whose definition pins an archive must be locked in that archive.
 The catalogue's pin, not the lock, says where the catalogue meant the package to come
 from, so a lock that recorded the same valid bytes from another archive is refused

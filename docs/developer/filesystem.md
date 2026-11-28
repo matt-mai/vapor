@@ -124,7 +124,9 @@ are untrusted input, so the rules are explicit:
 - a dangling symlink is kept, since images legitimately contain them.
 
 `Limits` bounds entries, file size, total size, path length and total decompressed
-stream size. The stream bound sits beneath `tar.Reader` because PAX and GNU headers
+stream size. The entry bound counts what a header inserts, including the implicit
+parents it creates, so one member cannot yield an unbounded directory chain. The
+stream bound sits beneath `tar.Reader` because PAX and GNU headers
 consume work before any entry rule applies: bounding what the import keeps is not the
 same as bounding what it does.
 

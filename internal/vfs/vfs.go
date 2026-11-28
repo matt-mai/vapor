@@ -271,6 +271,19 @@ func (t *Tree) repointNode(from, to *node) {
 	}
 }
 
+// missingParents lists the ancestor directories of p the tree does not hold yet.
+// It is what addParents creates, and an importer uses it to charge those entries
+// before they are inserted.
+func (t *Tree) missingParents(p string) []string {
+	var missing []string
+	for parent := path.Dir(p); parent != "/"; parent = path.Dir(parent) {
+		if _, exists := t.entries[parent]; !exists {
+			missing = append(missing, parent)
+		}
+	}
+	return missing
+}
+
 // addParents creates missing ancestor directories. An ancestor that exists as a
 // non-directory is a conflict rather than a reason to replace it.
 func (t *Tree) addParents(p string) error {
