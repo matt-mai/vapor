@@ -92,6 +92,9 @@ properties make that safe to do:
   longer than it declares, larger than the caller allows, or naming bytes the release does
   not, and the caller then decodes the verified compressed bytes itself. A wrong or stale
   entry costs time, never correctness: cold and warm resolution reach the same answer.
+  The cold decode is held to the same plain record inside `VerifyIndex`, so a signed
+  representation that disagrees with the plain one fails the acquisition instead of
+  yielding a different list.
 - **It carries its own length.** A truncated package index parses as a shorter index
   instead of failing, so a half-written entry would silently change the answer. The
   header holds the payload length, and an entry whose file size disagrees with it is

@@ -181,6 +181,38 @@ func TestAcquireIndexRemembersNothingWithoutAPlainIndex(t *testing.T) {
 	}
 }
 
+// TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith states that the signed
+// plain record decides the answer on both paths: a cold decode that does not reproduce it
+// is not used, and neither is a decoded entry read back from the cache.
+func TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith(t *testing.T) {
+	content := []byte("Package: demo\nVersion: 1.0-1\nArchitecture: amd64\nFilename: pool/main/d/demo/demo_1.0-1_amd64.deb\nSize: 1\nSHA256: " + validSHA256 + "\n\n")
+	other := bytes.Replace(content, []byte("Version: 1.0-1"), []byte("Version: 9.9-9"), 1)
+	compressed := gzipData(t, content)
+	canonical := "main/binary-amd64/Packages.gz"
+	release := releaseWithFiles(map[string]deb.ReleaseFile{
+		canonical:                    releaseFile(compressed),
+		"main/binary-amd64/Packages": releaseFile(other),
+	}, true)
+	index, err := deb.SelectIndex(release, "main", "amd64", deb.ByHashPrefer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := cache.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetcher := &recordingFetcher{data: map[string][]byte{}}
+	for _, path := range index.AcquirePaths {
+		fetcher.data[path] = compressed
+	}
+	if _, err := deb.AcquireIndex(context.Background(), fetcher, store, &index); err == nil {
+		t.Fatal("accepted a decode the signed plain index disagrees with")
+	}
+	if _, err := store.Open(index.SHA256, index.Size); err == nil {
+		t.Fatal("a decode the plain index disagrees with entered the cache")
+	}
+}
+
 func TestAcquireIndexBoundsFetchedBytes(t *testing.T) {
 	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
 	reader := &countingReader{data: append(bytes.Clone(compressed), 'x')}

@@ -137,7 +137,9 @@ func safeIndexValue(value string) bool {
 }
 
 // VerifyIndex checks the compressed bytes against authenticated metadata before
-// decompressing them with an output bound.
+// decompressing them with an output bound. When the release names the same index in
+// plain form, the decoded text must reproduce that digest and length too: a decoding
+// path that skipped the check would accept a signed representation it cannot confirm.
 func VerifyIndex(index *Index, compressed []byte) ([]byte, error) {
 	if int64(len(compressed)) != index.Size {
 		return nil, errors.New("index size does not match authenticated metadata")
@@ -146,7 +148,28 @@ func VerifyIndex(index *Index, compressed []byte) ([]byte, error) {
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), index.SHA256) {
 		return nil, errors.New("index SHA256 does not match authenticated metadata")
 	}
-	return decompressIndex(index.Format, compressed, MaxIndexSize)
+	data, err := decompressIndex(index.Format, compressed, MaxIndexSize)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyPlainIndex(index, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func verifyPlainIndex(index *Index, data []byte) error {
+	if index.PlainSHA256 == "" && index.PlainSize == 0 {
+		return nil
+	}
+	if int64(len(data)) != index.PlainSize {
+		return errors.New("decoded index size does not match the signed plain index")
+	}
+	sum := sha256.Sum256(data)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), index.PlainSHA256) {
+		return errors.New("decoded index SHA256 does not match the signed plain index")
+	}
+	return nil
 }
 
 func decompressIndex(format IndexFormat, data []byte, limit int64) ([]byte, error) {

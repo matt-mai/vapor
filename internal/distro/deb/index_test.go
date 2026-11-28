@@ -213,6 +213,26 @@ func TestVerifyIndexRejectsCorruptData(t *testing.T) {
 			t.Fatalf("error = %v", err)
 		}
 	})
+	t.Run("plain record disagrees", func(t *testing.T) {
+		other := releaseFile([]byte("Package: other\n"))
+		index := valid
+		index.PlainSHA256, index.PlainSize = other.SHA256, other.Size
+		if _, err := deb.VerifyIndex(&index, compressed); err == nil || !strings.Contains(err.Error(), "signed plain index") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+	t.Run("plain record agrees", func(t *testing.T) {
+		plain := releaseFile(content)
+		index := valid
+		index.PlainSHA256, index.PlainSize = plain.SHA256, plain.Size
+		got, err := deb.VerifyIndex(&index, compressed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, content) {
+			t.Fatalf("content = %q", got)
+		}
+	})
 }
 
 func deleteFile(files map[string]deb.ReleaseFile, name string) map[string]deb.ReleaseFile {
