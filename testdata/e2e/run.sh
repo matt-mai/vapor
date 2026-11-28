@@ -68,13 +68,29 @@ fail() {
     exit 1
 }
 
-# A container left behind by a failed run holds its name for the next attempt, so
-# failure and interruption clean up unless the run is being inspected.
-running_containers=()
+# A failed or interrupted run leaves its containers and its staged catalogue behind, so
+# both are recorded and removed by this one cleanup path. The engine writes each
+# container's id into a file of this run's own directory, so cleanup can only ever
+# remove a container this run started, and one that was never created is never removed.
+cid_dir=
+catalogue_stage=
+# stop_container removes the container whose id is in the file, if that file still
+# names one: a container that exited on its own (--rm) takes its id file with it.
+stop_container() {
+    local cidfile=$1
+    [ -s "$cidfile" ] || return 0
+    "${run_limit[@]}" "$engine" rm -f "$(cat "$cidfile")" >/dev/null 2>&1 || true
+    rm -f "$cidfile"
+}
 cleanup() {
+    [ -z "$catalogue_stage" ] || rm -rf "$catalogue_stage"
     [ "${E2E_KEEP_CONTAINERS:-0}" = 1 ] && return 0
-    ((${#running_containers[@]})) || return 0
-    "$engine" rm -f "${running_containers[@]}" >/dev/null 2>&1 || true
+    [ -n "$cid_dir" ] || return 0
+    local cidfile
+    for cidfile in "$cid_dir"/*; do
+        stop_container "$cidfile"
+    done
+    rm -rf "$cid_dir"
 }
 trap cleanup EXIT
 
@@ -82,24 +98,21 @@ trap cleanup EXIT
 
 log "building vaporize"
 mkdir -p "$work"
+cid_dir=$(mktemp -d "$work/containers.XXXXXXXX")
 (cd "$root" && go build -o "$work/vaporize" ./cmd/vaporize)
 vaporize="$work/vaporize"
 
 log "fetching the catalogue at $catalogue_ref"
 catalogue_stage=$(mktemp -d "$work/catalogue.XXXXXXXX")
-# Staging replaces the trap that removes a container, which is safe here because no
-# container exists yet. The cleanup trap is put back once staging is done, so the rest
-# of the run still removes what it starts.
-trap 'rm -rf "$catalogue_stage"' EXIT
+# Only the committed files belong in the catalogue tree recorded by the lock.
 git clone --quiet --depth 1 --no-checkout --branch "$catalogue_ref" -- "$catalogue_url" "$catalogue_stage/repo"
 catalogue_commit=$(git -C "$catalogue_stage/repo" rev-parse --verify 'HEAD^{commit}')
-# Only the committed files belong in the catalogue tree recorded by the lock.
 mkdir "$catalogue_stage/tree"
 git -C "$catalogue_stage/repo" archive "$catalogue_commit" | tar -xf - -C "$catalogue_stage/tree"
 rm -rf "$catalogue"
 mv "$catalogue_stage/tree" "$catalogue"
 rm -rf "$catalogue_stage"
-trap cleanup EXIT
+catalogue_stage=
 echo "catalogue commit $catalogue_commit"
 
 # A throwaway Ed25519 key. Signatures over the same payload are deterministic, so a
@@ -436,7 +449,7 @@ PY
 # Everything below is per platform, because an image with two platforms is two
 # images as far as the engine is concerned.
 check_image() {
-    local name=$1 platform=$2 image
+    local name=$1 platform=$2 image cidfile
     # A check that hangs says nothing, so every container run is bounded. A server
     # image appends its own arguments to the entrypoint, which is exactly the failure
     # mode a missing --entrypoint produces, and it would never return on its own.
@@ -521,8 +534,8 @@ check_image() {
 
             log "$name: serving on 127.0.0.1:$port ($platform)"
             port=$((port + 1))
-            running_containers+=("vapor-e2e-$name")
-            "${run_limit[@]}" "$engine" run -d --rm --name "vapor-e2e-$name" --platform "$platform" \
+            cidfile="$cid_dir/$name-$port"
+            "${run_limit[@]}" "$engine" run -d --rm --cidfile "$cidfile" --platform "$platform" \
                 -p "127.0.0.1:$port:8080" "$image" >/dev/null
             response=
             for _ in $(seq 1 100); do
@@ -532,14 +545,17 @@ check_image() {
                 sleep 0.2
             done
             if [ "$response" != "ok" ]; then
-                "${run_limit[@]}" "$engine" logs "vapor-e2e-$name" 2>&1 | tail -20 || true
-                "$engine" rm -f "vapor-e2e-$name" >/dev/null 2>&1 || true
+                [ -s "$cidfile" ] && "${run_limit[@]}" "$engine" logs "$(cat "$cidfile")" 2>&1 | tail -20 || true
                 fail "$name: the server did not answer on port $port"
             fi
             page=$(curl --silent --fail --max-time 5 "http://127.0.0.1:$port/")
-            "$engine" rm -f "vapor-e2e-$name" >/dev/null 2>&1 || true
             case "$page" in
-                *"hello from vapor"*) echo "response: $page" ;;
+                *"hello from vapor"*)
+                    echo "response: $page"
+                    # A run that got this far has nothing to inspect, so the container
+                    # goes even when the run keeps failed ones.
+                    stop_container "$cidfile"
+                    ;;
                 *) fail "$name: unexpected response: $page" ;;
             esac
             ;;

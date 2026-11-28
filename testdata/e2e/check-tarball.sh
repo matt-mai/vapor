@@ -3,6 +3,13 @@
 # Usage: check-tarball.sh ARCHIVE ENTRYPOINT EXPECTED [ARGS...]
 set -euo pipefail
 
+# A wedged engine has to fail this check instead of hanging the run that called it.
+command -v timeout >/dev/null 2>&1 || {
+    echo 'missing timeout: every engine call is bounded with it' >&2
+    exit 1
+}
+limit=(timeout "${E2E_IMAGE_TIMEOUT:-600}")
+
 archive=$1
 entrypoint=$2
 expected=$3
@@ -12,22 +19,22 @@ podman=(podman --root "$store/graph" --runroot "$store/run" --tmpdir "$store/tmp
 image=
 cleanup() {
     if [ -s "$store/container" ]; then
-        "${podman[@]}" rm --force --ignore --cidfile "$store/container" >/dev/null || true
+        "${limit[@]}" "${podman[@]}" rm --force --ignore --cidfile "$store/container" >/dev/null || true
     fi
     if [[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]]; then
-        "${podman[@]}" image rm "$image" >/dev/null || true
+        "${limit[@]}" "${podman[@]}" image rm "$image" >/dev/null || true
     fi
     rm -rf "$store"
 }
 trap cleanup EXIT
 
-"${podman[@]}" load --input "$archive"
-image=$("${podman[@]}" image list --no-trunc --quiet)
+"${limit[@]}" "${podman[@]}" load --input "$archive"
+image=$("${limit[@]}" "${podman[@]}" image list --no-trunc --quiet)
 if ! [[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]]; then
     echo 'expected exactly one image in the isolated archive store' >&2
     exit 1
 fi
-output=$("${podman[@]}" run --rm --cidfile "$store/container" --pull=never --network=none \
+output=$("${limit[@]}" "${podman[@]}" run --rm --cidfile "$store/container" --pull=never --network=none \
     --timeout 30 --platform linux/amd64 --entrypoint "$entrypoint" "$image" "$@" 2>&1) || {
     echo "$output" >&2
     exit 1

@@ -36,6 +36,7 @@ tasks:
       - bash testdata/e2e/catalogue_test.sh
       - bash testdata/e2e/check-filesystem_test.sh
       - bash testdata/e2e/check-tarball_test.sh
+      - bash testdata/e2e/cleanup_test.sh
       - python3 testdata/e2e/attestations_test.py
 
   test:race:

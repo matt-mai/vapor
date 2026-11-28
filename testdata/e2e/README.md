@@ -51,20 +51,20 @@ per platform, plus a VEX statement for `runtime-packages`, which makes three
 vulnerability claims — two inline and one imported from `specs/vex/review.json`.
 The unsigned and signed checks both require exactly those CVE IDs on each platform.
 
-## Smoke tests
+## The imported tarball
 
-Every spec declares `tests`, and the run calls `vaporize test` on the layout it just
-built. Each test runs in its own container with no network and no host access, and its
-exit status is compared with what the spec claims. The declarations are small on
-purpose — the interpreter prints one line, `dpkg --list` names a package, `apt-get check`
-reads the archive configuration Vapor generated — because a failure should point at the
-image rather than at the test.
+On an AMD64 host using Podman, `runtime-artifact`, `runtime-packages` and
+`debian-runtime-packages` also load the published `image.tar` into a fresh temporary
+store and run the imported image's own command without pulling or using the network.
+This is separate from the OCI-directory workload. Run
+`bash testdata/e2e/check-tarball_test.sh` to test the check with a mock engine.
 
-On an AMD64 host using Podman, `runtime-artifact` also loads the published
-`image.tar` into a fresh temporary store and runs the imported server's `--help`
-without pulling or using the network. This is separate from the OCI-directory
-workload. Run `bash testdata/e2e/check-tarball_test.sh` to test the check with a
-mock engine.
+Every engine call is bounded with `timeout`, and a call that outlasts its bound fails the
+run. A failed or interrupted run removes the containers it started by the id the engine
+wrote for each one, so two runs can never collide and a container this run did not start
+is never touched. `E2E_KEEP_CONTAINERS=1` leaves the failed containers in place for
+inspection instead. Run `bash testdata/e2e/cleanup_test.sh` to test this with a mock
+engine.
 
 ## Slice mutation
 
