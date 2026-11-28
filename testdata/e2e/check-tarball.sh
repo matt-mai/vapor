@@ -54,12 +54,22 @@ if ! [[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]]; then
 fi
 # No --rm: the container has to stay in the store so cleanup can remove it through
 # its id file, and E2E_KEEP_CONTAINERS can leave it for inspection.
-output=$("${limit[@]}" "${podman[@]}" run --cidfile "$store/container" --pull=never --network=none \
-    --timeout 30 --platform linux/amd64 --entrypoint "$entrypoint" "$image" "$@" 2>&1) || {
-    echo "$output" >&2
+# The output goes to a file, not to a command substitution: an engine that outlives
+# the bound still holds the write end of a captured pipe, which would make this call
+# wait for the engine instead of for the bound.
+run_log=$store/run.log
+"${limit[@]}" "${podman[@]}" run --cidfile "$store/container" --pull=never --network=none \
+    --timeout 30 --platform linux/amd64 --entrypoint "$entrypoint" "$image" "$@" >"$run_log" 2>&1 || {
+    status=$?
+    cat "$run_log" >&2
+    if ((status == 124 || status == 137)); then
+        # 124 is the bound expiring; 137 is the kill grace ending an engine that
+        # outlived TERM. Either way the engine never answered.
+        echo "check-tarball: the engine did not answer within the ${E2E_IMAGE_TIMEOUT:-600}s bound" >&2
+    fi
     exit 1
 }
-if ! grep -Fq "$expected" <<< "$output"; then
-    echo "the imported image printed '$output', which does not contain '$expected'" >&2
+if ! grep -Fq "$expected" "$run_log"; then
+    echo "the imported image printed '$(cat "$run_log")', which does not contain '$expected'" >&2
     exit 1
 fi
