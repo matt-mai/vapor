@@ -64,3 +64,21 @@ func TestScanPackageStanzasEmitsAsItGoes(t *testing.T) {
 		t.Fatalf("emitted %d stanzas before the malformed one, error = %v", stanzaCount, err)
 	}
 }
+
+// A relation field may not turn its bounded bytes into an unbounded number of
+// retained expressions: the separator count is checked before the split
+// allocates, so one charged record cannot retain one slot per comma. The probe
+// stays a few KiB; the bound itself is what keeps a hostile 1 MiB field from
+// allocating half a million slots.
+func TestSplitRelationsBound(t *testing.T) {
+	atBound := strings.Repeat("a,", MaxPackageRelations-1) + "a"
+	expressions, err := splitRelations(atBound)
+	if err != nil || len(expressions) != MaxPackageRelations {
+		t.Fatalf("expressions = %d, error = %v", len(expressions), err)
+	}
+	overBound := strings.Repeat("a,", MaxPackageRelations) + "a"
+	if _, err := splitRelations(overBound); err == nil ||
+		!strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("over-bound error = %v", err)
+	}
+}

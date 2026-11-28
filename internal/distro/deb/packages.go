@@ -34,6 +34,15 @@ const MaxPackageFields = 256
 // of headroom while keeping the decoded records bounded independently of the bytes.
 const MaxPackageStanzas = 1000000
 
+// MaxPackageRelations bounds the comma-separated expressions one relation field may
+// retain. The largest observed relation field is about 20 KiB (node-lodash-packages
+// Provides), a few hundred entries at realistic sizes, so 4096 leaves an order of
+// magnitude of headroom. The bound is checked by counting separators before the
+// field is split, because the split itself would allocate one retained slot per
+// comma and a 1 MiB field of two-byte expressions would turn into half a million
+// of them before any record limit could apply.
+const MaxPackageRelations = 4096
+
 // PackageOrigin is the repository source of a candidate.
 type PackageOrigin struct {
 	Suite     string
@@ -251,6 +260,11 @@ func packageRelations(fields map[string]string) (Relations, error) {
 func splitRelations(value string) ([]string, error) {
 	if value == "" {
 		return nil, nil
+	}
+	// Count separators before splitting: strings.Split allocates one slot per
+	// comma, so the bound has to be known before that allocation happens.
+	if strings.Count(value, ",") >= MaxPackageRelations {
+		return nil, fmt.Errorf("exceeds %d relations", MaxPackageRelations)
 	}
 	parts := strings.Split(value, ",")
 	expressions := make([]string, 0, len(parts))

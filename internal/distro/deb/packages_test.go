@@ -422,6 +422,25 @@ func TestParsePackagesLineBound(t *testing.T) {
 	}
 }
 
+// One record's relation fields are bounded before they are split, so the record
+// limit bounds what a retained entry can hold. The probe fields stay a few KiB;
+// the bound is what refuses a field that would split into hundreds of thousands
+// of slots.
+func TestParsePackagesRelationBound(t *testing.T) {
+	index := deb.Index{Component: "main", Architecture: "amd64"}
+	depends := "Depends: libc6 (>= 2.34), libfoo | libbar"
+	over := strings.Replace(validPackage, depends, "Depends: "+strings.Repeat("a,", deb.MaxPackageRelations)+"a", 1)
+	if _, err := deb.ParsePackages([]byte(over), &index, "resolute"); err == nil ||
+		!strings.Contains(err.Error(), "malformed relations") {
+		t.Fatalf("err = %v", err)
+	}
+	at := strings.Replace(validPackage, depends, "Depends: "+strings.Repeat("a,", deb.MaxPackageRelations-1)+"a", 1)
+	packages, err := deb.ParsePackages([]byte(at), &index, "resolute")
+	if err != nil || len(packages) != 1 || len(packages[0].Relations.Depends) != deb.MaxPackageRelations {
+		t.Fatalf("depends = %d, err = %v", len(packages[0].Relations.Depends), err)
+	}
+}
+
 func TestSignedIndexToCandidates(t *testing.T) {
 	entity, _ := entities(t)
 	content := []byte(validPackage)
