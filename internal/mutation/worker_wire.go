@@ -58,6 +58,13 @@ func workerEnv(root string, limits SandboxLimits) []string {
 		// Leave headroom under RLIMIT_DATA for transient allocations and non-Go memory.
 		"GOMEMLIMIT=" + strconv.FormatInt(limits.MaxMemoryBytes-limits.MaxMemoryBytes/4, 10),
 		workerMessageEnv + "=" + strconv.FormatInt(limits.MaxMessageBytes, 10),
+		// Pin the scheduler to a fixed small size: the worker runs one
+		// single-threaded script, and every OS thread the runtime starts adds
+		// its stack to RLIMIT_DATA on Linux 4.7+. Without the pin the worker's
+		// baseline data-segment use scales with the host's core count, so on a
+		// large host the memory bound is spent on threads before the script
+		// allocates anything.
+		"GOMAXPROCS=2",
 		"GORACE=atexit_sleep_ms=0",
 	}
 }

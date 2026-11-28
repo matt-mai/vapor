@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -92,5 +94,30 @@ func TestApplyWorkerLimitsHonorsInheritedHardLimit(t *testing.T) {
 				t.Fatalf("inherited hard limit below the bound: exit = %v, want exit code 3", runErr)
 			}
 		})
+	}
+}
+
+// TestWorkerEnvPinsGOMAXPROCS guards the trigger behind flaky "worker exceeded
+// the memory bound" failures on large hosts. The worker environment is rebuilt
+// from scratch, so without an explicit GOMAXPROCS the worker's scheduler size —
+// and with it the number of OS threads whose stacks count against RLIMIT_DATA on
+// Linux 4.7+ — defaults to the host's core count. The pin keeps the worker's
+// baseline data-segment use fixed, so the memory bound measures what the script
+// allocates rather than how many cores the build host has.
+func TestWorkerEnvPinsGOMAXPROCS(t *testing.T) {
+	t.Parallel()
+	const prefix = "GOMAXPROCS="
+	pinned := ""
+	for _, entry := range workerEnv("/tmp/vapor-sandbox-root", DefaultSandboxLimits()) {
+		if after, ok := strings.CutPrefix(entry, prefix); ok {
+			pinned = after
+		}
+	}
+	value, err := strconv.Atoi(pinned)
+	if err != nil {
+		t.Fatalf("worker environment does not pin GOMAXPROCS: %q", pinned)
+	}
+	if value < 1 || value > 4 {
+		t.Fatalf("worker GOMAXPROCS = %d, want a small fixed value independent of the host", value)
 	}
 }

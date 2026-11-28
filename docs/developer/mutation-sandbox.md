@@ -45,7 +45,8 @@ A script does not run in the build process. Vapor re-executes its own binary wit
 - a `chroot` to an empty directory, so the host filesystem is not visible;
 - a parent-death signal, so a killed build does not leave a worker behind;
 - `RLIMIT_DATA` to bound the heap, with `GOMEMLIMIT` set at three quarters of it;
-- `RLIMIT_CPU` for processor time.
+- `RLIMIT_CPU` for processor time;
+- a fixed small `GOMAXPROCS`, so the worker's OS threads do not scale with the host's core count.
 
 `RLIMIT_DATA` rather than `RLIMIT_AS` is a considered choice. Go reserves a large
 address space for the heap and runtime structures, so an address-space limit would
@@ -53,6 +54,13 @@ either be uselessly large or would kill the runtime before the script ran. The d
 segment limit bounds what the process actually maps, and requires Linux 4.7 or newer
 for `mmap` to count against it. The Go runtime needs roughly 128 MiB to start at all,
 which is why the memory bound is 512 MiB rather than something smaller.
+
+Because Linux 4.7+ also counts private anonymous mappings against `RLIMIT_DATA`, every
+OS thread stack the worker's runtime starts is part of that budget. The worker therefore
+pins `GOMAXPROCS` to a small fixed value instead of inheriting the host's core count: on
+a large host the runtime would otherwise spend the memory bound on thread stacks before
+the script allocates anything, and a script well inside the bound would die as "out of
+memory".
 
 `RLIMIT_CPU` counts whole seconds and rounds up, so a sub-second CPU bound would be
 enforced as a whole second. `Validate` refuses such a bound instead of silently
