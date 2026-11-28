@@ -80,9 +80,13 @@ suites still come from the catalogue or a declared repository.
 The archives are what a specification with whole packages and no repositories of its
 own is resolved against: every archive is bound for it, with the suites, components and
 keys it carries. A catalogue archive that matches a provider archive by name is bound to
-it the same way. Ubuntu's archive has no suites, so it contributes no package source on
-its own; a package-only Ubuntu image still has to declare a repository, and that is the
-specification's omission rather than something to guess at.
+it the same way. A catalogue names only the suites it slices from, so a mixed image --
+whole packages plus slices -- still gets the provider's remaining suites for its whole
+packages, at the priority of the catalogue binding. The slice keeps the suite the
+catalogue named; the package is free to resolve from the newer one. Ubuntu's archive has
+no suites, so it contributes no package source on its own; a package-only Ubuntu image
+still has to declare a repository, and that is the specification's omission rather than
+something to guess at.
 
 `BindingProvider` is handed to `BindArchives`, and build-time replay runs the same
 binding over the verified catalogue root before the lock is checked. That is what lets

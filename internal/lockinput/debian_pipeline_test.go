@@ -175,7 +175,7 @@ func (a *debianArchive) addSuite(t *testing.T, prefix string, trusted, untrusted
 	root := "/" + prefix + "/dists/" + suite.suite
 	var index strings.Builder
 	for _, pkg := range suite.packages {
-		payload := debianDeb(t, pkg.name, pkg.files)
+		payload := debianDeb(t, pkg.name, pkg.publishedVersion(), pkg.files)
 		a.files["/"+prefix+"/"+pkg.filename] = payload
 		sum := sha256.Sum256(payload)
 		fmt.Fprintf(&index, "Package: %s\nVersion: %s\nArchitecture: amd64\nFilename: %s\nSize: %d\nSHA256: %s\n\n",
@@ -246,9 +246,9 @@ func debianEntity(t *testing.T) *openpgp.Entity {
 }
 
 // debianDeb builds a DEB whose data member holds the given files.
-func debianDeb(t *testing.T, name string, files map[string]string) []byte {
+func debianDeb(t *testing.T, name, version string, files map[string]string) []byte {
 	t.Helper()
-	control := fmt.Sprintf("Package: %s\nVersion: 1.0\nArchitecture: amd64\n", name)
+	control := fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: amd64\n", name, version)
 	buffer := &bytes.Buffer{}
 	buffer.WriteString("!<arch>\n")
 	for _, member := range []struct {
@@ -449,6 +449,14 @@ func debianKeySnapshot(t *testing.T, entity *openpgp.Entity) []deb.KeySnapshot {
 // archive version, and the security archive is a second entry.
 func writeDebianCatalogue(t *testing.T, dir string, archive *debianArchive) {
 	t.Helper()
+	writeDebianCatalogueSuites(t, dir, archive, "[trixie, trixie-updates]")
+}
+
+// writeDebianCatalogueSuites writes that catalogue with the main archive's suites as a
+// YAML sequence. A catalogue names only the suites it slices from, so a mixed image can
+// leave the updates suite out.
+func writeDebianCatalogueSuites(t *testing.T, dir string, archive *debianArchive, suites string) {
+	t.Helper()
 	catalogueDir := filepath.Join(dir, "catalogue")
 	if err := os.MkdirAll(filepath.Join(catalogueDir, "slices"), 0o700); err != nil {
 		t.Fatal(err)
@@ -462,7 +470,7 @@ maintenance:
 archives:
   debian:
     version: trixie
-    suites: [trixie, trixie-updates]
+    suites: %s
     components: [main]
     priority: 10
     public-keys: [test]
@@ -477,7 +485,7 @@ public-keys:
     id: "%016X"
     armor: |
       %s
-`, archive.trusted.PrimaryKey.KeyId, keyArmor)
+`, suites, archive.trusted.PrimaryKey.KeyId, keyArmor)
 	if err := os.WriteFile(filepath.Join(catalogueDir, "chisel.yaml"), []byte(root), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1387,6 +1395,141 @@ func packageNames(packages []lock.Package) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// A catalogue that names only the suite it slices from is still the release's archive:
+// the whole packages of a mixed image keep resolving against the suites it left out, so
+// a point release published by the updates suite is not hidden behind the stable one.
+func TestDebianMixedImageResolvesWholePackagesFromUnnamedSuites(t *testing.T) {
+	t.Parallel()
+	archive := newDebianArchive(t,
+		debianSuiteDecl{suite: "trixie", codename: "trixie", packages: []debianPackage{
+			{name: "base-files", filename: "pool/base-files.deb", files: map[string]string{
+				"usr/lib/os-release": "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n"}},
+			{name: "openssl", filename: "pool/openssl.deb", files: map[string]string{
+				"usr/bin/openssl": "openssl-1.0\n"}},
+		}},
+		// trixie-updates publishes the same openssl one version later, which is the fix
+		// the stable suite does not have yet.
+		debianSuiteDecl{suite: "trixie-updates", codename: "trixie-updates", packages: []debianPackage{
+			{name: "openssl", version: "2.0", filename: "pool/openssl-2.deb", files: map[string]string{
+				"usr/bin/openssl": "openssl-2.0\n"}},
+		}},
+		debianSuiteDecl{suite: "trixie-security", codename: "trixie-security", component: "security",
+			validity: debianDeadline})
+	dir := t.TempDir()
+	// The catalogue names the stable suite only: the image slices base-files from it and
+	// lets the release supply openssl whole.
+	writeDebianCatalogueSuites(t, dir, archive, "[trixie]")
+	specPath := filepath.Join(dir, "mixed.yaml")
+	text := `version: 1
+name: debian-mixed
+image: example.invalid/debian-mixed
+distro: debian
+release: "13"
+platforms: [linux/amd64]
+contents:
+  catalogues:
+    - name: local
+      path: catalogue
+  packages:
+    - name: openssl
+  slices:
+    - catalogue: local
+      package: base-files
+      slice: release-info
+filesystem:
+  ca:
+    mode: append
+    sources: [certs/ca.pem]
+`
+	if err := os.WriteFile(specPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := spec.LoadSpec(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := cache.New(filepath.Join(dir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := debian.New("trixie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := &localDebian{Provider: provider, url: archive.main, securityURL: archive.secure,
+		keys: debianKeySnapshot(t, archive.trusted), securityKeys: debianKeySnapshot(t, archive.security)}
+	evidence, err := Collect(context.Background(), &Request{
+		Spec: loaded, SpecDir: dir, Provider: local, Cache: store, Now: debianNow,
+		Repository: func(url string, restricted bool) (Fetcher, error) {
+			if restricted {
+				return nil, fmt.Errorf("debian has no pro archive")
+			}
+			return pro.NewFetcher(archive.server.Client(), url, pro.Credentials{})
+		},
+		Artifacts: acquire.HTTPFetcher{Client: archive.server.Client()},
+		Git:       catalogue.CommandGit{},
+	})
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(evidence.Packages) != 1 {
+		t.Fatalf("packages = %#v, want openssl", evidence.Packages)
+	}
+	openssl := evidence.Packages[0]
+	if openssl.Name != "openssl" || openssl.Version != "2.0" {
+		t.Fatalf("package = %q %q, want the updates suite's 2.0", openssl.Name, openssl.Version)
+	}
+	suites := make(map[string]string)
+	for _, repository := range evidence.Repositories {
+		suites[repository.ID] = repository.Suite
+	}
+	if suites[openssl.Repository] != "trixie-updates" {
+		t.Fatalf("package repository = %q, want a suite record for trixie-updates in %v",
+			suites[openssl.Repository], suites)
+	}
+	// The slice keeps the suite the catalogue named, so filling the archive in for whole
+	// packages did not move slice resolution onto the updates suite.
+	if len(evidence.Slices) != 1 || suites[evidence.Slices[0].Repository] != "trixie" {
+		t.Fatalf("slices = %#v, want base-files from the catalogue's own suite", evidence.Slices)
+	}
+
+	defaults, err := verify.ProviderDefaults(context.Background(), local, loaded,
+		evidence.Catalogues, evidence.Repositories, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked, err := locking.AssembleWithDefaults(loaded, local, evidence, defaults)
+	if err != nil {
+		t.Fatalf("assemble: %v", err)
+	}
+	if verifyErr := lock.VerifyLockfileForProvider(loaded, locked, local.Release(), defaults); verifyErr != nil {
+		t.Fatalf("verify: %v", verifyErr)
+	}
+
+	archive.server.Close()
+	input, err := builder.Open(context.Background(), &builder.Inputs{
+		Spec: loaded, Lockfile: locked, Provider: local, Blobs: store,
+	})
+	if err != nil {
+		t.Fatalf("offline open: %v", err)
+	}
+	content, err := input.Content(context.Background(), "linux/amd64")
+	if err != nil {
+		t.Fatalf("content: %v", err)
+	}
+	tree, err := input.Assemble(context.Background(), content, "linux/amd64")
+	if err != nil {
+		t.Fatalf("assemble: %v", err)
+	}
+	binary, err := tree.Read("/usr/bin/openssl")
+	if err != nil {
+		t.Fatalf("openssl: %v", err)
+	}
+	if string(binary) != "openssl-2.0\n" {
+		t.Fatalf("openssl payload = %q, want the updates suite's binary", binary)
+	}
 }
 
 // A Debian lock is the whole build input, so two builds of one lock have to produce the

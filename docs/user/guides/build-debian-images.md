@@ -215,6 +215,10 @@ under `main`. Vapor accepts both spellings and records the plain one.
 Upstream Chisel publishes catalogues for Ubuntu only. A Debian image that needs slices
 uses a catalogue of your own.
 
+A catalogue lists only the suites its slices come from. An image that also names whole
+packages still takes them from every suite the release serves, so a package published
+only in a suite the catalogue does not use is still found, at its newest version.
+
 A Debian catalogue states the codename as the archive version and gives the maintenance
 dates Debian documents for that release:
 

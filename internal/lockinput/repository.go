@@ -261,23 +261,91 @@ func addProviderPlatform(request *Request, platform string, states map[string]*r
 	available := request.Provider.Archives()
 	for i := range available {
 		if providerArchiveBound(archives, platform, available[i].Name) {
+			if err := fillProviderSuites(request, platform, &available[i], states, archives); err != nil {
+				return err
+			}
 			continue
 		}
 		binding, err := providerBinding(request, platform, &available[i])
 		if err != nil {
 			return err
 		}
-		set := &archiveSet{platform: platform, archive: binding.Archive, binding: binding}
-		for _, suite := range binding.Archive.Suites {
-			state, err := addRepositoryState(request, &binding, platform, suite, states)
-			if err != nil {
-				return err
-			}
-			set.repos = append(set.repos, state)
+		if err := addBindingSet(request, platform, &binding, states, archives); err != nil {
+			return err
 		}
-		archives["provider\x00"+binding.Repository+"\x00"+platform] = set
 	}
 	return nil
+}
+
+// addBindingSet records one provider binding's suites and indexes them for whole-package
+// resolution and for the source their payloads are read from.
+func addBindingSet(request *Request, platform string, binding *slicespkg.Binding,
+	states map[string]*repository, archives map[string]*archiveSet) error {
+	set := &archiveSet{platform: platform, archive: binding.Archive, binding: *binding}
+	for _, suite := range binding.Archive.Suites {
+		state, err := addRepositoryState(request, binding, platform, suite, states)
+		if err != nil {
+			return err
+		}
+		set.repos = append(set.repos, state)
+	}
+	archives["provider\x00"+binding.Repository+"\x00"+platform] = set
+	return nil
+}
+
+// fillProviderSuites completes a provider archive that a catalogue binding represents
+// only in part. A catalogue names the suites it slices from, so binding it by name
+// must not cost whole packages the suites it left out: Debian publishes point releases
+// under the codename's updates suite, and a package the catalogue never mentions still
+// has to resolve to the newest reviewed version. The represented suites keep their
+// place, and the missing ones join them at the same priority, so between the two
+// suites the version decides exactly as it does for a package-only image.
+func fillProviderSuites(request *Request, platform string, archive *deb.SignedArchive,
+	states map[string]*repository, archives map[string]*archiveSet) error {
+	represented, priority, bound := providerSuites(archives, platform, archive.Name)
+	if !bound || priority < 0 {
+		// A negative priority keeps the archive out of the whole-package candidate set, so
+		// completing it would add suites nothing may resolve from.
+		return nil
+	}
+	missing := make([]string, 0, len(archive.Suites))
+	for _, suite := range archive.Suites {
+		if !represented[suite] {
+			missing = append(missing, suite)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	binding, err := providerBinding(request, platform, archive)
+	if err != nil {
+		return err
+	}
+	binding.Archive.Suites, binding.Archive.Priority = missing, priority
+	return addBindingSet(request, platform, &binding, states, archives)
+}
+
+// providerSuites collects the suites catalogues already bind for a provider archive. A
+// second catalogue may bind the same archive at another priority, so the highest wins:
+// the filled suites stay as competitive as the archive they come from, and the choice
+// does not depend on map order. The first binding seeds the priority, so an archive a
+// catalogue keeps out of the candidate set stays out rather than being raised to zero.
+func providerSuites(archives map[string]*archiveSet, platform, name string) (map[string]bool, int, bool) {
+	represented := make(map[string]bool)
+	priority, bound := 0, false
+	for _, set := range archives {
+		if set.platform != platform || !set.binding.ProviderDefault || set.binding.Repository != name {
+			continue
+		}
+		if !bound || set.binding.Archive.Priority > priority {
+			priority = set.binding.Archive.Priority
+		}
+		bound = true
+		for _, state := range set.repos {
+			represented[state.record.Suite] = true
+		}
+	}
+	return represented, priority, bound
 }
 
 func addSpecRepositories(request *Request, states map[string]*repository,
