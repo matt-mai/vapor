@@ -271,7 +271,7 @@ func (options *lockOptions) finish(cmd *cobra.Command, reporter *ui.Reporter, as
 		if err := reportPhase(reporter, 3, "compare", ""); err != nil {
 			return err
 		}
-		if err := options.compare(cmd, assembled); err != nil {
+		if err := options.compare(cmd, lockRoot, assembled); err != nil {
 			return err
 		}
 		return reporter.CompletePhase()
@@ -292,8 +292,11 @@ func reportPhase(reporter *ui.Reporter, number int, title, details string) error
 	})
 }
 
-func (options *lockOptions) compare(cmd *cobra.Command, assembled *lock.Lockfile) error {
-	previous, err := lock.LoadLockfile(options.output)
+// compare reads the existing lock through lockRoot, the pinned output directory,
+// so the pathname is not reopened after validation and cannot name a different
+// file by the time the comparison runs.
+func (options *lockOptions) compare(cmd *cobra.Command, lockRoot *os.Root, assembled *lock.Lockfile) error {
+	previous, err := lock.LoadLockfileIn(lockRoot, filepath.Base(options.output))
 	if err != nil {
 		return err
 	}

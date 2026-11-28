@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/matt-mai/vapor/internal/schema/contents"
 )
@@ -143,6 +145,87 @@ func TestLoadLockfile_ReadErrors(t *testing.T) {
 	lock, err = LoadLockfile(t.TempDir())
 	if lock != nil || err == nil || !strings.Contains(err.Error(), "read lock") {
 		t.Fatalf("directory: lock=%#v err=%v", lock, err)
+	}
+}
+
+// loadWithDeadline runs load and fails the test when it does not return: a plain
+// open of a FIFO with no writer blocks forever, so a regression must surface as a
+// failure here instead of a hung test run.
+func loadWithDeadline(t *testing.T, load func() (*Lockfile, error)) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		lock, err := load()
+		if lock != nil {
+			err = errors.New("non-nil lock returned")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("lock load blocked on a named pipe")
+		return nil
+	}
+}
+
+func TestLoadLockfile_RefusesANamedPipe(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "pipe.lock.yaml")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := loadWithDeadline(t, func() (*Lockfile, error) { return LoadLockfile(path) })
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("named pipe: err=%v", err)
+	}
+}
+
+func TestLoadLockfileIn_ReadsThroughThePinnedRoot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	name := "image.lock.yaml"
+	data := mustCanonicalYAML(t, canonicalVectorLock())
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := PinLockDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	loaded, err := LoadLockfileIn(root, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := loaded.CanonicalYAML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("pinned load changed the lock:\nwant:\n%s\ngot:\n%s", data, got)
+	}
+	if _, err := LoadLockfileIn(root, "absent.lock.yaml"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("absent name: err=%v", err)
+	}
+}
+
+func TestLoadLockfileIn_RefusesANamedPipe(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	name := "pipe.lock.yaml"
+	if err := syscall.Mkfifo(filepath.Join(dir, name), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := PinLockDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	err = loadWithDeadline(t, func() (*Lockfile, error) { return LoadLockfileIn(root, name) })
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("named pipe in pinned root: err=%v", err)
 	}
 }
 

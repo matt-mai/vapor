@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -194,6 +195,26 @@ func refuseOutputInputs(output, lockPath string, loaded *lock.Lockfile, store *c
 	return nil
 }
 
+// openBundleFile opens a bundle without blocking on a non-regular file:
+// O_NONBLOCK makes a FIFO's open return at once, and the type is checked on the
+// open handle before the archive is read.
+func openBundleFile(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, errors.New("bundle is not a regular file")
+	}
+	return file, nil
+}
+
 // outputAliases reports whether output names the same file as input, by resolved path
 // or, when both exist, by file identity so a hard link cannot slip past the path check.
 func outputAliases(output, input string) (bool, error) {
@@ -233,7 +254,7 @@ func (options *cacheOptions) unbundle(ctx context.Context, out io.Writer, bundle
 		return fmt.Errorf("%w: %v", errOperation, err)
 	}
 	defer release()
-	file, err := os.Open(bundlePath)
+	file, err := openBundleFile(bundlePath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
 	}
@@ -385,7 +406,9 @@ func collectLockPaths(args []string) ([]string, error) {
 }
 
 // walkLockPaths lists the locks below the working directory, skipping hidden
-// directories so a checkout's git and tool state is not walked.
+// directories so a checkout's git and tool state is not walked. Only regular
+// files are collected: a named pipe with a lock suffix would otherwise stall the
+// sweep while it holds the exclusive GC guard.
 func walkLockPaths() ([]string, error) {
 	var found []string
 	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, walkErr error) error {
@@ -398,7 +421,7 @@ func walkLockPaths() ([]string, error) {
 			}
 			return nil
 		}
-		if strings.HasSuffix(entry.Name(), ".lock.yaml") {
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".lock.yaml") {
 			found = append(found, filepath.ToSlash(path))
 		}
 		return nil

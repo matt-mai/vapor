@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -162,6 +163,33 @@ func TestRun_CacheGCNeedsALockToKeep(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "name a lock or use vaporize cache clean") {
 		t.Fatalf("stderr = %q", stderr.String())
+	}
+}
+
+// TestRun_CacheGCSkipsANamedPipeLock plants a FIFO with a lock suffix next to a real
+// lock. Discovery collects regular files only, so the sweep reports the real lock
+// instead of stalling on the pipe while it holds the exclusive GC guard.
+func TestRun_CacheGCSkipsANamedPipeLock(t *testing.T) {
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	t.Chdir(workspace.dir)
+	if err := syscall.Mkfifo(filepath.Join(workspace.dir, "pipe.lock.yaml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run([]string{"cache", "gc", "--cache-dir", workspace.cacheDir}, &stdout, &stderr)
+	}()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "referenced by 1 lock file") {
+			t.Fatalf("stdout = %q", stdout.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("cache gc blocked on a named pipe lock")
 	}
 }
 
@@ -445,6 +473,34 @@ func TestRun_CacheUnbundleRefusesAPlantedEntry(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "is not a cache path") {
 		t.Fatalf("stderr = %q, want the entry refused", stderr.String())
+	}
+}
+
+// TestRun_CacheUnbundleRefusesANamedPipe checks that a bundle path naming a FIFO is
+// refused at open instead of blocking the reader before the archive is validated.
+func TestRun_CacheUnbundleRefusesANamedPipe(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pipe := filepath.Join(dir, "bundle.tar")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run([]string{"cache", "unbundle", pipe, "--cache-dir", filepath.Join(dir, "cache")},
+			&stdout, &stderr)
+	}()
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("code = %d, stdout = %q", code, stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "not a regular file") {
+			t.Fatalf("stderr = %q, want the named pipe refused", stderr.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("cache unbundle blocked on a named pipe bundle")
 	}
 }
 
