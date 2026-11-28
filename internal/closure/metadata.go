@@ -309,24 +309,118 @@ func checkDynamicExpansion(data io.ReaderAt, file *elf.File) error {
 	if dynamic == nil {
 		return nil
 	}
+	if err := checkDynamicSegment(file, dynamic); err != nil {
+		return err
+	}
 	sections := []*elf.Section{dynamic}
 	if dynamic.Link != 0 && int(dynamic.Link) < len(file.Sections) {
 		sections = append(sections, file.Sections[dynamic.Link])
 	}
 	for _, section := range sections {
-		if claimed, ok := claimedExpansion(data, section); ok && claimed > maxMetadataSize {
-			return fmt.Errorf("%s: %w", section.Name, errMetadataLimit)
-		}
-		// A section read as it lies has no claim, so its own size bounds the read
-		// the preflight and every later reader would make of it.
-		if section.Flags&elf.SHF_COMPRESSED == 0 && section.Size > maxMetadataSize {
-			return fmt.Errorf("%s: %w", section.Name, errMetadataReadLimit)
+		if err := checkSectionExpansion(data, section); err != nil {
+			return err
 		}
 	}
 	if len(sections) == 2 {
-		return checkDynamicStrings(file, dynamic, sections[1])
+		if err := checkDynamicStrings(file, dynamic, sections[1]); err != nil {
+			return err
+		}
+		return checkLinkedStrtab(file, dynamic, sections[1])
 	}
 	return nil
+}
+
+// checkDynamicSegment refuses a dynamic section that does not describe the
+// PT_DYNAMIC segment. Every read of the dynamic entries goes through the
+// section, so it must be the segment the loader reads: a section elsewhere in
+// the file would certify entries the runtime never runs and miss ones it does.
+func checkDynamicSegment(file *elf.File, dynamic *elf.Section) error {
+	if prog := dynamicSegment(file); prog != nil && !sectionDescribesSegment(dynamic, prog) {
+		return errors.New("dynamic section does not describe the PT_DYNAMIC segment")
+	}
+	return nil
+}
+
+// checkSectionExpansion refuses one section whose read debug/elf would make grow
+// past maxMetadataSize bytes, whether through a compression claim or a plain size.
+func checkSectionExpansion(data io.ReaderAt, section *elf.Section) error {
+	if claimed, ok := claimedExpansion(data, section); ok && claimed > maxMetadataSize {
+		return fmt.Errorf("%s: %w", section.Name, errMetadataLimit)
+	}
+	// A section read as it lies has no claim, so its own size bounds the read
+	// the preflight and every later reader would make of it.
+	if section.Flags&elf.SHF_COMPRESSED == 0 && section.Size > maxMetadataSize {
+		return fmt.Errorf("%s: %w", section.Name, errMetadataReadLimit)
+	}
+	return nil
+}
+
+// checkLinkedStrtab verifies that the string table the dynamic section links to
+// describes the runtime string table. The loader resolves dynamic strings
+// through the DT_STRTAB entry of the PT_DYNAMIC segment — a virtual address a
+// PT_LOAD segment maps to a file offset, bounded by DT_STRSZ — while debug/elf
+// reads the linked section, so unless that section covers the runtime table the
+// names certified can differ from the names the loader resolves.
+func checkLinkedStrtab(file *elf.File, dynamic, strtab *elf.Section) error {
+	prog := dynamicSegment(file)
+	if prog == nil {
+		return nil
+	}
+	entries, err := dynamic.Data()
+	if err != nil {
+		return nil // left for the later read of the section to report
+	}
+	entrySize := 8
+	if file.Class == elf.ELFCLASS64 {
+		entrySize = 16
+	}
+	// The section was checked to start at the segment's offset, so the runtime
+	// entries are the first prog.Filesz bytes of the section data. The loader
+	// stops at the first null entry.
+	limit := min(uint64(len(entries)), prog.Filesz)
+	limit &^= uint64(entrySize - 1)
+	strtabAddr, strsz, haveStrtab := uint64(0), uint64(0), false
+scan:
+	for off := uint64(0); off+uint64(entrySize) <= limit; off += uint64(entrySize) {
+		tag, value := dynEntry(file.ByteOrder, file.Class, entries[off:])
+		switch tag {
+		case uint64(elf.DT_NULL):
+			break scan
+		case uint64(elf.DT_STRTAB):
+			strtabAddr, haveStrtab = value, true
+		case uint64(elf.DT_STRSZ):
+			strsz = value
+		}
+	}
+	if !haveStrtab {
+		return nil
+	}
+	offset, ok := vaddrFileOffset(file, strtabAddr)
+	if !ok {
+		return errors.New("runtime dynamic string table is not backed by a load segment")
+	}
+	// The linked section must cover the runtime string table, so every byte the
+	// loader reads from it is a byte debug/elf reads and bounds.
+	if strtab.Offset > offset || strsz > strtab.Size || offset-strtab.Offset > strtab.Size-strsz {
+		return errors.New("linked string table does not describe the runtime dynamic string table")
+	}
+	return nil
+}
+
+// vaddrFileOffset maps a virtual address to the file offset the PT_LOAD segment
+// backing it holds it at.
+func vaddrFileOffset(file *elf.File, vaddr uint64) (uint64, bool) {
+	for _, prog := range file.Progs {
+		if prog.Type != elf.PT_LOAD || vaddr < prog.Vaddr || vaddr-prog.Vaddr >= prog.Filesz {
+			continue
+		}
+		delta := vaddr - prog.Vaddr
+		if prog.Off > math.MaxUint64-delta {
+			return 0, false
+		}
+		return prog.Off + delta, true
+	}
+	return 0, false
 }
 
 // isStringDynTag reports whether debug/elf copies the value of a dynamic tag out of

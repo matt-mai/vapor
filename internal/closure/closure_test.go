@@ -25,6 +25,8 @@ const (
 	progInterp  = 3
 
 	dynNeeded  = 1
+	dynStrtab  = 5
+	dynStrsz   = 10
 	dynRpath   = 15
 	dynRunpath = 29
 	dynFlags1  = 0x6ffffffb
@@ -512,6 +514,94 @@ func TestCheck_ReportsDynamicSegmentWithoutSection(t *testing.T) {
 	err := closure.Check(tree, "linux/amd64")
 	if err == nil || !strings.Contains(err.Error(), "no dynamic section") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+// The loader runs the PT_DYNAMIC segment and resolves names through the
+// DT_STRTAB it points at, while the check reads the SHT_DYNAMIC section and the
+// string table that section's header links to. When the two disagree, certifying
+// the section's entries can leave a runtime dependency unchecked, so the object
+// is refused instead of certified.
+func TestCheck_RejectsDynamicMetadataThatDoesNotDescribeTheRuntime(t *testing.T) {
+	// The test objects map the whole file at virtual address 0, so a virtual
+	// address is the file offset of the byte it names.
+	strtabSize := func(out []byte) uint64 {
+		return binary.LittleEndian.Uint64(out[shoffOf(out)+2*64+32:])
+	}
+	// runtimeStrtab rewrites the last two entries of the dynamic section of an
+	// object built with a needed name and a runpath — DT_NEEDED, DT_RUNPATH,
+	// DT_NULL — into DT_STRSZ and DT_STRTAB naming the given table offset.
+	runtimeStrtab := func(out []byte, strtabOff uint64) {
+		dynamicOff := sectionOffset(out, 1)
+		binary.LittleEndian.PutUint64(out[dynamicOff+16:], dynStrsz)
+		binary.LittleEndian.PutUint64(out[dynamicOff+24:], strtabSize(out))
+		binary.LittleEndian.PutUint64(out[dynamicOff+32:], dynStrtab)
+		binary.LittleEndian.PutUint64(out[dynamicOff+40:], strtabOff)
+	}
+	tests := []struct {
+		name   string
+		object func(t *testing.T) []byte
+		want   string
+	}{
+		{
+			name: "dynamic section at another offset than the segment",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}})
+				// Point the .dynamic section header at the .dynstr data, leaving
+				// PT_DYNAMIC where it is.
+				binary.LittleEndian.PutUint64(out[shoffOf(out)+1*64+24:], sectionOffset(out, 2))
+				return out
+			},
+			want: "does not describe the PT_DYNAMIC segment",
+		},
+		{
+			name: "dynamic section ends before the segment does",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}})
+				// Shrink .dynamic by one entry, so the segment holds an entry the
+				// section never reads.
+				size := binary.LittleEndian.Uint64(out[shoffOf(out)+1*64+32:])
+				binary.LittleEndian.PutUint64(out[shoffOf(out)+1*64+32:], size-16)
+				return out
+			},
+			want: "does not describe the PT_DYNAMIC segment",
+		},
+		{
+			name: "linked string table is not the runtime one",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}, runpath: "/opt/lib"})
+				// The section still links to .dynstr, but the runtime segment
+				// names .shstrtab as its string table.
+				runtimeStrtab(out, sectionOffset(out, 3))
+				return out
+			},
+			want: "does not describe the runtime dynamic string table",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := vfs.New()
+			add(t, tree, "/usr/bin/app", tc.object(t))
+			err := closure.Check(tree, "linux/amd64")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	// The same shape whose section and linked string table do describe the
+	// runtime segment and string table is not refused for this reason; it still
+	// fails on the library it names.
+	out := build(t, elfSpec{needed: []string{"libc.so.6"}, runpath: "/opt/lib"})
+	runtimeStrtab(out, sectionOffset(out, 2))
+	tree := vfs.New()
+	add(t, tree, "/usr/bin/app", out)
+	err := closure.Check(tree, "linux/amd64")
+	if err != nil && strings.Contains(err.Error(), "does not describe") {
+		t.Fatalf("error = %v, want no correspondence refusal", err)
 	}
 }
 

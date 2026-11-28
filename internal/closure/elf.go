@@ -97,7 +97,8 @@ func checkDynamic(tree *vfs.Tree, t target, p string, file *elf.File, from *inhe
 		}
 	}
 	if !hasDynamicSection(file) {
-		return append(failures, errors.New("has PT_DYNAMIC but no dynamic section, so its libraries cannot be verified"))
+		return append(failures, errors.New(
+			"has PT_DYNAMIC but no dynamic section describing it, so its libraries cannot be verified"))
 	}
 	needed, err := importedLibraries(file)
 	if err != nil {
@@ -129,18 +130,41 @@ func dependency(tree *vfs.Tree, t target, name string, dirs []string) (string, b
 	return resolved, true, checkLoadable(tree, t, resolved, false)
 }
 
-// hasDynamicSection reports whether an object's dynamic segment can be read. A
-// segment without the section it describes cannot be verified at all.
+// hasDynamicSection reports whether an object's dynamic segment can be read
+// through the section debug/elf reads it from. The loader runs the PT_DYNAMIC
+// segment, while debug/elf reads the SHT_DYNAMIC section, so the section must
+// describe that segment — a section anywhere else in the file would let the
+// check read different entries than the runtime uses. A segment without the
+// section it describes cannot be verified at all.
 func hasDynamicSection(file *elf.File) bool {
 	found, err := guard(func() (bool, error) {
-		for _, prog := range file.Progs {
-			if prog.Type == elf.PT_DYNAMIC {
-				return file.SectionByType(elf.SHT_DYNAMIC) != nil, nil
-			}
+		prog := dynamicSegment(file)
+		if prog == nil {
+			return true, nil
 		}
-		return true, nil
+		section := file.SectionByType(elf.SHT_DYNAMIC)
+		return section != nil && sectionDescribesSegment(section, prog), nil
 	})
 	return err == nil && found
+}
+
+// dynamicSegment returns the object's PT_DYNAMIC segment, which is what the
+// loader reads, or nil when the object has none.
+func dynamicSegment(file *elf.File) *elf.Prog {
+	for _, prog := range file.Progs {
+		if prog.Type == elf.PT_DYNAMIC {
+			return prog
+		}
+	}
+	return nil
+}
+
+// sectionDescribesSegment reports whether the section's file range holds the
+// segment's file range entry-aligned. debug/elf reads the section starting at
+// its own offset, so only a section that starts where the segment starts and
+// reaches at least as far reads the same dynamic entries the loader runs.
+func sectionDescribesSegment(section *elf.Section, prog *elf.Prog) bool {
+	return section.Offset == prog.Off && section.Size >= prog.Filesz
 }
 
 // importedLibraries reads DT_NEEDED through guard, because the section walk behind
