@@ -407,6 +407,64 @@ func TestRun_CacheBundleRefusesTheLockfileAsOutput(t *testing.T) {
 	}
 }
 
+// A bundle published over one of the cached blobs it exports would replace a verified
+// input with a tar archive, so the output may not name a blob the lock references. The
+// blob must survive untouched and no archive may appear at its path.
+func TestRun_CacheBundleRefusesACachedBlobAsOutput(t *testing.T) {
+	t.Parallel()
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	blobPath := filepath.Join(workspace.cacheDir, "sha256", workspace.digest[:2], workspace.digest)
+	before, err := os.ReadFile(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"cache", "bundle", workspace.lockPath, "--cache-dir", workspace.cacheDir,
+		"--output", blobPath}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "is cached blob "+workspace.digest+" being bundled") {
+		t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+	}
+	after, err := os.ReadFile(blobPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("cached blob changed: %v", err)
+	}
+	store, err := cache.New(workspace.cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Verify(workspace.digest, int64(len(before))); err != nil {
+		t.Fatalf("cached blob no longer verifies: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(workspace.cacheDir, "sha256", workspace.digest[:2], ".vapor-bundle-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("temporary bundle files left behind: %v", leftovers)
+	}
+}
+
+// The same refusal must hold when the destination only spells the blob path relative to
+// the working directory, so the check compares resolved paths rather than raw strings.
+func TestRun_CacheBundleRefusesACachedBlobAsRelativeOutput(t *testing.T) {
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	t.Chdir(workspace.dir)
+	before, err := os.ReadFile(filepath.Join("cache", "sha256", workspace.digest[:2], workspace.digest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"cache", "bundle", "image.lock.yaml", "--cache-dir", "cache",
+		"--output", filepath.Join("cache", "sha256", workspace.digest[:2], workspace.digest)}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "being bundled") {
+		t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+	}
+	after, err := os.ReadFile(filepath.Join("cache", "sha256", workspace.digest[:2], workspace.digest))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("cached blob changed: %v", err)
+	}
+}
+
 // A lock naming something that is not a digest is still a decodable lock, so bundling
 // has to refuse it: the digest becomes a cache path, and a short one used to panic. No
 // archive may be published either way.

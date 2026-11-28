@@ -302,6 +302,10 @@ and package payloads of the repositories it used, its local inputs, catalogues a
 artifacts. Output layers are never included. A blob that two entries name is written
 once.
 
+The bundle file may not be the lock itself or one of the cached blobs it exports:
+`cache bundle` refuses such a destination instead of replacing an input with the
+archive.
+
 Nothing in a bundle is trusted on arrival. Each entry is hashed while it is stored and
 must match the digest its path names, and an entry that is not a cache path is refused.
 A blob the cache already holds is counted rather than stored again.

@@ -158,6 +158,18 @@ func (c *Cache) blobPath(digest string) string {
 	return filepath.Join(c.dir, "sha256", digest[:2], digest)
 }
 
+// BlobPath returns the path at which the cache stores the blob for digest. The digest
+// must be a valid SHA256 hex string, like every digest a lock records.
+func (c *Cache) BlobPath(digest string) (string, error) {
+	if c == nil || c.dir == "" {
+		return "", errors.New("cache is not initialized")
+	}
+	if err := checkDigest(digest); err != nil {
+		return "", err
+	}
+	return c.blobPath(digest), nil
+}
+
 func checkDigest(digest string) error {
 	if !validDigest(digest) {
 		return fmt.Errorf("invalid blob digest %q", digest)

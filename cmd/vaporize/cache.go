@@ -92,25 +92,55 @@ func (options *cacheOptions) bundle(out io.Writer, lockPath string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
 	}
-	if aliasErr := refuseOutputAlias(options.output, lockPath); aliasErr != nil {
+	output := resolveBundleOutput(options.output)
+	if aliasErr := refuseOutputInputs(output, lockPath, loaded, store); aliasErr != nil {
 		return fmt.Errorf("%w: %v", errOperation, aliasErr)
 	}
-	if err := publishBundle(out, loaded, store, options.output); err != nil {
+	if err := publishBundle(out, loaded, store, output); err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
 	}
 	return nil
 }
 
+// resolveBundleOutput resolves the bundle destination once, so the input check, the
+// temporary file, the rename and the cleanup all act on the same path instead of each
+// resolving it independently. Only the parent directory's symlinks are evaluated: a
+// link at the destination is an entry the rename replaces, not a location it follows.
+func resolveBundleOutput(output string) string {
+	parent, base := filepath.Split(output)
+	if parent == "" {
+		parent = "."
+	}
+	absolute, err := filepath.Abs(parent)
+	if err != nil {
+		return filepath.Clean(output)
+	}
+	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+		absolute = resolved
+	}
+	return filepath.Join(absolute, base)
+}
+
 // publishBundle writes the archive to a temporary file next to output and renames it
 // into place only when every blob verifies, so a failure publishes no archive and
-// leaves no temporary file behind.
-func publishBundle(out io.Writer, loaded *lock.Lockfile, store locking.BlobStore, output string) error {
+// leaves no temporary file behind. output is the resolved destination, so a parent
+// change between the check and the rename can neither strand the temporary file nor
+// move the rename away from the path that was checked.
+func publishBundle(out io.Writer, loaded *lock.Lockfile, store locking.BlobStore, output string) (err error) {
 	file, err := os.CreateTemp(filepath.Dir(output), ".vapor-bundle-*")
 	if err != nil {
 		return err
 	}
 	name := file.Name()
-	defer func() { _ = os.Remove(name) }()
+	published := false
+	defer func() {
+		if published {
+			return
+		}
+		if removeErr := os.Remove(name); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("remove temporary bundle file: %w", removeErr))
+		}
+	}()
 	count, bytes, bundleErr := locking.Bundle(loaded, store, file)
 	closeErr := file.Close()
 	if bundleErr != nil {
@@ -119,32 +149,64 @@ func publishBundle(out io.Writer, loaded *lock.Lockfile, store locking.BlobStore
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.Rename(name, output); err != nil {
-		return err
+	if renameErr := os.Rename(name, output); renameErr != nil {
+		return renameErr
 	}
+	published = true
 	_, writeErr := fmt.Fprintf(out, "wrote %s (%s) to %s\n", plural(count, "blob"), ui.HumanBytes(bytes), output)
 	return writeErr
 }
 
-// refuseOutputAlias stops a bundle from replacing the lock it is made from. The lock is
-// an input here, and the rename that publishes the bundle would leave a tar archive
-// where the next build expects a lockfile.
-func refuseOutputAlias(output, lockPath string) error {
-	outputInfo, err := os.Stat(output)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+// refuseOutputInputs stops a bundle from replacing an input it is made from. The lock
+// and every cached blob the lock references are inputs here, and the rename that
+// publishes the bundle would leave a tar archive where the next build expects one, so
+// the destination may not name any of them.
+func refuseOutputInputs(output, lockPath string, loaded *lock.Lockfile, store *cache.Cache) error {
+	if alias, err := outputAliases(output, lockPath); err != nil {
 		return err
-	}
-	lockInfo, err := os.Stat(lockPath)
-	if err != nil {
-		return err
-	}
-	if os.SameFile(outputInfo, lockInfo) {
+	} else if alias {
 		return fmt.Errorf("--output %s is the lockfile being bundled; choose another path", output)
 	}
+	blobs, err := locking.Blobs(loaded)
+	if err != nil {
+		return err
+	}
+	for i := range blobs {
+		blobPath, err := store.BlobPath(blobs[i].Digest)
+		if err != nil {
+			// Not a digest the cache could ever store; bundling refuses the blob itself.
+			continue
+		}
+		if alias, err := outputAliases(output, blobPath); err != nil {
+			return err
+		} else if alias {
+			return fmt.Errorf("--output %s is cached blob %s being bundled; choose another path", output, blobs[i].Digest)
+		}
+	}
 	return nil
+}
+
+// outputAliases reports whether output names the same file as input, by resolved path
+// or, when both exist, by file identity so a hard link cannot slip past the path check.
+func outputAliases(output, input string) (bool, error) {
+	if resolveBundleOutput(input) == output {
+		return true, nil
+	}
+	outputInfo, err := os.Stat(output)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	inputInfo, err := os.Stat(input)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(outputInfo, inputInfo), nil
 }
 
 func (options *cacheOptions) unbundle(out io.Writer, bundlePath string) error {
