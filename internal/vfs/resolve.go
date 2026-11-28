@@ -73,12 +73,19 @@ func validateUncleanPath(value string) error {
 	return nil
 }
 
+// maxSymlinkHops is the number of symlinks one lookup may follow, matching the
+// kernel's per-lookup limit: Linux refuses a path with ELOOP after 40 followed
+// links, so a longer finite chain is a runtime failure, not a resolution.
+const maxSymlinkHops = 40
+
 // resolver expands links component by component. budget bounds total work so a
-// pathological target cannot expand exponentially; active detects cycles.
+// pathological target cannot expand exponentially; active detects cycles; links
+// counts followed symlinks against the kernel's per-lookup hop limit.
 type resolver struct {
 	tree   *Tree
 	active map[string]bool
 	budget int
+	links  int
 	// requireExisting reports a missing component as an error instead of keeping
 	// it literally, matching the ENOENT a lookup in the image gets.
 	requireExisting bool
@@ -145,9 +152,15 @@ func (r *resolver) step(stack []string, part, origin string) ([]string, error) {
 }
 
 // expand resolves one link's target. An absolute target restarts at the root.
+// Each expansion is one hop against the kernel's per-lookup limit: a chain that
+// resolves here but would fail with ELOOP at runtime is refused.
 func (r *resolver) expand(stack []string, link, target string) ([]string, error) {
 	if r.active[link] {
 		return nil, fmt.Errorf("vfs symlink cycle at %q", link)
+	}
+	r.links++
+	if r.links > maxSymlinkHops {
+		return nil, fmt.Errorf("vfs path %q follows more than %d symlinks in one lookup", link, maxSymlinkHops)
 	}
 	r.active[link] = true
 	defer delete(r.active, link)

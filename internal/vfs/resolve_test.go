@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"fmt"
 	"io/fs"
 	"strings"
 	"testing"
@@ -263,6 +264,47 @@ func TestResolve_ExpansionIsBounded(t *testing.T) {
 	_, err := tree.Resolve("/a")
 	if err == nil || !strings.Contains(err.Error(), "symlink expansion limit") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+// The kernel refuses a lookup that follows more than 40 symlinks (ELOOP), so a
+// finite chain above that limit must fail here too: an image whose chain resolves
+// at build time but not at runtime would build and then fail to start.
+func TestResolve_SymlinkHopLimitMatchesTheKernel(t *testing.T) {
+	chain := func(tree *Tree, links int) error {
+		if err := tree.File("/real", nil, attrs(0o644)); err != nil {
+			return err
+		}
+		if err := tree.Symlink("/l1", "/real", attrs(0o777)); err != nil {
+			return err
+		}
+		for i := 2; i <= links; i++ {
+			if err := tree.Symlink(fmt.Sprintf("/l%d", i), fmt.Sprintf("/l%d", i-1), attrs(0o777)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	resolvers := map[string]func(*Tree, string) (string, error){
+		"Resolve":         func(t *Tree, p string) (string, error) { return t.Resolve(p) },
+		"ResolveUnclean":  func(t *Tree, p string) (string, error) { return t.ResolveUnclean(p) },
+		"ResolveExisting": func(t *Tree, p string) (string, error) { return t.ResolveExisting(p) },
+	}
+	for name, resolve := range resolvers {
+		t.Run(name, func(t *testing.T) {
+			// Exactly 40 followed links is still within the kernel's limit.
+			tree := mustTree(t, func(tree *Tree) error { return chain(tree, 40) })
+			got, err := resolve(tree, "/l40")
+			if err != nil || got != "/real" {
+				t.Fatalf("40-link chain = %q, %v; want /real, nil", got, err)
+			}
+			// The 41st hop is ELOOP at runtime, so it is an error here.
+			tree = mustTree(t, func(tree *Tree) error { return chain(tree, 41) })
+			if _, err := resolve(tree, "/l41"); err == nil ||
+				!strings.Contains(err.Error(), "more than 40 symlinks") {
+				t.Fatalf("41-link chain error = %v, want the hop limit refusal", err)
+			}
+		})
 	}
 }
 

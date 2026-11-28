@@ -90,6 +90,8 @@ kernel's in one respect and identical in another:
 - `..` above the root stays at the root. Clipping is the behaviour a process inside
   the image would see, and the tree models the image, not the host.
 - Resolution is bounded by a step budget, so a symlink loop fails instead of spinning.
+- One lookup follows at most 40 symlinks, the kernel's per-lookup limit: a longer
+  finite chain would resolve at build time and then fail with ELOOP at runtime.
 
 `ResolveUnclean` exists for callers that hold a path with `..` in it and want the
 filesystem's interpretation rather than a lexical guess, while still allowing missing

@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -71,6 +72,38 @@ func TestCheckCommand_FollowsSymlinks(t *testing.T) {
 	declared := container.Container{Entrypoint: []string{"/bin/sh"}}
 	if err := checkCommand(tree, &declared); err != nil {
 		t.Fatalf("checkCommand = %v", err)
+	}
+}
+
+// The kernel refuses to follow more than 40 symlinks in one lookup (ELOOP), so an
+// entrypoint reached through a longer chain cannot start even though it exists.
+func TestCheckCommand_RejectsAnEntrypointBeyondTheSymlinkHopLimit(t *testing.T) {
+	chain := func(t *testing.T, tree *vfs.Tree, links int) {
+		t.Helper()
+		if err := tree.File("/usr/bin/server", []byte("binary"), vfs.Attrs{Mode: 0o755}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.Symlink("/l1", "/usr/bin/server", vfs.Attrs{Origin: vfs.Origin{Path: "test"}}); err != nil {
+			t.Fatal(err)
+		}
+		for i := 2; i <= links; i++ {
+			if err := tree.Symlink(fmt.Sprintf("/l%d", i), fmt.Sprintf("/l%d", i-1), vfs.Attrs{Origin: vfs.Origin{Path: "test"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tree := vfs.New()
+	chain(t, tree, 40)
+	declared := container.Container{Entrypoint: []string{"/l40"}}
+	if err := checkCommand(tree, &declared); err != nil {
+		t.Fatalf("40-link chain rejected: %v", err)
+	}
+	tree = vfs.New()
+	chain(t, tree, 41)
+	declared = container.Container{Entrypoint: []string{"/l41"}}
+	err := checkCommand(tree, &declared)
+	if err == nil || !strings.Contains(err.Error(), "more than 40 symlinks") {
+		t.Fatalf("checkCommand = %v, want the hop limit refusal", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package closure_test
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -279,6 +280,54 @@ func TestCheck_DanglingLibrarySymlinkIsMissing(t *testing.T) {
 	err := closure.Check(tree, "linux/amd64")
 	if err == nil || !strings.Contains(err.Error(), "needs libgone.so") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+// The loader gives up with ELOOP after 40 followed symlinks, so a dependency
+// reachable only through a longer chain is not in the image as far as it is
+// concerned — for a name-only lookup and for a name that is itself a path.
+func TestCheck_LibraryBeyondTheSymlinkHopLimitIsMissing(t *testing.T) {
+	chain := func(t *testing.T, tree *vfs.Tree, dir string, links int) {
+		t.Helper()
+		addLibrary(t, tree, dir+"/libx.so.1", build(t, elfSpec{}))
+		addLink(t, tree, dir+"/l1", "libx.so.1")
+		for i := 2; i <= links; i++ {
+			addLink(t, tree, fmt.Sprintf("%s/l%d", dir, i), fmt.Sprintf("l%d", i-1))
+		}
+	}
+	tree := vfs.New()
+	chain(t, tree, "/opt/lib", 40)
+	add(t, tree, "/usr/bin/user", build(t, elfSpec{
+		needed:  []string{"l40"},
+		runpath: "/opt/lib",
+	}))
+	add(t, tree, "/usr/bin/pathed", build(t, elfSpec{
+		needed: []string{"/opt/lib/l40"},
+	}))
+	if err := closure.Check(tree, "linux/amd64"); err != nil {
+		t.Fatalf("Check with 40-link chains: %v", err)
+	}
+
+	tree = vfs.New()
+	chain(t, tree, "/opt/lib", 41)
+	add(t, tree, "/usr/bin/user", build(t, elfSpec{
+		needed:  []string{"l41"},
+		runpath: "/opt/lib",
+	}))
+	add(t, tree, "/usr/bin/pathed", build(t, elfSpec{
+		needed: []string{"/opt/lib/l41"},
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil {
+		t.Fatal("expected failures for the 41-link chains")
+	}
+	for _, want := range []string{
+		"/usr/bin/user: needs l41, which is not in the image",
+		"/usr/bin/pathed: needs /opt/lib/l41, which is not in the image",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want %q", err, want)
+		}
 	}
 }
 
