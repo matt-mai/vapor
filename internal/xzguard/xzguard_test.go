@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ulikunitz/xz"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 // compress returns an xz payload whose blocks declare the given dictionary.
@@ -56,6 +57,132 @@ func TestCheckRejectsABlockOverTheLimit(t *testing.T) {
 	if !strings.Contains(err.Error(), "over the 1 MiB limit") {
 		t.Fatalf("error does not name the limit: %v", err)
 	}
+}
+
+// withDictionaryCode returns a copy of a real payload whose block header
+// declares the given LZMA2 dictionary code. Only the property byte and the
+// header CRC change, so the stream stays valid and Check reads the new value.
+func withDictionaryCode(t *testing.T, payload []byte, code byte) []byte {
+	t.Helper()
+	out := append([]byte{}, payload...)
+	header := streamHeaderLen
+	size := (int(out[header]) + 1) * 4
+	end := header + size
+	// A single-filter header is "id, property length, property"; take the
+	// property byte that follows the LZMA2 filter id.
+	at := bytes.Index(out[header:end], []byte{lzmaFilterID, lzmaFilterLen})
+	if at < 0 {
+		t.Fatalf("no LZMA2 filter property in the block header")
+	}
+	out[header+at+2] = code
+	binary.LittleEndian.PutUint32(out[end-blockCRCLen:end],
+		crc32.ChecksumIEEE(out[header:end-blockCRCLen]))
+	return out
+}
+
+// TestCheckMatchesTheDeclaredDictionaryAcrossSizes is agreement across the whole
+// encodable range instead of one boundary case: for every dictionary code the
+// format can encode, Check accepts exactly when the declared dictionary is
+// within the limit.
+//
+// The payloads are one real stream whose header property is rewritten, not
+// forty encoder runs. Asking the encoder for code 40 builds a 1.5 GiB dictionary
+// window, and the first version of this test asked for exactly that in a loop;
+// the OOM killer took the host twice. Check only reads the header, so rewriting
+// the header is the whole input it needs.
+func TestCheckMatchesTheDeclaredDictionaryAcrossSizes(t *testing.T) {
+	base := compress(t, 8<<20, bytes.Repeat([]byte("hello world\n"), 1000))
+	for _, limit := range []int{1 << 20, 8 << 20, 12 << 20, MaxDictionarySize, 256 << 20} {
+		for code := byte(0); code <= 40; code++ {
+			declared, err := lzma.DecodeDictCap(code)
+			if err != nil {
+				t.Fatalf("code %d: %v", code, err)
+			}
+			payload := withDictionaryCode(t, base, code)
+			err = Check(payload, limit)
+			if declared > int64(limit) {
+				if err == nil || !strings.Contains(err.Error(), "over the") {
+					t.Fatalf("limit %d MiB, declared %d MiB: should be rejected for the dictionary, got: %v",
+						limit>>20, declared>>20, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("limit %d MiB, declared %d MiB: should pass the dictionary check: %v",
+					limit>>20, declared>>20, err)
+			}
+		}
+	}
+}
+
+// TestCheckAndDecoderAgreeAcrossPayloads is agreement across the container
+// variants — every check type, one or many blocks — instead of a single sampled
+// allocation: for each, whatever Check accepts, the library decodes back to the
+// original payload.
+//
+// Every dictionary here is small on purpose. The encoder and the decoder really
+// do reserve a window of the size a header declares, so a case that declares
+// 256 MiB costs the test process that much. The bound Check enforces does not
+// depend on the payload or the window being large; TestLibraryIgnoresTheLimit
+// covers the library's own behavior at the smallest size that still shows it,
+// and the dictionary range is covered by
+// TestCheckMatchesTheDeclaredDictionaryAcrossSizes without decoding anything.
+func TestCheckAndDecoderAgreeAcrossPayloads(t *testing.T) {
+	payload := bytes.Repeat([]byte("Package: base-files\nVersion: 13.1\n"), 5000)
+	for _, tc := range []struct {
+		name       string
+		dictionary int
+		checkSum   byte
+		noCheck    bool
+		blockSize  int64
+	}{
+		{"crc32", 1 << 20, xz.CRC32, false, 0},
+		{"crc64", 2 << 20, xz.CRC64, false, 0},
+		{"sha256", 4 << 20, xz.SHA256, false, 0},
+		{"none", 1 << 20, 0, true, 0},
+		{"multi-block", 1 << 20, xz.CRC64, false, 64 << 10},
+		{"multi-block crc32", 1 << 20, xz.CRC32, false, 32 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+			writer, err := xz.WriterConfig{
+				DictCap:    tc.dictionary,
+				CheckSum:   tc.checkSum,
+				NoCheckSum: tc.noCheck,
+				BlockSize:  tc.blockSize,
+			}.NewWriter(&buffer)
+			if err != nil {
+				t.Fatalf("writer: %v", err)
+			}
+			if _, err = writer.Write(payload); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if err = writer.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			data := buffer.Bytes()
+			if err = Check(data, MaxDictionarySize); err != nil {
+				t.Fatalf("Check rejected a payload within the limit: %v", err)
+			}
+			decoded, err := io.ReadAll(mustReader(t, data))
+			if err != nil {
+				t.Fatalf("the library failed a payload it wrote: %v", err)
+			}
+			if !bytes.Equal(decoded, payload) {
+				t.Fatal("the decoder did not reproduce the payload")
+			}
+		})
+	}
+}
+
+// mustReader opens the payload the way a caller does after Check accepts it.
+func mustReader(t *testing.T, data []byte) io.Reader {
+	t.Helper()
+	reader, err := xz.ReaderConfig{DictCap: MaxDictionarySize}.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("reader: %v", err)
+	}
+	return reader
 }
 
 // TestLibraryIgnoresTheLimit pins why this package exists. If a future

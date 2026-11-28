@@ -398,6 +398,23 @@ past it, so the check would validate one header while the decoder allocated from
 another. All three xz readers use it — indexes, package members and archive
 artifacts — so there is one policy rather than three copies of a constant.
 
+What this preflight establishes, exactly: after `Check` returns nil, every block
+of every stream in that payload declares a dictionary of at most the limit, and
+the bytes validated are the bytes a decoder constructed afterwards would read,
+because blocks are delimited by the same LZMA2 chunk-header walk on both sides.
+What it does not establish: it is not a bound at the point of allocation. The
+decoder still allocates whatever the block headers it decodes declare, and the
+library offers no hook to cap that; the ceiling holds only because `Check` ran
+first on the same bytes, and only for as long as the decoder keeps delimiting
+blocks the way the check walks them. A payload that reaches a decoder without
+passing `Check` — a new reader that forgets the call — is not bounded at all.
+The tests in `internal/xzguard` pin this agreement structurally (the decoder and
+the check walk identical block extents) and across every dictionary code the
+format can encode and every container variant — check types, one and many
+blocks — rather than by sampling one allocation; they do not prove the decoder
+stays within the cap for every payload, which is why the check must stay on
+every read path.
+
 The library has no fix to upgrade to: v0.6 removes the setting and derives the
 window from the stream, which is worse. `TestDecoderWalksTheSameBlocksAsCheck`
 pins that the decoder delimits blocks by the same chunk walk the check performs.
