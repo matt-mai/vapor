@@ -2,6 +2,7 @@ package catalogue
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,14 +12,14 @@ import (
 )
 
 func TestArchiveBudgetReaderRejectsOversize(t *testing.T) {
-	reader := &archiveBudgetReader{reader: bytes.NewReader([]byte("12345")), limit: 4}
+	reader := &archiveBudgetReader{ctx: context.Background(), reader: bytes.NewReader([]byte("12345")), limit: 4}
 	if _, err := io.ReadAll(reader); err == nil {
 		t.Fatal("oversized stream accepted")
 	}
 }
 
 func TestArchiveBudgetReaderAcceptsLimit(t *testing.T) {
-	reader := &archiveBudgetReader{reader: bytes.NewReader([]byte("1234")), limit: 4}
+	reader := &archiveBudgetReader{ctx: context.Background(), reader: bytes.NewReader([]byte("1234")), limit: 4}
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,8 @@
 package catalogue
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -13,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/gzip"
 
 	"github.com/matt-mai/vapor/internal/cache"
 )
@@ -497,7 +501,7 @@ func TestRepositorySizeIgnoresVanishedEntries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "pack"), make([]byte, 12), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	size, err := repositorySize(dir)
+	size, err := repositorySize(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("repositorySize: %v", err)
 	}
@@ -506,11 +510,25 @@ func TestRepositorySizeIgnoresVanishedEntries(t *testing.T) {
 	}
 }
 
+// The size walk must stop at the deadline: a canceled acquisition cannot be
+// held by measuring the repository it was fetching into.
+func TestRepositorySizeStopsOnCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pack"), make([]byte, 12), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := repositorySize(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("repositorySize error = %v, want context.Canceled", err)
+	}
+}
+
 // A final measurement that cannot run must fail closed: a missing repository
 // root is an error, not a size of zero that reads as "under the limit".
 func TestRepositorySizeFailsClosedOnUnreadableRoot(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := repositorySize(filepath.Join(dir, "missing")); err == nil {
+	if _, err := repositorySize(context.Background(), filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("repositorySize of a missing repository = nil error, want a measurement failure")
 	}
 }
@@ -557,10 +575,10 @@ func TestRepositorySizeStrictFailsClosedOnUnreadableDescendant(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
-	if _, err := repositorySizeStrict(dir); err == nil {
+	if _, err := repositorySizeStrict(context.Background(), dir); err == nil {
 		t.Fatal("repositorySizeStrict with an unreadable descendant = nil error, want a measurement failure")
 	}
-	if _, err := repositorySize(dir); err != nil {
+	if _, err := repositorySize(context.Background(), dir); err != nil {
 		t.Fatalf("repositorySize with an unreadable descendant: %v", err)
 	}
 }
@@ -600,5 +618,110 @@ func TestFetchRemoteCommitFailsClosedOnIncompleteFinalMeasurement(t *testing.T) 
 	_, err := fetchRemoteArchiveWithLimits(context.Background(), runner, "https://example.com/catalogue", commit, limits)
 	if err == nil || err.Error() != "catalogue temporary storage could not be measured" {
 		t.Fatalf("error = %v, want the fail-closed measurement error", err)
+	}
+}
+
+func smallGzipArchive(t *testing.T) []byte {
+	t.Helper()
+	var tarBuf bytes.Buffer
+	writer := tar.NewWriter(&tarBuf)
+	body := []byte("format: v3\n")
+	header := &tar.Header{Name: "chisel.yaml", Mode: 0o644, Size: int64(len(body))}
+	if err := writer.WriteHeader(header); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var gz bytes.Buffer
+	gzipWriter := gzip.NewWriter(&gz)
+	if _, err := gzipWriter.Write(tarBuf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return gz.Bytes()
+}
+
+// blockingStore stands in for a cache write still streaming when the
+// acquisition deadline hits: it keeps reading until the context-bound reader
+// reports the cancellation.
+type blockingStore struct {
+	sawCancellation bool
+}
+
+func (s *blockingStore) Store(reader io.Reader, _ string, _ int64) error {
+	buffer := make([]byte, 512)
+	for {
+		_, err := reader.Read(buffer)
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, io.EOF):
+			time.Sleep(time.Millisecond)
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+			s.sawCancellation = true
+			return err
+		default:
+			return err
+		}
+	}
+}
+
+// The acquisition deadline must also bound snapshot creation and cache writes:
+// a lock that missed its deadline must not keep publishing blobs past it.
+func TestResolveRemoteDeadlineStopsCacheWrite(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	archive := smallGzipArchive(t)
+	runner := funcGit(func(_ context.Context, _ int64, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		switch {
+		case strings.Contains(command, " rev-parse "):
+			return []byte(commit + "\n"), nil
+		case strings.Contains(command, " archive "):
+			return archive, nil
+		}
+		return nil, nil
+	})
+	store := &blockingStore{}
+	limits := remoteLimits{timeout: 50 * time.Millisecond, storage: MaxRemoteRepositorySize, poll: time.Hour}
+	_, err := resolveRemoteWithLimits(context.Background(), runner,
+		RemoteSource{URL: "https://example.com/catalogue", Commit: &commit}, store, limits)
+	if err == nil || err.Error() != "catalogue acquisition timed out" {
+		t.Fatalf("error = %v, want the acquisition timeout", err)
+	}
+	if !store.sawCancellation {
+		t.Fatal("cache write did not observe the acquisition deadline")
+	}
+}
+
+// Canceling the context kills git, but a helper git spawned can keep the
+// inherited standard output pipe open. WaitDelay must bound that wait, or Run
+// blocks on the helper long past the deadline.
+func TestCommandGitRunReturnsWhenHelperHoldsPipe(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git executable is required for catalogue acquisition tests")
+	}
+	original := gitWaitDelay
+	gitWaitDelay = 100 * time.Millisecond
+	t.Cleanup(func() { gitWaitDelay = original })
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	// The "hang" alias runs `sleep 30` through a shell, so the sleeping helper
+	// outlives the killed git process while holding the standard output pipe.
+	_, err := (CommandGit{}).Run(ctx, maxGitResponseSize, "-c", "alias.hang=!sleep 30", "hang")
+	if err == nil {
+		t.Fatal("expected an error from the canceled git command")
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("Run waited %v on a helper holding the pipe; WaitDelay did not bound it", elapsed)
 	}
 }

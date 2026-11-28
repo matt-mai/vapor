@@ -3,6 +3,7 @@ package catalogue
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -46,10 +47,10 @@ func TestSnapshotArchiveHeaderLimitInjectable(t *testing.T) {
 		}
 		return gz.Bytes()
 	}
-	if _, limitErr := snapshotArchiveWithHeaderLimit(build(maxHeaders), store, maxHeaders); limitErr != nil {
+	if _, limitErr := snapshotArchiveWithHeaderLimit(context.Background(), build(maxHeaders), store, maxHeaders); limitErr != nil {
 		t.Fatalf("archive at the limit rejected: %v", limitErr)
 	}
-	_, limitErr := snapshotArchiveWithHeaderLimit(build(maxHeaders+1), store, maxHeaders)
+	_, limitErr := snapshotArchiveWithHeaderLimit(context.Background(), build(maxHeaders+1), store, maxHeaders)
 	if limitErr == nil || !strings.Contains(limitErr.Error(), "headers") {
 		t.Fatalf("error = %v, want the header bound", limitErr)
 	}
@@ -85,11 +86,11 @@ func TestSnapshotArchiveHeaderLimitCountsMetadataHeaders(t *testing.T) {
 	}
 	for _, format := range []tar.Format{tar.FormatPAX, tar.FormatGNU} {
 		// Two header blocks per entry: the metadata header plus the entry.
-		if _, err := snapshotArchiveWithHeaderLimit(build(format), store, 2*entries); err != nil {
+		if _, err := snapshotArchiveWithHeaderLimit(context.Background(), build(format), store, 2*entries); err != nil {
 			t.Fatalf("format %v: archive at the header limit rejected: %v", format, err)
 		}
 		// One header short of the entry count in returned entries alone.
-		_, limitErr := snapshotArchiveWithHeaderLimit(build(format), store, entries)
+		_, limitErr := snapshotArchiveWithHeaderLimit(context.Background(), build(format), store, entries)
 		if limitErr == nil || !strings.Contains(limitErr.Error(), "headers") {
 			t.Fatalf("format %v: error = %v, want the header bound", format, limitErr)
 		}

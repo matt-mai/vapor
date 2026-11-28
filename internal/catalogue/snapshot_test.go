@@ -3,8 +3,10 @@ package catalogue_test
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -156,7 +158,7 @@ func TestSnapshotArchive_MatchesDirectory(t *testing.T) {
 		tarItem{header: tar.Header{Name: "./empty/", Typeflag: tar.TypeDir, Mode: 0o755}},
 	)
 	store := newStore(t)
-	fromArchive, err := catalogue.SnapshotArchive(data, store)
+	fromArchive, err := catalogue.SnapshotArchive(context.Background(), data, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +186,7 @@ func TestSnapshotArchive_MatchesDirectory(t *testing.T) {
 	}
 
 	compressed := gzipData(t, data)
-	gzipped, err := catalogue.SnapshotArchive(compressed, store)
+	gzipped, err := catalogue.SnapshotArchive(context.Background(), compressed, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +216,7 @@ func TestSnapshotArchive_RejectsUnsafeEntries(t *testing.T) {
 	}
 	for name, items := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := catalogue.SnapshotArchive(tarData(t, false, items...), newStore(t)); err == nil {
+			if _, err := catalogue.SnapshotArchive(context.Background(), tarData(t, false, items...), newStore(t)); err == nil {
 				t.Fatal("unsafe archive accepted")
 			}
 		})
@@ -224,17 +226,17 @@ func TestSnapshotArchive_RejectsUnsafeEntries(t *testing.T) {
 func TestSnapshotArchive_RejectsTruncationAndOversize(t *testing.T) {
 	t.Parallel()
 	truncated := tarData(t, true, tarItem{header: tar.Header{Name: "a", Mode: 0o644, Size: 10}, body: "abc"})
-	if _, err := catalogue.SnapshotArchive(truncated, newStore(t)); err == nil {
+	if _, err := catalogue.SnapshotArchive(context.Background(), truncated, newStore(t)); err == nil {
 		t.Fatal("truncated archive accepted")
 	}
 	oversize := tarData(t, true, tarItem{header: tar.Header{Name: "a", Mode: 0o644, Size: catalogue.MaxTreeFileSize + 1}})
-	if _, err := catalogue.SnapshotArchive(oversize, newStore(t)); err == nil {
+	if _, err := catalogue.SnapshotArchive(context.Background(), oversize, newStore(t)); err == nil {
 		t.Fatal("oversized archive entry accepted")
 	}
-	if _, err := catalogue.SnapshotArchive([]byte("not tar"), newStore(t)); err == nil {
+	if _, err := catalogue.SnapshotArchive(context.Background(), []byte("not tar"), newStore(t)); err == nil {
 		t.Fatal("invalid archive accepted")
 	}
-	if _, err := catalogue.SnapshotArchive([]byte{0x1f, 0x8b, 0x00}, newStore(t)); err == nil {
+	if _, err := catalogue.SnapshotArchive(context.Background(), []byte{0x1f, 0x8b, 0x00}, newStore(t)); err == nil {
 		t.Fatal("invalid gzip archive accepted")
 	}
 }
@@ -247,7 +249,7 @@ func TestSnapshotArchive_RejectsCorruptGzipTrailer(t *testing.T) {
 	valid := gzipData(t, tarData(t, false, tarItem{
 		header: tar.Header{Name: "a", Mode: 0o644, Size: 1}, body: "x",
 	}))
-	if _, err := catalogue.SnapshotArchive(valid, newStore(t)); err != nil {
+	if _, err := catalogue.SnapshotArchive(context.Background(), valid, newStore(t)); err != nil {
 		t.Fatalf("valid archive rejected: %v", err)
 	}
 	cases := map[string]int{
@@ -258,7 +260,7 @@ func TestSnapshotArchive_RejectsCorruptGzipTrailer(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			corrupt := bytes.Clone(valid)
 			corrupt[offset] ^= 0xff
-			if _, err := catalogue.SnapshotArchive(corrupt, newStore(t)); err == nil {
+			if _, err := catalogue.SnapshotArchive(context.Background(), corrupt, newStore(t)); err == nil {
 				t.Fatal("corrupt gzip trailer accepted")
 			}
 		})
@@ -340,6 +342,32 @@ func writeFile(t *testing.T, name, content string, mode os.FileMode) {
 	if err := os.WriteFile(name, []byte(content), mode); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A canceled acquisition context must stop the snapshot before it writes to
+// the cache: a lock that missed its deadline must not keep publishing blobs.
+func TestSnapshotArchiveStopsWhenContextIsCanceled(t *testing.T) {
+	t.Parallel()
+	data := tarData(t, false, tarItem{header: tar.Header{Name: "a", Mode: 0o644, Size: 1}, body: "x"})
+	store := &countingStore{inner: newStore(t)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := catalogue.SnapshotArchive(ctx, data, store); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if store.calls != 0 {
+		t.Fatalf("cache writes ran after cancellation: %d", store.calls)
+	}
+}
+
+type countingStore struct {
+	inner catalogue.BlobStore
+	calls int
+}
+
+func (s *countingStore) Store(reader io.Reader, digest string, size int64) error {
+	s.calls++
+	return s.inner.Store(reader, digest, size)
 }
 
 func containsEntry(entries []catalogue.Entry, name string, kind catalogue.EntryKind) bool {

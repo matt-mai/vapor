@@ -3,6 +3,7 @@ package catalogue
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -64,17 +65,25 @@ func SnapshotDirectory(specDir, declaredPath string, store BlobStore) (Tree, err
 }
 
 // SnapshotArchive validates and caches a verified tar or tar.gz catalogue
-// archive, then returns its canonical tree.
-func SnapshotArchive(data []byte, store BlobStore) (Tree, error) {
-	return snapshotArchiveWithHeaderLimit(data, store, MaxArchiveHeaders)
+// archive, then returns its canonical tree. The walk and every cache write
+// stop as soon as ctx is done, so a canceled acquisition does not keep
+// writing past its deadline.
+func SnapshotArchive(ctx context.Context, data []byte, store BlobStore) (Tree, error) {
+	if ctx == nil {
+		return Tree{}, errors.New("snapshot context must not be nil")
+	}
+	return snapshotArchiveWithHeaderLimit(ctx, data, store, MaxArchiveHeaders)
 }
 
 // snapshotArchiveWithHeaderLimit is SnapshotArchive with an explicit header
 // limit. Walking the real limit means processing a hundred thousand headers, so
 // the header-bound test passes a small one.
-func snapshotArchiveWithHeaderLimit(data []byte, store BlobStore, maxHeaders int) (Tree, error) {
+func snapshotArchiveWithHeaderLimit(ctx context.Context, data []byte, store BlobStore, maxHeaders int) (Tree, error) {
 	if store == nil {
 		return Tree{}, errors.New("blob store must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return Tree{}, err
 	}
 	reader, closeReader, err := archiveReader(data)
 	if err != nil {
@@ -83,8 +92,8 @@ func snapshotArchiveWithHeaderLimit(data []byte, store BlobStore, maxHeaders int
 	if closeReader != nil {
 		defer func() { _ = closeReader.Close() }()
 	}
-	decompressed := &archiveBudgetReader{reader: reader, limit: MaxArchiveDecompressedSize}
-	entries, err := readArchiveEntries(decompressed, store, maxHeaders)
+	decompressed := &archiveBudgetReader{ctx: ctx, reader: reader, limit: MaxArchiveDecompressedSize}
+	entries, err := readArchiveEntries(ctx, decompressed, store, maxHeaders)
 	if err != nil {
 		return Tree{}, err
 	}
@@ -92,7 +101,7 @@ func snapshotArchiveWithHeaderLimit(data []byte, store BlobStore, maxHeaders int
 	if err != nil {
 		return Tree{}, err
 	}
-	if err := cacheArchive(data, store); err != nil {
+	if err := cacheArchive(ctx, data, store); err != nil {
 		return Tree{}, err
 	}
 	return tree, nil
@@ -206,15 +215,19 @@ func snapshotDirectoryFile(root *os.Root, name string, size int64, budget *int64
 		return Entry{}, err
 	}
 	*budget -= int64(len(data))
-	return cachedFileEntry(name, opened.Mode().Perm()&0o111 != 0, data, store)
+	// Local directory snapshots are not bound to an acquisition deadline.
+	return cachedFileEntry(context.Background(), name, opened.Mode().Perm()&0o111 != 0, data, store)
 }
 
-func readArchiveEntries(reader *archiveBudgetReader, store BlobStore, maxHeaders int) ([]Entry, error) {
+func readArchiveEntries(ctx context.Context, reader *archiveBudgetReader, store BlobStore, maxHeaders int) ([]Entry, error) {
 	entries := make([]Entry, 0, 64)
 	budget := MaxTreeContentSize
 	archive := tar.NewReader(&headerCountingReader{reader: reader, maxHeaders: maxHeaders})
 	for {
-		entry, skip, done, err := nextArchiveEntry(archive, &budget, store)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entry, skip, done, err := nextArchiveEntry(ctx, archive, &budget, store)
 		if err != nil {
 			return nil, err
 		}
@@ -230,7 +243,7 @@ func readArchiveEntries(reader *archiveBudgetReader, store BlobStore, maxHeaders
 	}
 }
 
-func nextArchiveEntry(archive *tar.Reader, budget *int64, store BlobStore) (Entry, bool, bool, error) {
+func nextArchiveEntry(ctx context.Context, archive *tar.Reader, budget *int64, store BlobStore) (Entry, bool, bool, error) {
 	header, err := archive.Next()
 	if errors.Is(err, io.EOF) {
 		return Entry{}, false, true, nil
@@ -241,11 +254,13 @@ func nextArchiveEntry(archive *tar.Reader, budget *int64, store BlobStore) (Entr
 	if err != nil {
 		return Entry{}, false, false, errors.New("catalogue archive is not a valid tar archive")
 	}
-	entry, skip, err := snapshotArchiveEntry(archive, header, budget, store)
+	entry, skip, err := snapshotArchiveEntry(ctx, archive, header, budget, store)
 	return entry, skip, false, err
 }
 
-func snapshotArchiveEntry(archive *tar.Reader, header *tar.Header, budget *int64, store BlobStore) (Entry, bool, error) {
+func snapshotArchiveEntry(ctx context.Context, archive *tar.Reader, header *tar.Header, budget *int64,
+	store BlobStore,
+) (Entry, bool, error) {
 	name, skip := archiveEntryName(header.Name, header.Typeflag == tar.TypeDir)
 	if skip {
 		return Entry{}, true, nil
@@ -254,7 +269,7 @@ func snapshotArchiveEntry(archive *tar.Reader, header *tar.Header, budget *int64
 	case tar.TypeDir:
 		return Entry{Path: name, Kind: KindDir}, false, nil
 	case tar.TypeReg:
-		entry, err := snapshotArchiveFile(archive, header, name, budget, store)
+		entry, err := snapshotArchiveFile(ctx, archive, header, name, budget, store)
 		return entry, false, err
 	case tar.TypeSymlink:
 		return Entry{Path: name, Kind: KindSymlink, Target: header.Linkname}, false, nil
@@ -265,7 +280,9 @@ func snapshotArchiveEntry(archive *tar.Reader, header *tar.Header, budget *int64
 	}
 }
 
-func snapshotArchiveFile(archive *tar.Reader, header *tar.Header, name string, budget *int64, store BlobStore) (Entry, error) {
+func snapshotArchiveFile(ctx context.Context, archive *tar.Reader, header *tar.Header, name string, budget *int64,
+	store BlobStore,
+) (Entry, error) {
 	if header.Size < 0 || header.Size > MaxTreeFileSize || header.Size > *budget {
 		return Entry{}, fmt.Errorf("catalogue archive file %q exceeds the size limit", name)
 	}
@@ -274,10 +291,11 @@ func snapshotArchiveFile(archive *tar.Reader, header *tar.Header, name string, b
 		return Entry{}, errors.New("catalogue archive contains truncated file data")
 	}
 	*budget -= header.Size
-	return cachedFileEntry(name, header.Mode&0o111 != 0, content, store)
+	return cachedFileEntry(ctx, name, header.Mode&0o111 != 0, content, store)
 }
 
 type archiveBudgetReader struct {
+	ctx    context.Context
 	reader io.Reader
 	read   int64
 	limit  int64
@@ -286,6 +304,9 @@ type archiveBudgetReader struct {
 var errArchiveTooLarge = errors.New("catalogue archive exceeds the decompressed size limit")
 
 func (r *archiveBudgetReader) Read(data []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if r.read > r.limit {
 		return 0, errArchiveTooLarge
 	}
@@ -306,6 +327,9 @@ func (r *archiveBudgetReader) finish() error {
 		return err
 	}
 	if err != nil {
+		if r.ctx.Err() != nil {
+			return r.ctx.Err()
+		}
 		return errors.New("catalogue archive failed integrity validation")
 	}
 	return nil
@@ -495,10 +519,31 @@ func readCatalogueFile(root *os.Root, name string, limit int64) ([]byte, fs.File
 	return data, info, nil
 }
 
-func cachedFileEntry(name string, executable bool, data []byte, store BlobStore) (Entry, error) {
+// contextReader fails a read once ctx is done, so a cache write fed by it
+// cannot continue past the acquisition deadline.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r *contextReader) Read(data []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(data)
+}
+
+func cachedFileEntry(ctx context.Context, name string, executable bool, data []byte, store BlobStore) (Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return Entry{}, err
+	}
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
-	if err := store.Store(bytes.NewReader(data), digest, int64(len(data))); err != nil {
+	reader := &contextReader{ctx: ctx, reader: bytes.NewReader(data)}
+	if err := store.Store(reader, digest, int64(len(data))); err != nil {
+		if ctx.Err() != nil {
+			return Entry{}, ctx.Err()
+		}
 		return Entry{}, fmt.Errorf("cache catalogue file %q", name)
 	}
 	return Entry{
@@ -510,9 +555,16 @@ func cachedFileEntry(name string, executable bool, data []byte, store BlobStore)
 	}, nil
 }
 
-func cacheArchive(data []byte, store BlobStore) error {
+func cacheArchive(ctx context.Context, data []byte, store BlobStore) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sum := sha256.Sum256(data)
-	if err := store.Store(bytes.NewReader(data), hex.EncodeToString(sum[:]), int64(len(data))); err != nil {
+	reader := &contextReader{ctx: ctx, reader: bytes.NewReader(data)}
+	if err := store.Store(reader, hex.EncodeToString(sum[:]), int64(len(data))); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return errors.New("cache catalogue archive failed")
 	}
 	return nil

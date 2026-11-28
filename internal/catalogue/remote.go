@@ -115,8 +115,11 @@ func resolveRemoteWithLimits(ctx context.Context, git GitRunner, source RemoteSo
 	if err != nil {
 		return RemoteSnapshot{}, err
 	}
-	tree, err := SnapshotArchive(archive, store)
+	tree, err := SnapshotArchive(acquisition, archive, store)
 	if err != nil {
+		if acquisition.Err() != nil {
+			return RemoteSnapshot{}, remoteFailure(acquisition, "catalogue acquisition was canceled")
+		}
 		return RemoteSnapshot{}, err
 	}
 	sum := sha256.Sum256(archive)
@@ -267,12 +270,15 @@ func fetchRemoteArchiveWithLimits(ctx context.Context, git GitRunner, url, commi
 func fetchRemoteCommit(ctx context.Context, git GitRunner, dir, url, commit string, limits remoteLimits) error {
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	watch := startStorageWatch(dir, limits.storage, limits.poll, cancel)
+	watch := startStorageWatch(ctx, dir, limits.storage, limits.poll, cancel)
 	_, err := git.Run(fetchCtx, maxGitResponseSize, "-C", dir, "fetch", "--quiet", "--depth=1", "--no-tags", url,
 		commit)
-	full := watch.stopAndReport()
-	size, sizeErr := repositorySizeStrict(dir)
+	full := watch.stopAndReport(ctx)
+	size, sizeErr := repositorySizeStrict(ctx, dir)
 	if sizeErr != nil {
+		if ctx.Err() != nil {
+			return remoteFailure(ctx, "catalogue commit is unavailable")
+		}
 		// Fail closed: a measurement that could not run must not read as
 		// "under the limit".
 		return errors.New("catalogue temporary storage could not be measured")
@@ -301,6 +307,7 @@ func remoteFailure(ctx context.Context, message string) error {
 }
 
 type storageWatch struct {
+	ctx      context.Context
 	dir      string
 	limit    int64
 	interval time.Duration
@@ -311,9 +318,11 @@ type storageWatch struct {
 	full     bool
 }
 
-func startStorageWatch(dir string, limit int64, interval time.Duration, cancel context.CancelFunc) *storageWatch {
+func startStorageWatch(ctx context.Context, dir string, limit int64, interval time.Duration,
+	cancel context.CancelFunc,
+) *storageWatch {
 	watch := &storageWatch{
-		dir: dir, limit: limit, interval: interval, cancel: cancel,
+		ctx: ctx, dir: dir, limit: limit, interval: interval, cancel: cancel,
 		stop: make(chan struct{}), done: make(chan struct{}),
 	}
 	go watch.run()
@@ -328,10 +337,12 @@ func (w *storageWatch) run() {
 		select {
 		case <-w.stop:
 			return
+		case <-w.ctx.Done():
+			return
 		case <-ticker.C:
 			// Sampling stays best-effort: the final measurement after the
 			// fetch is the one that must not fail silently.
-			if size, err := repositorySize(w.dir); err == nil {
+			if size, err := repositorySize(w.ctx, w.dir); err == nil {
 				w.size = size
 			}
 			if w.size > w.limit {
@@ -343,29 +354,38 @@ func (w *storageWatch) run() {
 	}
 }
 
-func (w *storageWatch) stopAndReport() bool {
+// stopAndReport joins the watcher, but not past ctx: a canceled acquisition
+// must not wait on a watcher that is still walking the repository.
+func (w *storageWatch) stopAndReport(ctx context.Context) bool {
 	close(w.stop)
-	<-w.done
-	return w.full
+	select {
+	case <-w.done:
+		return w.full
+	case <-ctx.Done():
+		return false
+	}
 }
 
-// repositorySize sums the regular files below dir for the periodic sample. An
-// entry that vanishes or cannot be inspected mid-fetch is skipped rather than
-// failing the sample; the final post-fetch measurement is repositorySizeStrict.
-func repositorySize(dir string) (int64, error) {
-	return walkRepositorySize(dir, false)
+// repositorySize sums the regular files below dir for the periodic sample. The
+// walk stops as soon as ctx is done, so a canceled acquisition is not held by
+// the measurement. An entry that vanishes or cannot be inspected mid-fetch is
+// skipped rather than failing the sample, but a failure to read the root
+// itself is reported so a failed scan cannot read as "under the limit"; the
+// final post-fetch measurement is repositorySizeStrict.
+func repositorySize(ctx context.Context, dir string) (int64, error) {
+	return walkRepositorySize(ctx, dir, false)
 }
 
 // repositorySizeStrict is the final measurement after the fetch, when no writer
-// is mutating the repository anymore. It fails closed on any walk or stat error
-// anywhere below dir: an incomplete measurement must not read as "under the
-// limit".
-func repositorySizeStrict(dir string) (int64, error) {
-	return walkRepositorySize(dir, true)
+// is mutating the repository anymore. The walk still stops as soon as ctx is
+// done. It fails closed on any walk or stat error anywhere below dir: an
+// incomplete measurement must not read as "under the limit".
+func repositorySizeStrict(ctx context.Context, dir string) (int64, error) {
+	return walkRepositorySize(ctx, dir, true)
 }
 
-func walkRepositorySize(dir string, strict bool) (int64, error) {
-	sizer := &repositorySizer{dir: dir, strict: strict}
+func walkRepositorySize(ctx context.Context, dir string, strict bool) (int64, error) {
+	sizer := &repositorySizer{ctx: ctx, dir: dir, strict: strict}
 	err := filepath.WalkDir(dir, sizer.walk)
 	return sizer.size, err
 }
@@ -373,12 +393,16 @@ func walkRepositorySize(dir string, strict bool) (int64, error) {
 // repositorySizer accumulates the regular-file bytes of one walk. In strict
 // mode every error is reported; a best-effort sample skips what it cannot read.
 type repositorySizer struct {
+	ctx    context.Context
 	dir    string
 	strict bool
 	size   int64
 }
 
 func (s *repositorySizer) walk(path string, entry fs.DirEntry, walkErr error) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	if walkErr != nil {
 		if s.strict || path == s.dir {
 			return walkErr
@@ -435,12 +459,19 @@ func isCommitHash(value string) bool {
 	return true
 }
 
+// gitWaitDelay bounds how long Run waits on the standard output pipe after the
+// git process exits or the context is canceled. A killed git can leave a
+// helper holding the inherited pipe open; without a delay, Run would block on
+// that helper instead of returning at the deadline.
+var gitWaitDelay = 5 * time.Second
+
 // Run executes Git without a shell and bounds its standard output.
 func (CommandGit) Run(ctx context.Context, limit int64, args ...string) ([]byte, error) {
 	if limit <= 0 {
 		return nil, errors.New("git output limit must be positive")
 	}
 	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // No shell; arguments are validated before use.
+	cmd.WaitDelay = gitWaitDelay
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	cmd.Stderr = io.Discard
 	output := &limitedBuffer{limit: limit}
