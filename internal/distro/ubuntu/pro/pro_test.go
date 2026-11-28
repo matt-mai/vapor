@@ -84,6 +84,47 @@ func TestLoadCredentialsMissing(t *testing.T) {
 	}
 }
 
+func TestLoadCredentialsBudgetChargesBytesRead(t *testing.T) {
+	archive := "https://esm.example.com/apps/ubuntu/"
+
+	// A file whose stat size exceeds the aggregate budget still loads when
+	// the matching entry sits in the bytes actually read: the budget charges
+	// bytes consumed, not file size.
+	bigDir := t.TempDir()
+	var matched strings.Builder
+	matched.WriteString("machine " + archive + " login token password pro-secret\n")
+	// A following stanza ends the matching entry, so parsing stops after the
+	// first two lines instead of reading the whole file.
+	matched.WriteString("machine https://other.example.com login other password other-secret\n")
+	for int64(matched.Len()) <= MaxAuthDirSize {
+		matched.WriteString("# padding line that inflates the file beyond the budget\n")
+	}
+	writeAuthFile(t, bigDir, "auth.conf", matched.String())
+	credentials, err := LoadCredentials(archive, bigDir)
+	if err != nil {
+		t.Fatalf("match within the read budget was rejected: %v", err)
+	}
+	if credentials.Empty() {
+		t.Fatal("credentials not loaded")
+	}
+
+	// Content actually read past the aggregate budget is still rejected.
+	fullDir := t.TempDir()
+	var unmatched strings.Builder
+	unmatched.WriteString("machine https://other.example.com login other password other-secret\n")
+	for int64(unmatched.Len()) <= MaxAuthDirSize {
+		unmatched.WriteString("# padding line that inflates the file beyond the budget\n")
+	}
+	writeAuthFile(t, fullDir, "auth.conf", unmatched.String())
+	_, err = LoadCredentials(archive, fullDir)
+	if err == nil || errors.Is(err, ErrCredentialsNotFound) {
+		t.Fatalf("oversized content was accepted: %v", err)
+	}
+	if strings.Contains(err.Error(), "other-secret") {
+		t.Fatalf("error leaks credentials: %v", err)
+	}
+}
+
 func TestLoadCredentialsRejectsInvalidEntries(t *testing.T) {
 	archive := "https://esm.example.com/apps/ubuntu/"
 	cases := []struct {

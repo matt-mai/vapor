@@ -121,17 +121,38 @@ func credentialsFromFile(path string, query credentialsQuery, budget *int64) (Cr
 	if err != nil || !info.Mode().IsRegular() {
 		return Credentials{}, false, nil
 	}
-	if info.Size() > *budget {
-		return Credentials{}, false, errors.New("pro credentials directory is too large")
-	}
-	*budget -= info.Size()
 	//nolint:gosec // path is a directory entry name from ReadDir, not caller text.
 	file, err := os.Open(path)
 	if err != nil {
 		return Credentials{}, false, errors.New("cannot read pro credentials file")
 	}
 	defer func() { _ = file.Close() }()
-	return parseAuthFile(io.LimitReader(file, info.Size()+1), query)
+	// Charge the budget for bytes actually consumed, not the stat size: a
+	// sparse or truncated file must not exhaust the budget it never read.
+	// The +1 detects a file with more content than the budget allows.
+	remaining := *budget
+	counting := &countingReader{reader: io.LimitReader(file, remaining+1)}
+	credentials, matched, err := parseAuthFile(counting, query)
+	*budget -= counting.read
+	if err != nil {
+		return Credentials{}, false, err
+	}
+	if counting.read > remaining {
+		return Credentials{}, false, errors.New("pro credentials directory is too large")
+	}
+	return credentials, matched, nil
+}
+
+// countingReader records how many bytes pass through it.
+type countingReader struct {
+	reader io.Reader
+	read   int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.read += int64(n)
+	return n, err
 }
 
 func parseAuthFile(reader io.Reader, query credentialsQuery) (Credentials, bool, error) {
