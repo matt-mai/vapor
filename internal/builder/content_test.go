@@ -558,6 +558,96 @@ func TestContent_RefusesAPackageArtifactWithoutControl(t *testing.T) {
 	}
 }
 
+// A non-package artifact is recorded in the tree under its declared name in the same
+// ownership key a package uses, so an artifact named like a package would have its
+// files listed as that package's own. The collision fails the build instead of
+// misattributing the files.
+func TestContent_RefusesAnArtifactNamedLikeAPackage(t *testing.T) {
+	inputs, store := contentFixture(t)
+	payload := gzipBytes(t, tarBytes(t, tarMember{name: "./bin/tool", body: []byte("tool"), mode: 0o755}))
+	digest, size := storeFile(t, store, payload)
+	unpack := schemacontents.ArtifactUnpackArchive
+	inputs.Lockfile.Artifacts = []lock.Artifact{{
+		Name: "openssl", Platform: "linux/amd64", Path: "files/tool.tar.gz",
+		SHA256: digest, Size: size, Dest: "/opt/tool", Unpack: &unpack,
+		SBOM: schemacontents.ArtifactIdentity{Name: "openssl", Version: "1.0"},
+	}}
+	declared := strings.Replace(contentSpec, "\nfilesystem:", `
+  artifacts:
+    - name: openssl
+      platforms: [linux/amd64]
+      dest: /opt/tool
+      unpack: true
+      sbom: {name: openssl, version: "1.0"}
+      sources:
+        - platforms: [linux/amd64]
+          path: files/tool.tar.gz
+          sha256: `+digest+`
+
+filesystem:`, 1)
+	inputs.Spec = loadSpec(t, declared)
+	reseal(t, inputs)
+	input, err := builder.Open(t.Context(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = input.Content(t.Context(), "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), `artifact "openssl" has the same name as package "openssl"`) {
+		t.Fatalf("Content error = %v, want the artifact/package name collision refused", err)
+	}
+}
+
+// An artifact whose name no package claims keeps its files out of every package's
+// list: the tree attributes them to the artifact, not to a same-named package.
+func TestContent_KeepsAnArtifactsFilesOutOfPackageLists(t *testing.T) {
+	inputs, store := contentFixture(t)
+	payload := gzipBytes(t, tarBytes(t, tarMember{name: "./bin/tool", body: []byte("tool"), mode: 0o755}))
+	digest, size := storeFile(t, store, payload)
+	unpack := schemacontents.ArtifactUnpackArchive
+	inputs.Lockfile.Artifacts = []lock.Artifact{{
+		Name: "tool", Platform: "linux/amd64", Path: "files/tool.tar.gz",
+		SHA256: digest, Size: size, Dest: "/opt/tool", Unpack: &unpack,
+		SBOM: schemacontents.ArtifactIdentity{Name: "tool", Version: "1.0"},
+	}}
+	declared := strings.Replace(contentSpec, "\nfilesystem:", `
+  artifacts:
+    - name: tool
+      platforms: [linux/amd64]
+      dest: /opt/tool
+      unpack: true
+      sbom: {name: tool, version: "1.0"}
+      sources:
+        - platforms: [linux/amd64]
+          path: files/tool.tar.gz
+          sha256: `+digest+`
+
+filesystem:`, 1)
+	inputs.Spec = loadSpec(t, declared)
+	reseal(t, inputs)
+	input, err := builder.Open(t.Context(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := input.Content(t.Context(), "linux/amd64")
+	if err != nil {
+		t.Fatalf("Content: %v", err)
+	}
+	tree, err := input.Assemble(t.Context(), content, "linux/amd64")
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	list, err := tree.Read(synthesis.InfoDir + "/openssl.list")
+	if err != nil {
+		t.Fatalf("reading the package file list: %v", err)
+	}
+	if strings.Contains(string(list), "/opt/tool") {
+		t.Fatalf("openssl file list names the artifact's file:\n%s", list)
+	}
+	if !strings.Contains(string(list), "/usr/bin/openssl\n") {
+		t.Fatalf("openssl file list lost the package's own file:\n%s", list)
+	}
+}
+
 // packageArtifactFixture declares one package artifact beside the fixture package
 // and slice, so the lock can record the artifact and the builder can install it.
 func packageArtifactFixture(t *testing.T, payload []byte) *builder.Inputs {

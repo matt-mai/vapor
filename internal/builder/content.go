@@ -277,6 +277,7 @@ func (i *Input) sliceSource(ctx context.Context, source sliceReplaySource, sourc
 
 // artifacts places every artifact the lock resolved for this platform.
 func (i *Input) artifacts(ctx context.Context, platform, architecture string, content *Content) error {
+	plain := make([]string, 0, len(i.lockfile.Artifacts))
 	for index := range i.lockfile.Artifacts {
 		record := &i.lockfile.Artifacts[index]
 		if record.Platform != platform {
@@ -287,8 +288,31 @@ func (i *Input) artifacts(ctx context.Context, platform, architecture string, co
 		if err != nil {
 			return fmt.Errorf("artifact %q: %w", record.Name, err)
 		}
+		if record.Unpack == nil || *record.Unpack != contents.ArtifactUnpackPackage {
+			plain = append(plain, record.Name)
+		}
 		if err := i.placeArtifact(record, data, architecture, content); err != nil {
 			return err
+		}
+	}
+	return checkPlainArtifacts(plain, content.Packages)
+}
+
+// checkPlainArtifacts refuses a non-package artifact whose name a package in the
+// image already claims. The tree records an artifact's files under its name in the
+// same ownership key a package uses, so a same-named artifact's files would end up
+// in that package's dpkg file list. A package artifact is exempt: its declared name
+// is its contributor key by design, and checkContributors already refuses it when
+// another package claims the same name.
+func checkPlainArtifacts(artifacts []string, packages []synthesis.PackageState) error {
+	for _, name := range artifacts {
+		for index := range packages {
+			pkg := &packages[index]
+			if pkg.Name != name && pkg.Contributor != name {
+				continue
+			}
+			return fmt.Errorf("artifact %q has the same name as package %q, so its files would be listed as the package's",
+				name, pkg.Name)
 		}
 	}
 	return nil
