@@ -194,9 +194,30 @@ func TestApply_KeepsACopyrightLinkChain(t *testing.T) {
 // per hop: the hop budget is a plain entry count, not a whole-tree snapshot, so
 // the pass stays linear in the tree size instead of re-sorting it per hop.
 func TestApply_KeepsManyCopyrightLinkChains(t *testing.T) {
+	const notices = 64
+	tree := manyChainsTree(t, notices)
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for i := range notices {
+		pkg := fmt.Sprintf("/usr/share/doc/app%d", i)
+		for _, p := range []string{pkg + "/copyright", pkg + "/l2", pkg + "/l1", pkg + "/l0"} {
+			if !exists(tree, p) {
+				t.Fatalf("%s was removed, leaving the notice dangling", p)
+			}
+		}
+	}
+	if !exists(tree, "/usr/share/LICENSE") {
+		t.Fatal("/usr/share/LICENSE was removed")
+	}
+}
+
+// manyChainsTree builds a tree of notice packages, each reached through its own
+// chain of hop links, all sharing one license file.
+func manyChainsTree(t *testing.T, notices int) *vfs.Tree {
+	t.Helper()
 	tree := mergedTree(t)
 	addFile(t, tree, "/usr/share/LICENSE", 0o644, packageOrigin)
-	const notices = 64
 	for i := range notices {
 		pkg := fmt.Sprintf("/usr/share/doc/app%d", i)
 		if err := tree.Dir(pkg, vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
@@ -215,19 +236,28 @@ func TestApply_KeepsManyCopyrightLinkChains(t *testing.T) {
 			t.Fatalf("Symlink: %v", err)
 		}
 	}
-	if err := hardening.Apply(tree, enabled()); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	for i := range notices {
-		pkg := fmt.Sprintf("/usr/share/doc/app%d", i)
-		for _, p := range []string{pkg + "/copyright", pkg + "/l2", pkg + "/l1", pkg + "/l0"} {
-			if !exists(tree, p) {
-				t.Fatalf("%s was removed, leaving the notice dangling", p)
+	return tree
+}
+
+// The survivor assertions above would pass even if the hop budget were computed
+// from a per-hop Tree.Entries() sort, so they cannot protect the constant-time
+// count. This test measures the allocations the pass pays instead: doubling the
+// tree must roughly double them, while a whole-tree sorted snapshot per hop would
+// quadruple them.
+func TestApply_CopyrightLinkHopBudgetIsACountNotASortedSnapshot(t *testing.T) {
+	allocs := func(notices int) float64 {
+		return testing.AllocsPerRun(3, func() {
+			tree := manyChainsTree(t, notices)
+			if err := hardening.Apply(tree, enabled()); err != nil {
+				t.Fatalf("Apply: %v", err)
 			}
-		}
+		})
 	}
-	if !exists(tree, "/usr/share/LICENSE") {
-		t.Fatal("/usr/share/LICENSE was removed")
+	small := allocs(128)
+	large := allocs(256)
+	t.Logf("allocations per Apply: %.0f at 128 notices, %.0f at 256 (%.2fx)", small, large, large/small)
+	if large >= 3*small {
+		t.Fatalf("allocations grew %.2fx when the tree doubled (%.0f -> %.0f); a per-hop sorted snapshot grows ~4x, an entry count ~2x", large/small, small, large)
 	}
 }
 
