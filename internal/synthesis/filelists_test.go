@@ -116,6 +116,37 @@ func TestFileLists_IgnoresImplicitDirectories(t *testing.T) {
 	}
 }
 
+// A local DEB alias can equal a repository package's own name. The tree records
+// both payloads under that one contributor, so the collision is refused rather
+// than written into the package's file list.
+func TestFileLists_RejectsAnAliasCollidingWithAPackage(t *testing.T) {
+	tree := ownedTree(t, map[string]string{"/usr/bin/myapp": "myapp"})
+	err := synthesis.FileLists(tree, []synthesis.PackageState{
+		packageState("myapp", "2.0", synthesis.StatusInstalled, repoMyappControl),
+		aliasedLocalDeb(),
+	})
+	if err == nil || !strings.Contains(err.Error(), `"myapp"`) {
+		t.Fatalf("error %v does not name the colliding contributor", err)
+	}
+}
+
+// A local DEB alias that no repository package uses is attributed to the package
+// the payload describes, and the alias gets no list of its own.
+func TestFileLists_RecordsAnAliasedLocalDebUnderItsPackageName(t *testing.T) {
+	tree := ownedTree(t, map[string]string{"/usr/bin/myapp": "myapp"})
+	if err := synthesis.FileLists(tree, []synthesis.PackageState{
+		aliasedLocalDeb(),
+	}); err != nil {
+		t.Fatalf("FileLists: %v", err)
+	}
+	if list := readFile(t, tree, synthesis.InfoDir+"/myapp-binary.list"); list != "/usr/bin/myapp\n" {
+		t.Fatalf("myapp-binary list = %q", list)
+	}
+	if _, ok := tree.Lookup(synthesis.InfoDir + "/myapp.list"); ok {
+		t.Fatal("the alias got a file list of its own")
+	}
+}
+
 func TestFileLists_RejectsInvalidInput(t *testing.T) {
 	if err := synthesis.FileLists(nil, nil); err == nil {
 		t.Fatal("expected an error for a nil tree")

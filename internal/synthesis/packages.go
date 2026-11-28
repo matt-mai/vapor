@@ -65,6 +65,9 @@ func FileLists(tree *vfs.Tree, packages []PackageState) error {
 	if tree == nil {
 		return errors.New("package file lists require an image tree")
 	}
+	if err := checkContributors(packages); err != nil {
+		return err
+	}
 	owned, files := ownedPaths(tree)
 	for index := range packages {
 		pkg := &packages[index]
@@ -110,6 +113,25 @@ func (pkg *PackageState) contributor() string {
 	return pkg.Name
 }
 
+// checkContributors refuses a contributor name shared by two different packages. A
+// local DEB is recorded under the alias its artifact was declared with, and that
+// alias can be a repository package's own name; the tree then records both
+// payloads under one name and cannot tell whose files are whose, so the collision
+// fails the build instead of attributing the alias's files to the package.
+func checkContributors(packages []PackageState) error {
+	claimed := make(map[string]string, len(packages))
+	for index := range packages {
+		pkg := &packages[index]
+		contributor := pkg.contributor()
+		if other, taken := claimed[contributor]; taken && other != pkg.Name {
+			return fmt.Errorf("contributor %q carries both package %q and package %q",
+				contributor, other, pkg.Name)
+		}
+		claimed[contributor] = pkg.Name
+	}
+	return nil
+}
+
 // PackageDatabase writes dpkg status records for the packages in the image. It
 // never runs dpkg or a maintainer script: the records are derived from verified
 // control stanzas, so the image describes itself without a package manager
@@ -133,6 +155,9 @@ func (pkg *PackageState) contributor() string {
 func PackageDatabase(tree *vfs.Tree, packages []PackageState) error {
 	if tree == nil {
 		return errors.New("package database synthesis requires an image tree")
+	}
+	if err := checkContributors(packages); err != nil {
+		return err
 	}
 	_, files := ownedPaths(tree)
 	records, err := statusRecords(packages)

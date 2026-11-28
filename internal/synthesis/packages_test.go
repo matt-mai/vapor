@@ -34,6 +34,18 @@ Depends: libc6 (>= 2.38)
 Description: Secure Sockets Layer toolkit
 `
 
+const repoMyappControl = `Package: myapp
+Version: 2.0
+Architecture: amd64
+Description: Repository application package
+`
+
+const localMyappControl = `Package: myapp-binary
+Version: 1.0
+Architecture: amd64
+Description: Local application payload
+`
+
 func packageState(name, version string, status synthesis.PackageStatus, control string) synthesis.PackageState {
 	return synthesis.PackageState{
 		Name:         name,
@@ -42,6 +54,14 @@ func packageState(name, version string, status synthesis.PackageStatus, control 
 		Status:       status,
 		Control:      []byte(control),
 	}
+}
+
+// aliasedLocalDeb is a local DEB whose artifact was declared under the alias
+// "myapp", different from the package its payload describes.
+func aliasedLocalDeb() synthesis.PackageState {
+	state := packageState("myapp-binary", "1.0", synthesis.StatusInstalled, localMyappControl)
+	state.Contributor = "myapp"
+	return state
 }
 
 // treeOwning creates a tree and gives each named package one file, because a
@@ -169,6 +189,49 @@ func TestPackageDatabase_WholePackageWinsOverSlice(t *testing.T) {
 	}
 	if !strings.Contains(content, "Status: install ok installed\n") {
 		t.Fatalf("whole package did not win:\n%s", content)
+	}
+}
+
+// A local DEB is recorded under the alias its artifact was declared with, so its
+// record follows the package the payload describes, not the alias.
+func TestPackageDatabase_RecordsAnAliasedLocalDebUnderItsPackageName(t *testing.T) {
+	tree := treeOwning(t, "myapp")
+	packages := []synthesis.PackageState{
+		aliasedLocalDeb(),
+	}
+	if err := synthesis.PackageDatabase(tree, packages); err != nil {
+		t.Fatalf("PackageDatabase: %v", err)
+	}
+	content := readFile(t, tree, synthesis.StatusPath)
+	if !strings.Contains(content, "Package: myapp-binary\n") {
+		t.Fatalf("status does not record the payload's package:\n%s", content)
+	}
+	if strings.Contains(content, "Package: myapp\n") {
+		t.Fatalf("status records the alias as a package:\n%s", content)
+	}
+}
+
+// A local DEB alias can equal a repository package's own name. The tree then
+// records both payloads under that one contributor and cannot tell whose files
+// are whose, so the build fails instead of crediting the package with the
+// alias's files.
+func TestPackageDatabase_RejectsAnAliasCollidingWithAPackage(t *testing.T) {
+	orders := [][]synthesis.PackageState{
+		{
+			packageState("myapp", "2.0", synthesis.StatusInstalled, repoMyappControl),
+			aliasedLocalDeb(),
+		},
+		{
+			aliasedLocalDeb(),
+			packageState("myapp", "2.0", synthesis.StatusInstalled, repoMyappControl),
+		},
+	}
+	for _, packages := range orders {
+		err := synthesis.PackageDatabase(treeOwning(t, "myapp"), packages)
+		if err == nil || !strings.Contains(err.Error(), `"myapp"`) ||
+			!strings.Contains(err.Error(), "myapp-binary") {
+			t.Fatalf("error %v does not name the colliding contributor and both packages", err)
+		}
 	}
 }
 

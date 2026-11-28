@@ -169,7 +169,10 @@ than by `artifact.Place`. `internal/distro/deb` extracts both members of the arc
 the control stanza becomes a `synthesis.PackageState` with status `installed`, and the
 data tree joins the image like a fetched package's tree. The state names both the
 package the payload describes and the artifact record that carried it, because an
-artifact may be declared under a different name. The stanza decides where its
+artifact may be declared under a different name. The declared name must differ from
+every selected package's name: the tree records the payload's files under it, so a
+name a repository package also uses leaves the two payloads indistinguishable and
+the build is refused. The stanza decides where its
 files belong and records its dependencies, so `dest`, `uid`, `gid` and `mode` are
 refused.
 
