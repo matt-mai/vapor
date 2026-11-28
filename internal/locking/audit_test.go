@@ -43,7 +43,7 @@ func TestAuditCountsVerifiedBytes(t *testing.T) {
 			{Name: "server", SHA256: artifactARM.digest, Size: artifactARM.size},
 		},
 	}
-	stats, err := Audit(lockfile, store)
+	stats, err := Audit(t.Context(), lockfile, store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,12 +109,37 @@ func TestAuditPayloadsChecksCachedBytes(t *testing.T) {
 
 func TestAuditValidation(t *testing.T) {
 	t.Parallel()
-	if _, err := Audit(nil, newMemoryStore()); err == nil {
+	if _, err := Audit(t.Context(), nil, newMemoryStore()); err == nil {
 		t.Fatal("nil lock accepted")
 	}
-	if _, err := Audit(&lock.Lockfile{}, nil); err == nil {
+	if _, err := Audit(t.Context(), &lock.Lockfile{}, nil); err == nil {
 		t.Fatal("nil store accepted")
 	}
+}
+
+func TestAuditStopsOnCanceledContext(t *testing.T) {
+	t.Parallel()
+	store := newMemoryStore()
+	local := store.add("key")
+	lockfile := &lock.Lockfile{LocalInputs: []lock.LocalInput{{
+		Role: "trust-key", Path: "key.asc", SHA256: local.digest, Size: local.size,
+	}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	if _, err := Audit(ctx, lockfile, cancelingStore{store: store, cancel: cancel}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled audit error = %v, want context.Canceled", err)
+	}
+}
+
+// cancelingStore cancels the audit while the first blob is open.
+type cancelingStore struct {
+	store  *memoryStore
+	cancel context.CancelFunc
+}
+
+func (s cancelingStore) Open(digest string, size int64) (io.ReadCloser, error) {
+	reader, err := s.store.Open(digest, size)
+	s.cancel()
+	return reader, err
 }
 
 func TestAuditRepositorySizes(t *testing.T) {
@@ -158,7 +183,7 @@ func TestAuditRejectsSizeMismatch(t *testing.T) {
 	lockfile := &lock.Lockfile{LocalInputs: []lock.LocalInput{{
 		Role: "ca", Path: "ca.pem", SHA256: strings.Repeat("a", 64), Size: 1,
 	}}}
-	if _, err := Audit(lockfile, oversizedStore{}); err == nil {
+	if _, err := Audit(t.Context(), lockfile, oversizedStore{}); err == nil {
 		t.Fatal("oversized blob accepted")
 	}
 }
@@ -200,16 +225,16 @@ func TestAuditRejectsIncompleteCatalogueManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := []lock.CatalogueEntry{{Path: "chisel.yaml", Kind: string(catalogue.KindFile), SHA256: blob.digest, Size: blob.size}}
-	if _, err = Audit(&lock.Lockfile{Catalogues: []lock.Catalogue{{Name: "local", Tree: digest}}}, store); err == nil {
+	if _, err = Audit(t.Context(), &lock.Lockfile{Catalogues: []lock.Catalogue{{Name: "local", Tree: digest}}}, store); err == nil {
 		t.Fatal("catalogue without a manifest was accepted")
 	}
-	if _, err = Audit(&lock.Lockfile{Catalogues: []lock.Catalogue{{
+	if _, err = Audit(t.Context(), &lock.Lockfile{Catalogues: []lock.Catalogue{{
 		Name: "local", Tree: digest, Manifest: []lock.CatalogueEntry{{Path: "chisel.yaml", Kind: string(catalogue.KindFile)}},
 	}}}, store); err == nil {
 		t.Fatal("manifest mismatch was accepted")
 	}
 	missing := newMemoryStore()
-	if _, err = Audit(&lock.Lockfile{Catalogues: []lock.Catalogue{{
+	if _, err = Audit(t.Context(), &lock.Lockfile{Catalogues: []lock.Catalogue{{
 		Name: "local", Tree: digest, Manifest: manifest,
 	}}}, missing); err == nil {
 		t.Fatal("missing catalogue blob was accepted")

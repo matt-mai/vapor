@@ -165,7 +165,7 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 		return err
 	}
 	policy := distro.RepositoryPolicy{Provider: provider, Repositories: loaded.Contents.Repositories}
-	if err := options.auditEvidence(reporter, assembled, store, policy); err != nil {
+	if err := options.auditEvidence(cmd, reporter, assembled, store, policy); err != nil {
 		return err
 	}
 	return options.finish(cmd, reporter, assembled)
@@ -188,13 +188,13 @@ func (options *lockOptions) collectEvidence(cmd *cobra.Command, reporter *ui.Rep
 	return evidence, reporter.CompletePhase()
 }
 
-func (options *lockOptions) auditEvidence(reporter *ui.Reporter, assembled *lock.Lockfile, store *cache.Cache,
-	policy distro.RepositoryPolicy,
+func (options *lockOptions) auditEvidence(cmd *cobra.Command, reporter *ui.Reporter, assembled *lock.Lockfile,
+	store *cache.Cache, policy distro.RepositoryPolicy,
 ) error {
 	if err := reportPhase(reporter, 2, "audit cache", ""); err != nil {
 		return err
 	}
-	stats, err := locking.AuditWithPolicy(assembled, store, policy)
+	stats, err := locking.AuditWithPolicy(cmd.Context(), assembled, store, policy)
 	if err != nil {
 		return err
 	}

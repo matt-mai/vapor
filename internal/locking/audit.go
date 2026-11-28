@@ -12,18 +12,16 @@ import (
 )
 
 // Audit verifies every recorded repository and payload blob in the cache using the
-// default release matching.
-func Audit(lockfile *lock.Lockfile, store BlobStore) (Stats, error) {
-	return AuditWithPolicy(lockfile, store, nil)
+// default release matching. A canceled context stops the audit before it finishes.
+func Audit(ctx context.Context, lockfile *lock.Lockfile, store BlobStore) (Stats, error) {
+	return AuditWithPolicy(ctx, lockfile, store, nil)
 }
 
 // AuditWithPolicy is Audit under a provider's release matching rules, so a lock
 // acquired with authenticated codenames is audited the same way.
-func AuditWithPolicy(lockfile *lock.Lockfile, store BlobStore, policy verify.RepositoryPolicy) (Stats, error) {
-	return audit(context.Background(), lockfile, store, policy)
-}
-
-func audit(ctx context.Context, lockfile *lock.Lockfile, store BlobStore, policy verify.RepositoryPolicy) (Stats, error) {
+func AuditWithPolicy(ctx context.Context, lockfile *lock.Lockfile, store BlobStore,
+	policy verify.RepositoryPolicy,
+) (Stats, error) {
 	if lockfile == nil {
 		return Stats{}, errors.New("lock must not be nil")
 	}
