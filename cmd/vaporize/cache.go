@@ -222,15 +222,21 @@ func createBundleTemp(root *os.Root) (string, *os.File, error) {
 	return "", nil, errors.New("bundle temporary file name space exhausted")
 }
 
-// refuseOutputInputs stops a bundle from replacing an input it is made from. The lock
-// and every cached blob the lock references are inputs here, and the rename that
-// publishes the bundle would leave a tar archive where the next build expects one, so
-// the destination may not name any of them.
+// refuseOutputInputs stops a bundle from replacing an input it is made from. The lock,
+// every cached blob the lock references, and the cache's own GC guard are inputs here:
+// the rename that publishes the bundle would leave a tar archive where the next build
+// expects one, and overwriting the guard would leave this export flocked on the old
+// inode while a sweep locks the new one, so the destination may not name any of them.
 func refuseOutputInputs(root *os.Root, base, output, lockPath string, loaded *lock.Lockfile, store *cache.Cache) error {
 	if alias, err := outputAliases(root, base, output, lockPath); err != nil {
 		return err
 	} else if alias {
 		return fmt.Errorf("--output %s is the lockfile being bundled; choose another path", output)
+	}
+	if alias, err := outputAliases(root, base, output, store.GuardPath()); err != nil {
+		return err
+	} else if alias {
+		return fmt.Errorf("--output %s is the cache GC guard; choose another path", output)
 	}
 	blobs, err := locking.Blobs(loaded)
 	if err != nil {

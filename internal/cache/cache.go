@@ -213,6 +213,19 @@ func (c *Cache) blobPath(digest string) string {
 	return filepath.Join(c.dir, "sha256", digest[:2], digest)
 }
 
+// guardName is the per-cache guard file whose inode every LockGC caller flocks.
+const guardName = ".gc.lock"
+
+// GuardPath returns the path of the cache's GC guard. Callers that publish files can
+// refuse a destination naming it: replacing the guard entry would leave a running
+// transfer flocked on the old inode while a sweep locks the new one.
+func (c *Cache) GuardPath() string {
+	if c == nil || c.dir == "" {
+		return ""
+	}
+	return filepath.Join(c.dir, guardName)
+}
+
 // BlobPath returns the path at which the cache stores the blob for digest. The digest
 // must be a valid SHA256 hex string, like every digest a lock records.
 func (c *Cache) BlobPath(digest string) (string, error) {

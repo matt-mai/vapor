@@ -647,6 +647,56 @@ func TestRun_CacheBundleRefusesACachedBlobAsRelativeOutput(t *testing.T) {
 	}
 }
 
+// A bundle published over the cache's own GC guard would replace the guard entry while
+// the export still holds the shared flock on the old inode, so a sweep could lock the
+// new one mid-transfer. The output may not name the guard, and the shared/exclusive
+// exclusion must still hold on the same inode afterwards.
+func TestRun_CacheBundleRefusesTheGCGuardAsOutput(t *testing.T) {
+	t.Parallel()
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	store, err := cache.New(workspace.cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the shared guard the way an in-flight transfer does.
+	release, err := store.LockGC(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	guard := store.GuardPath()
+	before, err := os.Stat(guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"cache", "bundle", workspace.lockPath, "--cache-dir", workspace.cacheDir,
+		"--output", guard}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "is the cache GC guard") {
+		t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+	}
+	after, err := os.Stat(guard)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("GC guard was replaced: %v", err)
+	}
+	// While the shared guard is held, an exclusive sweep on the same inode is refused.
+	other, err := cache.New(workspace.cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.LockGC(true); err == nil {
+		t.Fatal("GC acquired the guard while a transfer held it")
+	} else if !strings.Contains(err.Error(), "cache is busy; retry") {
+		t.Fatal(err)
+	}
+	release()
+	if releaseExclusive, err := other.LockGC(true); err != nil {
+		t.Fatalf("GC could not acquire the guard after the transfer: %v", err)
+	} else {
+		releaseExclusive()
+	}
+}
+
 // A lock naming something that is not a digest is still a decodable lock, so bundling
 // has to refuse it: the digest becomes a cache path, and a short one used to panic. No
 // archive may be published either way.

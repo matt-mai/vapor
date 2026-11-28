@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
@@ -13,7 +12,7 @@ import (
 // transfer and lock publication a sweep must not interrupt.
 func (c *Cache) LockGC(exclusive bool) (func(), error) {
 	// The guard must stay on disk so every process locks the same inode.
-	path := filepath.Join(c.dir, ".gc.lock")
+	path := c.GuardPath()
 	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open cache GC guard: %w", err)
