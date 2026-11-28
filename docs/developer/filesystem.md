@@ -87,10 +87,13 @@ kernel's in two respects and identical in one:
 - An absolute target restarts at the root. A link to `/etc/passwd` inside the image
   resolves to the image's `/etc/passwd`, never the host's.
 - `..` is applied after expansion, so a link's target determines where `..` goes.
-- `..` above the root is refused, not clamped: `/../usr` fails with an above-root
-  error, in `Resolve` and in the unclean and existing-path modes alike. The kernel
-  clamps because a process inside the image has nowhere else to be, but these paths
-  arrive from outside, and a caller holding `/../usr` gets an error, not `/usr`.
+- `..` above the root is refused, not clamped. A literal `/../usr` never reaches
+  that check in plain `Resolve`, which rejects an unclean path before the walk
+  starts; the unclean and existing-path modes accept such a path and fail it with
+  an above-root error instead of clamping. Plain `Resolve` can still hit the same
+  error through a link target such as `../b`. The kernel clamps because a process
+  inside the image has nowhere else to be, but these paths arrive from outside,
+  and a caller holding `/../usr` gets an error, not `/usr`.
 - Resolution is bounded by a step budget, so a symlink loop fails instead of spinning.
 - One lookup follows at most 40 symlinks, the kernel's per-lookup limit: a longer
   finite chain would resolve at build time and then fail with ELOOP at runtime.
