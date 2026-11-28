@@ -241,19 +241,19 @@ func (r *Reporter) Fail(f Failure) error {
 
 // Summary contains actual completed outputs, never planned outputs.
 type Summary struct {
-	Target            string
-	Image             string
-	Platforms         []string
-	Layers            int
-	UncompressedBytes int64
-	Attestations      []string
-	Destination       string
+	Target          string
+	Image           string
+	Platforms       []string
+	Layers          int
+	CompressedBytes int64
+	Attestations    []string
+	Destination     string
 }
 
 // Success reports completed outputs, then stops and joins. Call it only after
 // all required outputs and checks succeed.
 func (r *Reporter) Success(s *Summary) error {
-	if s.Layers < 0 || s.UncompressedBytes < 0 {
+	if s.Layers < 0 || s.CompressedBytes < 0 {
 		return errors.Join(fmt.Errorf("summarize progress: negative output count"), r.Stop())
 	}
 	fields := []string{
@@ -261,7 +261,7 @@ func (r *Reporter) Success(s *Summary) error {
 		"image=" + s.Image,
 		"platforms=" + strings.Join(s.Platforms, ","),
 		fmt.Sprintf("layers=%d", s.Layers),
-		"uncompressed=" + HumanBytes(s.UncompressedBytes),
+		"compressed=" + HumanBytes(s.CompressedBytes),
 		"attestations=" + strings.Join(s.Attestations, ","),
 	}
 	// A build that writes nowhere has no destination; an empty field reads as a bug.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -22,6 +23,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
 
 	"github.com/matt-mai/vapor/internal/oci"
+	"github.com/matt-mai/vapor/internal/ui"
 )
 
 // buildFixture publishes a signed repository, a catalogue and one slice, then locks
@@ -270,6 +272,65 @@ func TestRun_BuildWritesLayouts(t *testing.T) {
 	}
 	if info, err := os.Stat(tarball); err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("tarball = %v %v", info, err)
+	}
+}
+
+// TestRun_BuildReportsCompressedLayerBytes pins the closing size to the layer blob a
+// registry or a disk holds. The uncompressed tar stream is several times larger, so a
+// label that says "uncompressed" over compressed bytes sends the reader to the wrong
+// number when they compare the build against what it exports.
+func TestRun_BuildReportsCompressedLayerBytes(t *testing.T) {
+	t.Parallel()
+	fixture := newBuildFixture(t)
+	var stdout, stderr bytes.Buffer
+	if code := run(fixture.args("lock"), &stdout, &stderr); code != 0 {
+		t.Fatalf("lock code=%d stderr=%q", code, stderr.String())
+	}
+	ociDir := filepath.Join(fixture.dir, "out", "image")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(append(fixture.args("build"), "--oci-dir", ociDir), &stdout, &stderr); code != 0 {
+		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
+	}
+	var index struct {
+		Manifests []struct {
+			Digest string `json:"digest"`
+		} `json:"manifests"`
+	}
+	if err := json.Unmarshal(readLayoutBlob(t, ociDir, strings.TrimSpace(stdout.String())), &index); err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Layers []struct {
+			Digest string `json:"digest"`
+			Size   int64  `json:"size"`
+		} `json:"layers"`
+	}
+	if err := json.Unmarshal(readLayoutBlob(t, ociDir, index.Manifests[0].Digest), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Layers) != 1 {
+		t.Fatalf("layers = %d, want one", len(manifest.Layers))
+	}
+	archive, err := gzip.NewReader(bytes.NewReader(readLayoutBlob(t, ociDir, manifest.Layers[0].Digest)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncompressed, err := io.Copy(io.Discard, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	compressed := manifest.Layers[0].Size
+	// Both renderings must differ, or the assertion below cannot tell the two apart.
+	if ui.HumanBytes(compressed) == ui.HumanBytes(uncompressed) {
+		t.Fatalf("compressed and uncompressed sizes both render as %s", ui.HumanBytes(compressed))
+	}
+	if want := "compressed=" + ui.HumanBytes(compressed); !strings.Contains(stderr.String(), want) ||
+		strings.Contains(stderr.String(), "uncompressed=") {
+		t.Fatalf("build reported %q, want %s", stderr.String(), want)
 	}
 }
 

@@ -135,7 +135,7 @@ type buildSummary struct {
 	image       string
 	platforms   []string
 	layers      int
-	bytes       int64
+	compressed  int64
 	attached    []string
 	destination string
 }
@@ -144,7 +144,7 @@ type buildSummary struct {
 func (summary *buildSummary) ui() *ui.Summary {
 	return &ui.Summary{
 		Target: buildTarget, Image: summary.image, Platforms: summary.platforms,
-		Layers: summary.layers, UncompressedBytes: summary.bytes,
+		Layers: summary.layers, CompressedBytes: summary.compressed,
 		Attestations: summary.attached, Destination: summary.destination,
 	}
 }
@@ -365,7 +365,7 @@ func (options *buildOptions) summarize(layout *oci.Layout, images []builder.Imag
 	}
 	for position := range images {
 		summary.platforms = append(summary.platforms, images[position].Platform.String())
-		summary.bytes += images[position].Layer.Size
+		summary.compressed += images[position].Layer.Size
 	}
 	// The attached list names each format once, not once per platform, because the
 	// line is about what the build produced rather than how many manifests carry it.

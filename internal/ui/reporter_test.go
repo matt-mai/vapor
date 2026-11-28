@@ -73,7 +73,7 @@ func TestReporter_PlainStable(t *testing.T) {
 			r.Update(&Phase{Target: "linux/arm64", Number: 2, Total: 3, Title: "Assemble"}),
 			r.Warning("verified 12 files"), r.CompletePhase(),
 			r.Success(&Summary{Target: "app", Image: "demo:v1", Platforms: []string{"linux/arm64"}, Layers: 2,
-				UncompressedBytes: 42, Attestations: []string{"sbom"}, Destination: "app.oci"}),
+				CompressedBytes: 42, Attestations: []string{"sbom"}, Destination: "app.oci"}),
 		} {
 			if err != nil {
 				t.Fatal(err)
@@ -88,7 +88,7 @@ func TestReporter_PlainStable(t *testing.T) {
 	want := "running [linux/arm64] [2/3] Assemble\n" +
 		"warning [linux/arm64] [2/3] Assemble: verified 12 files\n" +
 		"✓ [linux/arm64] [2/3] Assemble\n" +
-		"success: target=app image=demo:v1 platforms=linux/arm64 layers=2 uncompressed=42 B attestations=sbom destination=app.oci\n"
+		"success: target=app image=demo:v1 platforms=linux/arm64 layers=2 compressed=42 B attestations=sbom destination=app.oci\n"
 	if got != want {
 		t.Fatalf("got %q; want %q", got, want)
 	}
@@ -199,7 +199,7 @@ func TestReporter_InvalidCounters(t *testing.T) {
 	if err := r.Success(&Summary{Layers: -1}); err == nil {
 		t.Fatal("accepted negative layer count")
 	}
-	if err := r.Success(&Summary{UncompressedBytes: -1}); err == nil {
+	if err := r.Success(&Summary{CompressedBytes: -1}); err == nil {
 		t.Fatal("accepted negative size")
 	}
 	if err := r.Stop(); err != nil {
@@ -218,11 +218,11 @@ func TestReporter_SuccessOmitsAnEmptyDestination(t *testing.T) {
 	var out bytes.Buffer
 	r := New(t.Context(), testConfig(&out, false, nil))
 	if err := r.Success(&Summary{Target: "build", Image: "demo:v1",
-		Platforms: []string{"linux/amd64"}, Layers: 1, UncompressedBytes: 1 << 20,
+		Platforms: []string{"linux/amd64"}, Layers: 1, CompressedBytes: 1 << 20,
 		Attestations: []string{"sbom"}}); err != nil {
 		t.Fatal(err)
 	}
-	want := "success: target=build image=demo:v1 platforms=linux/amd64 layers=1 uncompressed=1.0 MiB attestations=sbom\n"
+	want := "success: target=build image=demo:v1 platforms=linux/amd64 layers=1 compressed=1.0 MiB attestations=sbom\n"
 	if got := out.String(); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
