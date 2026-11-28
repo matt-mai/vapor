@@ -41,6 +41,10 @@ type moduleName struct {
 	namespace string
 	name      string
 	version   string
+	// vendorPath is the module path whose directory holds the files when it differs from
+	// the identity path. A replaced Go module keeps its original directory, so the files a
+	// scanner checks are the ones the module it replaced was imported as.
+	vendorPath string
 }
 
 // moduleEcosystems lists the manifest shapes Vapor reads. The order is fixed, so a tree
@@ -136,9 +140,13 @@ func (found *module) locator() string {
 		}
 		locator += strings.Join(segments, "/") + "/"
 	}
+	locator += purlEscape(found.name)
+	if found.version == "" {
+		// A filesystem-replaced module has no published version to name.
+		return locator
+	}
 	// A Go module's own tag carries a leading v that a package URL does not.
-	return locator + purlEscape(found.name) + "@" +
-		purlEscape(strings.TrimPrefix(found.version, "v"))
+	return locator + "@" + purlEscape(strings.TrimPrefix(found.version, "v"))
 }
 
 // modulePayload is the identity of one vendored module. It is the module's own
@@ -505,32 +513,73 @@ func isSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 }
 
-// parseGoModulesTxt reads a Go vendor list, which is the one file that states a vendored
-// module's version. A "# path version" line names a module and the "## explicit" comment
-// after it says the main module requires it, so only those are modules the build holds on
-// purpose; the rest are the transitive closure of one.
+// parseGoModulesTxt reads a Go vendor list, the one file that states a vendored module's
+// version. Go writes a "# path version [=> replacement [version]]" header per module, a
+// "## ..." line carrying the explicit marker or the Go version, then the packages the
+// build imports. A module is vendored when it has package rows: a header alone is a
+// replacement that had no effect on the build, and the metadata line marks an indirect
+// module as often as an explicit one.
 func parseGoModulesTxt(data []byte) ([]moduleName, error) {
 	stated := make([]moduleName, 0)
-	candidate, version := "", ""
+	current := moduleName{}
+	packages := 0
+	flush := func() {
+		if packages > 0 {
+			stated = append(stated, current)
+		}
+	}
 	for line := range strings.SplitSeq(string(data), "\n") {
 		line = strings.TrimRight(line, "\r")
 		switch {
-		case strings.HasPrefix(line, "## explicit"):
-			if candidate != "" {
-				stated = append(stated, goName(candidate, version))
-			}
-			candidate, version = "", ""
+		case strings.HasPrefix(line, "##"):
+			// Metadata about the module above carries no identity of its own.
 		case strings.HasPrefix(line, "# "):
-			name, rest, _ := strings.Cut(line[2:], " ")
-			if rest != "" {
-				candidate, version = name, rest
-			}
+			flush()
+			current, packages = goHeader(line[2:]), 0
+		case strings.TrimSpace(line) != "" && current.name != "":
+			packages++
 		}
 	}
+	flush()
 	if len(stated) == 0 {
 		return nil, errNotAModule
 	}
 	return stated, nil
+}
+
+// goHeader reads one module header. The module named is the one whose bytes are in the
+// tree: a replacement with a version is the module that was actually vendored, so it is
+// named under its own path and version, which is what an advisory is filed against. A
+// filesystem replacement has no published version to name, so it keeps the original path
+// and states no version rather than repeating the requirement the build replaced.
+func goHeader(header string) moduleName {
+	words := strings.Fields(header)
+	if len(words) == 0 {
+		return moduleName{}
+	}
+	modulePath, version := words[0], ""
+	words = words[1:]
+	if len(words) > 0 && words[0] != "=>" {
+		version = words[0]
+		words = words[1:]
+	}
+	replacement, replacementVersion := "", ""
+	if len(words) >= 2 && words[0] == "=>" {
+		replacement = words[1]
+		if len(words) > 2 {
+			replacementVersion = words[2]
+		}
+	}
+	if replacement != "" && replacementVersion != "" {
+		named := goName(replacement, replacementVersion)
+		named.vendorPath = modulePath
+		return named
+	}
+	named := goName(modulePath, version)
+	if replacement != "" {
+		named.version = ""
+	}
+	return named
 }
 
 // goName splits a module path at its last slash, because a package URL names a Go module's
@@ -612,9 +661,14 @@ func unrecordPath(name string) string {
 }
 
 // golangFiles lists the files of one vendored Go module, which sit in a directory named by
-// the module path rather than beside the vendor list.
+// the module path rather than beside the vendor list. A replaced module keeps the directory
+// of the path it replaced.
 func golangFiles(_ *vfs.Tree, manifest string, stated moduleName, entries []vfs.Entry) []string {
-	root := path.Join(path.Dir(manifest), stated.namespace, stated.name)
+	modulePath := stated.vendorPath
+	if modulePath == "" {
+		modulePath = path.Join(stated.namespace, stated.name)
+	}
+	root := path.Join(path.Dir(manifest), modulePath)
 	prefix := root + "/"
 	found := make([]string, 0)
 	for position := range entries {

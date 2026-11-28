@@ -127,6 +127,91 @@ func TestSBOMIgnoresAGoMainModule(t *testing.T) {
 	}
 }
 
+// TestSBOMReadsAGoVendorList pins the four header shapes `go mod vendor` writes, because
+// each one names a module the document has to get right: an indirect module has a version
+// and no explicit marker, a replaced module states the replacement, and a replacement line
+// on its own states no module at all.
+func TestSBOMReadsAGoVendorList(t *testing.T) {
+	const vendorList = `# example.com/indirect v0.1.0
+## go 1.22
+example.com/indirect
+# example.com/local v1.2.0 => ../local
+## explicit; go 1.22
+example.com/local
+# github.com/pkg/errors v0.9.1 => github.com/other/errors v0.9.2
+## explicit; go 1.22
+github.com/pkg/errors
+# example.com/wildcard => ../wildcard
+`
+	tree := vfs.New()
+	files := map[string]string{
+		"/app/vendor/modules.txt":                      vendorList,
+		"/app/vendor/example.com/indirect/indirect.go": "package indirect\n",
+		"/app/vendor/example.com/local/local.go":       "package local\n",
+		"/app/vendor/github.com/pkg/errors/errors.go":  "package errors\n",
+	}
+	for file, content := range files {
+		if err := tree.File(file, []byte(content), vfs.Attrs{Mode: 0o644,
+			Origin: vfs.Origin{Path: "filesystem.paths"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	document := documents(t, &attest.SBOMInput{
+		Name: "vendor-image", Platform: "linux/amd64",
+		Subject: "sha256:" + strings.Repeat("ab", 32), Tree: tree,
+	})
+
+	cases := []struct {
+		name    string
+		purl    string
+		version string
+		files   []string
+	}{
+		{
+			// An indirect module carries "## go 1.22" instead of "## explicit".
+			name: "indirect", purl: "pkg:golang/example.com/indirect@0.1.0", version: "v0.1.0",
+			files: []string{"SPDXRef-File--app-vendor-example.com-indirect-indirect.go"},
+		},
+		{
+			// A filesystem replacement states no published version, so none is invented.
+			name: "local", purl: "pkg:golang/example.com/local", version: "",
+			files: []string{"SPDXRef-File--app-vendor-example.com-local-local.go"},
+		},
+		{
+			// A versioned replacement names the module whose bytes are in the tree, under
+			// the directory the replaced path kept.
+			name: "errors", purl: "pkg:golang/github.com/other/errors@0.9.2", version: "v0.9.2",
+			files: []string{"SPDXRef-File--app-vendor-github.com-pkg-errors-errors.go"},
+		},
+	}
+	for _, current := range cases {
+		t.Run(current.name, func(t *testing.T) {
+			stated := packagesNamed(t, document, current.name)
+			if len(stated) != 1 {
+				t.Fatalf("document states %d %s packages, want 1", len(stated), current.name)
+			}
+			if got := locatorOf(t, stated[0]); got != current.purl {
+				t.Errorf("purl = %q, want %q", got, current.purl)
+			}
+			if got, _ := stated[0]["versionInfo"].(string); got != current.version {
+				t.Errorf("versionInfo = %q, want %q", got, current.version)
+			}
+			owned := filesOf(t, document, current.name)
+			for _, file := range current.files {
+				if !owned[file] {
+					t.Errorf("%s does not contain %s; it contains %v", current.name, file, keysOf(owned))
+				}
+			}
+		})
+	}
+	// A header with no package rows is a replacement the build did not use, not a module.
+	for _, entry := range document["packages"].([]any) {
+		if name := entry.(map[string]any)["name"]; name == "wildcard" {
+			t.Errorf("document claims the wildcard replacement as a package: %v", name)
+		}
+	}
+}
+
 // TestSBOMIgnoresAManifestThatIsTooLarge refuses to read an oversized file as metadata.
 func TestSBOMIgnoresAManifestThatIsTooLarge(t *testing.T) {
 	tree := vfs.New()
