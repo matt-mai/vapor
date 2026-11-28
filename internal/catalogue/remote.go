@@ -271,7 +271,7 @@ func fetchRemoteCommit(ctx context.Context, git GitRunner, dir, url, commit stri
 	_, err := git.Run(fetchCtx, maxGitResponseSize, "-C", dir, "fetch", "--quiet", "--depth=1", "--no-tags", url,
 		commit)
 	full := watch.stopAndReport()
-	size, sizeErr := repositorySize(dir)
+	size, sizeErr := repositorySizeStrict(dir)
 	if sizeErr != nil {
 		// Fail closed: a measurement that could not run must not read as
 		// "under the limit".
@@ -349,24 +349,53 @@ func (w *storageWatch) stopAndReport() bool {
 	return w.full
 }
 
-// repositorySize sums the regular files below dir. An entry that vanishes mid
-// fetch is skipped rather than failing the measurement, but a failure to read
-// the root itself is reported so a failed scan cannot read as "under the limit".
+// repositorySize sums the regular files below dir for the periodic sample. An
+// entry that vanishes or cannot be inspected mid-fetch is skipped rather than
+// failing the sample; the final post-fetch measurement is repositorySizeStrict.
 func repositorySize(dir string) (int64, error) {
-	var size int64
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if path == dir {
-				return walkErr
-			}
-			return nil //nolint:nilerr // A concurrent removal is not a measurement failure.
+	return walkRepositorySize(dir, false)
+}
+
+// repositorySizeStrict is the final measurement after the fetch, when no writer
+// is mutating the repository anymore. It fails closed on any walk or stat error
+// anywhere below dir: an incomplete measurement must not read as "under the
+// limit".
+func repositorySizeStrict(dir string) (int64, error) {
+	return walkRepositorySize(dir, true)
+}
+
+func walkRepositorySize(dir string, strict bool) (int64, error) {
+	sizer := &repositorySizer{dir: dir, strict: strict}
+	err := filepath.WalkDir(dir, sizer.walk)
+	return sizer.size, err
+}
+
+// repositorySizer accumulates the regular-file bytes of one walk. In strict
+// mode every error is reported; a best-effort sample skips what it cannot read.
+type repositorySizer struct {
+	dir    string
+	strict bool
+	size   int64
+}
+
+func (s *repositorySizer) walk(path string, entry fs.DirEntry, walkErr error) error {
+	if walkErr != nil {
+		if s.strict || path == s.dir {
+			return walkErr
 		}
-		if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() {
-			size += info.Size()
+		return nil //nolint:nilerr // A concurrent removal is not a sample failure.
+	}
+	info, infoErr := entry.Info()
+	if infoErr != nil {
+		if s.strict {
+			return infoErr
 		}
-		return nil
-	})
-	return size, err
+		return nil //nolint:nilerr // A concurrent removal is not a sample failure.
+	}
+	if info.Mode().IsRegular() {
+		s.size += info.Size()
+	}
+	return nil
 }
 
 func inspectRemoteTree(ctx context.Context, git GitRunner, dir, commit string) error {

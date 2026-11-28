@@ -537,3 +537,68 @@ func TestFetchRemoteCommitFailsClosedOnMeasurementError(t *testing.T) {
 		t.Fatalf("error = %v, want the fail-closed measurement error", err)
 	}
 }
+
+// The final measurement must fail closed on an error below the root too: an
+// unreadable subdirectory must not read as a smaller, "under the limit" size.
+// The mid-fetch sample stays best-effort and still tolerates the same tree.
+func TestRepositorySizeStrictFailsClosedOnUnreadableDescendant(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions, so the walk error cannot be produced")
+	}
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "objects", "pack")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "big.pack"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sub, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+	if _, err := repositorySizeStrict(dir); err == nil {
+		t.Fatal("repositorySizeStrict with an unreadable descendant = nil error, want a measurement failure")
+	}
+	if _, err := repositorySize(dir); err != nil {
+		t.Fatalf("repositorySize with an unreadable descendant: %v", err)
+	}
+}
+
+// A fetch whose finished repository cannot be fully measured must be rejected:
+// a pack hidden in an unreadable subdirectory is an incomplete final
+// measurement, not a repository under the storage limit.
+func TestFetchRemoteCommitFailsClosedOnIncompleteFinalMeasurement(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions, so the walk error cannot be produced")
+	}
+	commit := strings.Repeat("a", 40)
+	packDir := ""
+	runner := funcGit(func(_ context.Context, _ int64, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		switch {
+		case strings.Contains(command, " fetch "):
+			packDir = filepath.Join(args[1], "objects", "pack")
+			if err := os.MkdirAll(packDir, 0o755); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(packDir, "big.pack"), make([]byte, 4096), 0o644); err != nil {
+				return nil, err
+			}
+			return nil, os.Chmod(packDir, 0o000)
+		case strings.Contains(command, " rev-parse "):
+			return []byte(commit + "\n"), nil
+		}
+		return nil, nil
+	})
+	t.Cleanup(func() {
+		if packDir != "" {
+			_ = os.Chmod(packDir, 0o755)
+		}
+	})
+	limits := remoteLimits{timeout: 10 * time.Second, storage: MaxRemoteRepositorySize, poll: time.Hour}
+	_, err := fetchRemoteArchiveWithLimits(context.Background(), runner, "https://example.com/catalogue", commit, limits)
+	if err == nil || err.Error() != "catalogue temporary storage could not be measured" {
+		t.Fatalf("error = %v, want the fail-closed measurement error", err)
+	}
+}
