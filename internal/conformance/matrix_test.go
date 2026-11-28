@@ -6,6 +6,9 @@ package conformance_test
 import (
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -62,32 +65,35 @@ type row struct {
 }
 
 var (
-	rowPattern  = regexp.MustCompile(`^\|\s*(R\d{2}|P\d{2}|A\d{2}|D\d{2})\s*\|`)
+	rowID       = regexp.MustCompile(`^(R\d{2}|P\d{2}|A\d{2}|D\d{2})$`)
 	testPattern = regexp.MustCompile("`(Test[A-Za-z0-9_]+)`")
-	funcPattern = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*)\(`)
 )
 
-// parseMatrix reads the matrix rows from the documented markdown table.
+// parseMatrix reads the matrix rows from the documented markdown table. Only the
+// designated columns count: the ID, the description, the status and the evidence
+// column that names the tests, so a test name in prose elsewhere is not evidence.
 func parseMatrix(data []byte) ([]row, error) {
 	var rows []row
 	seen := make(map[string]bool)
 	for line := range strings.SplitSeq(string(data), "\n") {
-		match := rowPattern.FindStringSubmatch(line)
-		if match == nil {
+		cells := tableCells(line)
+		if len(cells) < 2 || !rowID.MatchString(cells[0]) {
 			continue
 		}
-		id := match[1]
+		id := cells[0]
 		if seen[id] {
 			return nil, fmt.Errorf("conformance matrix repeats row %s", id)
 		}
 		seen[id] = true
-		state, ok := cellStatus(line)
+		state, ok := statusCell(cells)
 		if !ok {
 			return nil, fmt.Errorf("conformance matrix row %s has no status", id)
 		}
-		parsed := row{id: id, status: state, checklist: descriptionCell(line)}
-		for _, test := range testPattern.FindAllStringSubmatch(line, -1) {
-			parsed.tests = append(parsed.tests, test[1])
+		parsed := row{id: id, status: state, checklist: cells[1]}
+		if len(cells) > 3 {
+			for _, test := range testPattern.FindAllStringSubmatch(strings.Join(cells[3:], " | "), -1) {
+				parsed.tests = append(parsed.tests, test[1])
+			}
 		}
 		rows = append(rows, parsed)
 	}
@@ -97,29 +103,27 @@ func parseMatrix(data []byte) ([]row, error) {
 	return rows, nil
 }
 
-// descriptionCell returns a matrix row's description cell, the one after the ID.
-func descriptionCell(line string) string {
-	fields := strings.Split(strings.Trim(line, "|"), "|")
-	if len(fields) < 2 {
-		return ""
+// tableCells splits a markdown table line into its trimmed cells.
+func tableCells(line string) []string {
+	if !strings.HasPrefix(strings.TrimSpace(line), "|") {
+		return nil
 	}
-	return strings.TrimSpace(fields[1])
+	fields := strings.Split(strings.Trim(strings.TrimSpace(line), "|"), "|")
+	for i, field := range fields {
+		fields[i] = strings.TrimSpace(field)
+	}
+	return fields
 }
 
-// cellStatus returns the row's status cell. Cells are compared whole so prose that
-// happens to contain the word "covered" cannot be mistaken for a status.
-func cellStatus(line string) (status, bool) {
-	for cell := range strings.SplitSeq(line, "|") {
-		switch status(strings.TrimSpace(cell)) {
-		case covered:
-			return covered, true
-		case blocked:
-			return blocked, true
-		case unsupported:
-			return unsupported, true
-		case resolved:
-			return resolved, true
-		}
+// statusCell returns the row's status, which must be the third column whole. Prose
+// that happens to contain a status word is not a status.
+func statusCell(cells []string) (status, bool) {
+	if len(cells) < 3 {
+		return "", false
+	}
+	switch state := status(cells[2]); state {
+	case covered, blocked, unsupported, resolved:
+		return state, true
 	}
 	return "", false
 }
@@ -148,20 +152,47 @@ func verify(rows []row, known map[string]string) error {
 }
 
 // knownTests collects the test functions declared in the named Go test files. It
-// reads source text rather than running the tests, because the matrix is about
-// which tests exist, not what they assert.
+// parses declarations rather than matching source text, because the matrix is about
+// which tests go test would run: a function inside a comment is not one, and neither
+// is a function whose signature go test does not recognize.
 func knownTests(files []string) (map[string]string, error) {
 	known := make(map[string]string)
 	for _, file := range files {
-		data, err := os.ReadFile(file)
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
-			return nil, fmt.Errorf("conformance matrix cannot read %s: %w", file, err)
+			return nil, fmt.Errorf("conformance matrix cannot parse %s: %w", file, err)
 		}
-		for _, match := range funcPattern.FindAllSubmatch(data, -1) {
-			known[string(match[1])] = file
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if ok && isTestFunc(fn) {
+				known[fn.Name.Name] = file
+			}
 		}
 	}
 	return known, nil
+}
+
+// isTestFunc reports whether go test would run fn: an exported-like Test function
+// with the one *testing.T parameter it requires.
+func isTestFunc(fn *ast.FuncDecl) bool {
+	name := fn.Name.Name
+	if !strings.HasPrefix(name, "Test") || len(name) == 4 || (name[4] >= 'a' && name[4] <= 'z') {
+		return false
+	}
+	params := fn.Type.Params.List
+	if len(params) != 1 || len(params[0].Names) > 1 {
+		return false
+	}
+	star, ok := params[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "testing" && sel.Sel.Name == "T"
 }
 
 func readFile(t *testing.T, path string) []byte {
@@ -411,7 +442,11 @@ func TestVerifyRejectsStaleRows(t *testing.T) {
 func TestKnownTestsReadsDeclarations(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "x_test.go")
-	source := "package x\n\nfunc TestOne(t *testing.T) {}\n\nfunc TestTwo(t *testing.T) {}\n\nfunc helper() {}\n"
+	source := "package x\n\nfunc TestOne(t *testing.T) {}\n\nfunc TestTwo(t *testing.T) {}\n\nfunc helper() {}\n\n" +
+		"// func TestCommented(t *testing.T) {}\n\n" +
+		"func testlower(t *testing.T) {}\n\n" +
+		"func TestNoParam() {}\n\n" +
+		"func TestSub(t *testing.T) { t.Run(\"x\", func(t *testing.T) {}) }\n"
 	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -419,11 +454,36 @@ func TestKnownTestsReadsDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(known) != 2 || known["TestOne"] != path || known["TestTwo"] != path {
+	// The commented-out function, the lowercase name, the parameterless function and
+	// the subtest closure are not tests go test would run.
+	if len(known) != 3 || known["TestOne"] != path || known["TestTwo"] != path || known["TestSub"] != path {
 		t.Fatalf("known = %v", known)
 	}
 	if _, err := knownTests([]string{filepath.Join(dir, "missing_test.go")}); err == nil {
 		t.Fatal("missing file accepted")
+	}
+}
+
+// Only the designated columns count: a test or status word in the description cell
+// must not be read as evidence.
+func TestParseMatrixReadsOnlyDesignatedColumns(t *testing.T) {
+	data := "| R01 | prose mentions `TestGhost` and covered | covered | `TestReal` |\n" +
+		"| R02 | prose | blocked | none; needs an upstream run |\n"
+	rows, err := parseMatrix([]byte(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %v", rows)
+	}
+	if got := rows[0].tests; len(got) != 1 || got[0] != "TestReal" {
+		t.Fatalf("R01 tests = %v", got)
+	}
+	if rows[0].status != covered || rows[1].status != blocked {
+		t.Fatalf("statuses = %q, %q", rows[0].status, rows[1].status)
+	}
+	if len(rows[1].tests) != 0 {
+		t.Fatalf("R02 tests = %v", rows[1].tests)
 	}
 }
 
