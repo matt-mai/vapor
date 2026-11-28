@@ -191,6 +191,54 @@ func TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith(t *testing.
 	}
 }
 
+// TestAcquireIndexFailedFallbackKeepsTheWarmVerificationError covers the gap a dropped
+// warm error left: the cached blob passes its compressed digest but its decode disagrees
+// with the signed plain index, and every acquisition path fails too. The returned error
+// must carry both the fetch failures and the signed-data problem, not just the mirror
+// outage.
+func TestAcquireIndexFailedFallbackKeepsTheWarmVerificationError(t *testing.T) {
+	content := []byte("Package: demo\nVersion: 1.0-1\nArchitecture: amd64\nFilename: pool/main/d/demo/demo_1.0-1_amd64.deb\nSize: 1\nSHA256: " + validSHA256 + "\n\n")
+	other := bytes.Replace(content, []byte("Version: 1.0-1"), []byte("Version: 9.9-9"), 1)
+	compressed := gzipData(t, content)
+	canonical := "main/binary-amd64/Packages.gz"
+	release := releaseWithFiles(map[string]deb.ReleaseFile{
+		canonical:                    releaseFile(compressed),
+		"main/binary-amd64/Packages": releaseFile(other),
+	}, true)
+	index, err := deb.SelectIndex(release, "main", "amd64", deb.ByHashPrefer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	store, err := cache.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The planted blob matches the compressed digest Open proves, so the warm path
+	// reaches the signed plain-index check and fails there.
+	if mkdirErr := os.MkdirAll(filepath.Join(dir, "sha256", index.SHA256[:2]), 0o700); mkdirErr != nil {
+		t.Fatal(mkdirErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(dir, "sha256", index.SHA256[:2], index.SHA256), compressed, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	mirror := errors.New("archive unreachable")
+	fetcher := &recordingFetcher{errs: map[string]error{}}
+	for _, path := range index.AcquirePaths {
+		fetcher.errs[path] = mirror
+	}
+	_, err = deb.AcquireIndex(context.Background(), fetcher, store, &index)
+	if err == nil {
+		t.Fatal("acquisition succeeded without a verifiable index")
+	}
+	if !errors.Is(err, mirror) {
+		t.Fatalf("error lost the fetch failures: %v", err)
+	}
+	if !strings.Contains(err.Error(), "signed plain index") {
+		t.Fatalf("error hides the warm-cache verification failure: %v", err)
+	}
+}
+
 func TestAcquireIndexBoundsFetchedBytes(t *testing.T) {
 	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
 	reader := &countingReader{data: append(bytes.Clone(compressed), 'x')}
