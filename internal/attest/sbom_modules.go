@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -37,7 +36,7 @@ type moduleEcosystem struct {
 	// a path each of them names. all is every module the same manifest states, so one
 	// module can leave another's files to it.
 	files func(tree *vfs.Tree, manifest string, stated moduleName, all []moduleName,
-		entries []vfs.Entry) []string
+		entries []vfs.Entry) ([]string, error)
 }
 
 // moduleName is the identity one manifest states.
@@ -202,19 +201,32 @@ func recordManifests(tree *vfs.Tree, entry *vfs.Entry, entries []vfs.Entry,
 		if err != nil {
 			return err
 		}
-		for _, current := range stated {
-			found := &module{kind: ecosystem.kind, namespace: current.namespace,
-				name: current.name, version: current.version}
-			files := rootOf(tree, entry.Path, ecosystem, current, stated, entries)
-			if existing, taken := seen[found.key()]; taken {
-				// The same module installed at two paths is one package; both file sets
-				// belong to it, because both are in the image.
-				existing.files = append(existing.files, files...)
-				continue
-			}
-			found.files = files
-			seen[found.key()] = found
+		if err := recordStated(tree, entry, ecosystem, stated, entries, seen); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// recordStated records every module one manifest states, with the files each owns.
+func recordStated(tree *vfs.Tree, entry *vfs.Entry, ecosystem *moduleEcosystem,
+	stated []moduleName, entries []vfs.Entry, seen map[string]*module,
+) error {
+	for _, current := range stated {
+		found := &module{kind: ecosystem.kind, namespace: current.namespace,
+			name: current.name, version: current.version}
+		files, err := rootOf(tree, entry.Path, ecosystem, current, stated, entries)
+		if err != nil {
+			return err
+		}
+		if existing, taken := seen[found.key()]; taken {
+			// The same module installed at two paths is one package; both file sets
+			// belong to it, because both are in the image.
+			existing.files = append(existing.files, files...)
+			continue
+		}
+		found.files = files
+		seen[found.key()] = found
 	}
 	return nil
 }
@@ -223,7 +235,7 @@ func recordManifests(tree *vfs.Tree, entry *vfs.Entry, entries []vfs.Entry,
 // declares, or the manifest itself when the ecosystem keeps nothing else.
 func rootOf(tree *vfs.Tree, manifest string, ecosystem *moduleEcosystem, stated moduleName,
 	all []moduleName, entries []vfs.Entry,
-) []string {
+) ([]string, error) {
 	if ecosystem.files != nil {
 		return ecosystem.files(tree, manifest, stated, all, entries)
 	}
@@ -241,7 +253,7 @@ func rootOf(tree *vfs.Tree, manifest string, ecosystem *moduleEcosystem, stated 
 			found = append(found, entries[position].Path)
 		}
 	}
-	return found
+	return found, nil
 }
 
 // readManifest reads one manifest. A manifest that states no identity reports nil, which
@@ -622,9 +634,14 @@ func goName(modulePath, version string) moduleName {
 // belong to it: two distributions sharing a site-packages directory otherwise claim each
 // other, and the interpreter's own tree as well. Without a RECORD, only the metadata
 // directory is known to be the distribution's, so nothing else is claimed.
-func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, _ []moduleName, entries []vfs.Entry) []string {
+func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, _ []moduleName,
+	entries []vfs.Entry,
+) ([]string, error) {
 	metadata := path.Dir(manifest)
-	recorded := pythonRecord(tree, metadata)
+	recorded, err := pythonRecord(tree, metadata)
+	if err != nil {
+		return nil, err
+	}
 	prefix := metadata + "/"
 	found := make([]string, 0, len(recorded))
 	for position := range entries {
@@ -636,57 +653,96 @@ func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, _ []moduleName, 
 			found = append(found, current)
 		}
 	}
-	return found
+	return found, nil
 }
 
 // pythonRecord reads the paths an installed distribution's RECORD names, as tree paths.
 // RECORD is CSV: each line's first field is a path relative to the directory the
 // distribution was installed into, and a path holding a comma arrives as a quoted field,
 // so the fields must be read as CSV rather than cut at the first comma.
-func pythonRecord(tree *vfs.Tree, metadata string) map[string]bool {
-	recorded := map[string]bool{}
+func pythonRecord(tree *vfs.Tree, metadata string) (map[string]bool, error) {
 	record := path.Join(metadata, "RECORD")
 	entry, exists := tree.Lookup(record)
-	if !exists || entry.Kind != vfs.File {
-		return recorded
-	}
-	if entry.Size > maxManifestSize {
-		return recorded
+	if !exists || entry.Kind != vfs.File || entry.Size > maxManifestSize {
+		return map[string]bool{}, nil
 	}
 	reader, err := tree.OpenFile(record)
 	if err != nil {
-		return recorded
+		return nil, fmt.Errorf("attest: read %s: %w", record, err)
 	}
 	data, err := io.ReadAll(reader)
 	if err != nil {
-		return recorded
+		return nil, fmt.Errorf("attest: read %s: %w", record, err)
 	}
-	installed := path.Dir(metadata)
+	recorded, err := recordPaths(data, path.Dir(metadata))
+	if err != nil {
+		return nil, fmt.Errorf("attest: read %s: %w", record, err)
+	}
+	return recorded, nil
+}
+
+// recordPaths reads RECORD's rows into the tree paths they name. A malformed row is
+// reported rather than silently ending the parse, which would leave the distribution
+// owning only part of what its RECORD names.
+func recordPaths(data []byte, installed string) (map[string]bool, error) {
+	recorded := map[string]bool{}
 	csvReader := csv.NewReader(bytes.NewReader(data))
 	csvReader.FieldsPerRecord = -1
 	for {
 		fields, err := csvReader.Read()
 		if err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("malformed record: %w", err)
 		}
 		if len(fields) == 0 || fields[0] == "" {
 			continue
 		}
 		recorded[path.Join(installed, unrecordPath(fields[0]))] = true
 	}
-	return recorded
+	return recorded, nil
 }
 
-// unrecordPath undoes RECORD's escaping. %2F separated the path's segments because the
-// writer had to encode it, while a quote inside one segment is a literal character.
+// unrecordPath undoes RECORD's escaping. The writer keeps the path's "/" separators
+// literal and percent-encodes only the characters that would break the CSV field, so
+// only those escapes are decoded: a "%2F" in the field is a literal part of a file name,
+// not an encoded separator, and decoding it would change the name.
 func unrecordPath(name string) string {
-	segments := strings.Split(name, "%2F")
-	for index := range segments {
-		if decoded, err := url.PathUnescape(segments[index]); err == nil {
-			segments[index] = decoded
-		}
+	if !strings.Contains(name, "%") {
+		return name
 	}
-	return strings.Join(segments, "/")
+	var decoded strings.Builder
+	decoded.Grow(len(name))
+	for index := 0; index < len(name); {
+		if name[index] == '%' && index+2 < len(name) &&
+			isHexDigit(name[index+1]) && isHexDigit(name[index+2]) &&
+			!strings.EqualFold(name[index+1:index+3], "2f") {
+			decoded.WriteByte(hexValue(name[index+1])<<4 | hexValue(name[index+2]))
+			index += 3
+			continue
+		}
+		decoded.WriteByte(name[index])
+		index++
+	}
+	return decoded.String()
+}
+
+// isHexDigit reports whether ch is a hexadecimal digit.
+func isHexDigit(ch byte) bool {
+	return ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F'
+}
+
+// hexValue returns the value of a hexadecimal digit.
+func hexValue(ch byte) byte {
+	switch {
+	case ch >= '0' && ch <= '9':
+		return ch - '0'
+	case ch >= 'a' && ch <= 'f':
+		return ch - 'a' + 10
+	default:
+		return ch - 'A' + 10
+	}
 }
 
 // golangFiles lists the files of one vendored Go module, which sit in a directory named by
@@ -695,7 +751,7 @@ func unrecordPath(name string) string {
 // the deeper module claims its own files, so they are not listed for both.
 func golangFiles(_ *vfs.Tree, manifest string, stated moduleName, all []moduleName,
 	entries []vfs.Entry,
-) []string {
+) ([]string, error) {
 	vendorDir := path.Dir(manifest)
 	prefix := path.Join(vendorDir, goVendorPath(stated)) + "/"
 	nested := nestedModules(vendorDir, prefix, all)
@@ -707,7 +763,7 @@ func golangFiles(_ *vfs.Tree, manifest string, stated moduleName, all []moduleNa
 			found = append(found, current)
 		}
 	}
-	return found
+	return found, nil
 }
 
 // nestedModules lists the directories of the stated modules that sit below prefix, so the

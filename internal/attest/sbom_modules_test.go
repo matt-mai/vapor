@@ -255,11 +255,17 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 	must(tree.File(site+"/pip-26.3.dist-info/RECORD",
 		[]byte("pip/__init__.py,sha256=x,10\npip/_internal/comma%2Cname.py,sha256=y,11\n"+
 			"\"pip/_internal/quoted,name.py\",sha256=q,14\n"+
+			"pip/_internal/literal%2Fname.py,sha256=w,9\n"+
 			"../../../bin/pip,sha256=z,12\npip-26.3.dist-info/METADATA,,\n"),
 		vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/__init__.py", []byte("pip"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/_internal/comma,name.py", []byte("x"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/_internal/quoted,name.py", []byte("q"), vfs.Attrs{Mode: 0o644}))
+	// A file whose name really holds "%2F": the writer encoded only the characters
+	// that break the CSV field, so the sequence stays literal and must not turn into
+	// a separator.
+	must(tree.File(site+"/pip/_internal/literal%2Fname.py", []byte("w"), vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/pip/_internal/literal/name.py", []byte("decoy"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File("/usr/bin/pip", []byte("#!/usr/bin/python3"), vfs.Attrs{Mode: 0o755}))
 	must(tree.File(site+"/requests-2.32.3.dist-info/METADATA",
 		[]byte("Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n"),
@@ -280,11 +286,17 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip---init--.py",
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-comma-name.py",
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-quoted-name.py",
+		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-literal-2Fname.py",
 		"SPDXRef-File--usr-bin-pip",
 	} {
 		if !pip[want] {
 			t.Errorf("pip does not state %s; it states %v", want, keysOf(pip))
 		}
+	}
+	// The "%2F" in the recorded name is literal, so it must not be read as the
+	// separator of a different file.
+	if pip["SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-literal-name.py"] {
+		t.Errorf("pip claims the file a decoded %%2F separator would name")
 	}
 	const requestsFile = "SPDXRef-File--usr-lib-python3.13-site-packages-requests---init--.py"
 	if pip[requestsFile] {
@@ -298,5 +310,37 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 	}
 	if requests := filesOf(t, document, "requests"); !requests[requestsFile] {
 		t.Errorf("requests does not state its own module; it states %v", keysOf(requests))
+	}
+}
+
+// TestSBOMMalformedRecordIsReported is the other half of RECORD ownership: a row the CSV
+// reader rejects must surface as an error, not silently end the parse and leave the
+// distribution owning only the rows read before it.
+func TestSBOMMalformedRecordIsReported(t *testing.T) {
+	tree := vfs.New()
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const site = "/usr/lib/python3.13/site-packages"
+	must(tree.File(site+"/pip-26.3.dist-info/METADATA",
+		[]byte("Metadata-Version: 2.1\nName: pip\nVersion: 26.3\n"), vfs.Attrs{Mode: 0o644}))
+	// The first row is fine; the second holds a bare quote in an unquoted field, which
+	// the CSV reader rejects.
+	must(tree.File(site+"/pip-26.3.dist-info/RECORD",
+		[]byte("pip/__init__.py,sha256=x,10\npip/bad\"quote.py,sha256=y,11\n"),
+		vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/pip/__init__.py", []byte("pip"), vfs.Attrs{Mode: 0o644}))
+
+	_, err := attest.SPDX(&attest.SBOMInput{
+		Name: "python-image", Platform: "linux/amd64",
+		Subject: "sha256:" + strings.Repeat("12", 32), Tree: tree,
+	})
+	if err == nil {
+		t.Fatal("a malformed RECORD row was accepted; the parse must be reported, not truncated")
+	}
+	if !strings.Contains(err.Error(), "RECORD") || !strings.Contains(err.Error(), "malformed") {
+		t.Errorf("error does not name the malformed RECORD: %v", err)
 	}
 }
