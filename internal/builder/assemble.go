@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/matt-mai/vapor/internal/artifact"
 	"github.com/matt-mai/vapor/internal/closure"
 	slicespkg "github.com/matt-mai/vapor/internal/distro/slices"
 	"github.com/matt-mai/vapor/internal/hardening"
@@ -45,6 +46,9 @@ func (i *Input) Assemble(ctx context.Context, content *Content, platform string)
 	if err := tree.ConfineLinks(); err != nil {
 		return nil, fmt.Errorf("symlinks: %w", err)
 	}
+	if err := i.confineArtifactLinks(tree, platform); err != nil {
+		return nil, fmt.Errorf("symlinks: %w", err)
+	}
 	i.working("ELF closure")
 	if err := closure.Check(tree, platform); err != nil {
 		return nil, fmt.Errorf("ELF closure: %w", err)
@@ -55,6 +59,22 @@ func (i *Input) Assemble(ctx context.Context, content *Content, platform string)
 		return nil, err
 	}
 	return tree, nil
+}
+
+// confineArtifactLinks re-checks every artifact link in the assembled tree. An
+// artifact is confined to its destination when it is placed, but another input can
+// supply a component of the link's path and change where the same link resolves.
+func (i *Input) confineArtifactLinks(tree *vfs.Tree, platform string) error {
+	for index := range i.lockfile.Artifacts {
+		record := &i.lockfile.Artifacts[index]
+		if record.Platform != platform {
+			continue
+		}
+		if err := artifact.ConfineMerged(tree, record); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func mutate(ctx context.Context, content *Content) (*vfs.Tree, error) {

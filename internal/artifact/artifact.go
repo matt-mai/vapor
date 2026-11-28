@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"math"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -120,7 +121,7 @@ func unpacked(record *lock.Artifact, data []byte, uid, gid uint32, origin vfs.Or
 	if err := ownInternalParents(tree, dest, uid, gid, origin); err != nil {
 		return nil, fmt.Errorf("artifact %q: %w", record.Name, err)
 	}
-	if err := confine(tree, dest); err != nil {
+	if err := confineLinks(tree, tree.Entries(), dest); err != nil {
 		return nil, fmt.Errorf("artifact %q: %w", record.Name, err)
 	}
 	return tree, nil
@@ -182,11 +183,34 @@ func ownInternalParents(tree *vfs.Tree, dest string, uid, gid uint32, origin vfs
 	return nil
 }
 
-// confine keeps every link inside the artifact's destination. The payload tree
-// is standalone, so a link to a parent of the destination would resolve inside
-// this tree while pointing outside the artifact in the final image.
-func confine(tree *vfs.Tree, dest string) error {
+// ConfineMerged checks the links a placed artifact owns in the composed image.
+// Placement checks the artifact's own tree, where every component of a link's
+// path comes from the artifact. Merging another input can supply a component it
+// left out, which changes what the same link resolves to.
+func ConfineMerged(tree *vfs.Tree, record *lock.Artifact) error {
+	// A package artifact declares no destination: its links are the package's own
+	// and are confined to the image by the importer instead.
+	if tree == nil || record == nil || record.Dest == "" {
+		return nil
+	}
+	origin := vfs.Origin{Package: record.Name, Path: record.Source()}
+	links := make([]vfs.Entry, 0)
 	for _, entry := range tree.Entries() {
+		if entry.Kind == vfs.Symlink && slices.Contains(entry.Origins, origin) {
+			links = append(links, entry)
+		}
+	}
+	if err := confineLinks(tree, links, record.Dest); err != nil {
+		return fmt.Errorf("artifact %q: %w", record.Name, err)
+	}
+	return nil
+}
+
+// confineLinks keeps the given links inside dest. The payload tree is standalone,
+// so a link to a parent of the destination would resolve inside this tree while
+// pointing outside the artifact in the final image.
+func confineLinks(tree *vfs.Tree, entries []vfs.Entry, dest string) error {
+	for _, entry := range entries {
 		if entry.Kind != vfs.Symlink {
 			continue
 		}
