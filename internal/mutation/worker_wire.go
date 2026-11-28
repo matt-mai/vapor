@@ -37,8 +37,10 @@ const (
 	// It is a generous multiple of the real key text, because an under-estimate
 	// would reject a valid request rather than admit an oversized one.
 	maxWireOverhead = 4 << 10
-	// runtimeFatalExitCode is the exit status of a Go runtime fatal error, which
-	// for a worker means the address-space limit refused an allocation.
+	// runtimeFatalExitCode is the exit status of any Go runtime fatal error. It
+	// is shared by an allocation the data limit refused, deadlock detection,
+	// stack overflow and unhandled panics, so the parent tells them apart by the
+	// runtime's stderr, not by the status alone.
 	runtimeFatalExitCode = 2
 	// workerAbortExitCode is how a test worker exits when told to die without a
 	// reply. It is outside the runtime and CPU codes so the parent's mapping is

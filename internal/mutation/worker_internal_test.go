@@ -3,6 +3,7 @@
 package mutation
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,23 +20,71 @@ import (
 // to a failure kind. Executing a real process is the only way to obtain an
 // *exec.ExitError, and the exit status the kernel leaves behind is exactly what the
 // mapping reads: a signal death must not be reported as a bound nobody can attribute.
+//
+// Every Go runtime fatal error exits with the same status, so the fatal cases run
+// as re-executed children that really die the way they claim: only an allocation
+// the data limit refused may be reported as the memory bound. A deadlock or panic
+// leaves the same exit status but a different stderr, and must be reported as a
+// death, not as memory exhaustion.
 func TestWorkerExitErrorClassifiesDeath(t *testing.T) {
+	if mode := os.Getenv("VAPOR_TEST_CHILD_FATAL"); mode != "" {
+		runChildFatal(mode)
+		os.Exit(0)
+	}
 	t.Parallel()
 	cases := []struct {
 		name  string
-		shell string
+		shell string // run through /bin/sh when set
+		fatal string // re-executed child mode instead of a shell command
 		want  FailureKind
 	}{
-		{"cpu bound", fmt.Sprintf("exit %d", workerCPUExitCode), FailureCPUTime},
-		{"runtime fatal", fmt.Sprintf("exit %d", runtimeFatalExitCode), FailureMemory},
-		{"signal death", "kill -KILL $$", FailureWorkerDeath},
-		{"unexpected exit", "exit 7", FailureWorkerDeath},
+		{"cpu bound", fmt.Sprintf("exit %d", workerCPUExitCode), "", FailureCPUTime},
+		{"memory fatal", "", "oom", FailureMemory},
+		// The runtime words a refused allocation two ways; both are the memory bound.
+		{"memory fatal arena", "echo 'fatal error: runtime: cannot allocate memory' >&2; exit 2", "", FailureMemory},
+		// A thread whose stack the data limit refused is named by cgo, in either
+		// of the two wordings it uses; both are the memory bound.
+		{"memory fatal thread", "echo 'runtime/cgo: pthread_create failed: Resource temporarily unavailable' >&2; exit 2", "", FailureMemory},
+		{"memory fatal thread start", "echo 'runtime/cgo: out of memory in thread_start' >&2; exit 2", "", FailureMemory},
+		// A refused mmap the runtime does not check surfaces as a fatal signal
+		// line, not a throw; in the worker that is still the data limit.
+		{"memory fatal signal", "echo 'SIGSEGV: segmentation violation' >&2; exit 2", "", FailureMemory},
+		// A deadlock fatal exits 2 with a "fatal error:" line that names no
+		// refused allocation, so it must not be reported as the memory bound.
+		{"deadlock fatal", "echo 'fatal error: all goroutines are asleep - deadlock!' >&2; exit 2", "", FailureWorkerDeath},
+		// A panic's own text may quote anything, including memory wording; only a
+		// "fatal error:" or "runtime/cgo:" line may claim the memory bound.
+		{"panic quoting memory", "echo 'panic: out of memory (script content)' >&2; exit 2", "", FailureWorkerDeath},
+		{"panic fatal", "", "panic", FailureWorkerDeath},
+		{"signal death", "kill -KILL $$", "", FailureWorkerDeath},
+		{"unexpected exit", "exit 7", "", FailureWorkerDeath},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
-			runErr := exec.CommandContext(context.Background(), "/bin/sh", "-c", testCase.shell).Run()
-			err := workerExitError(runErr)
+			if testCase.fatal == "oom" && raceDetectorOn {
+				// ThreadSanitizer's shadow memory needs more data segment than the
+				// child's limit allows, so the child cannot boot under -race. The
+				// shell-pinned memory wordings above still cover the classification.
+				t.Skip("race detector needs more data segment than the OOM child's limit")
+			}
+			var errBuf bytes.Buffer
+			var cmd *exec.Cmd
+			if testCase.fatal != "" {
+				cmd = exec.CommandContext(context.Background(), os.Args[0], "-test.run", "^TestWorkerExitErrorClassifiesDeath$")
+				cmd.Env = append(os.Environ(), "VAPOR_TEST_CHILD_FATAL="+testCase.fatal, "GOMAXPROCS=2")
+			} else {
+				cmd = exec.CommandContext(context.Background(), "/bin/sh", "-c", testCase.shell)
+			}
+			cmd.Stderr = &errBuf
+			runErr := cmd.Run()
+			if testCase.fatal != "" {
+				var exitErr *exec.ExitError
+				if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != runtimeFatalExitCode {
+					t.Fatalf("child fatal %q: exit = %v, want exit status %d (a real runtime fatal)", testCase.fatal, runErr, runtimeFatalExitCode)
+				}
+			}
+			err := workerExitError(runErr, errBuf.Bytes())
 			var scriptErr *ScriptError
 			if !errors.As(err, &scriptErr) {
 				t.Fatalf("error is not a sandbox failure: %v", err)
@@ -44,6 +93,32 @@ func TestWorkerExitErrorClassifiesDeath(t *testing.T) {
 				t.Fatalf("failure kind = %s, want %s (%v)", scriptErr.Kind, testCase.want, err)
 			}
 		})
+	}
+}
+
+// runChildFatal dies the way a worker dies for one runtime fatal case, leaving the
+// exit status and stderr a real worker would leave behind.
+func runChildFatal(mode string) {
+	switch mode {
+	case "oom":
+		// The data limit refuses the allocation, so the loop never reaches any
+		// declared total: the kernel ends the child at the limit, which is the
+		// exit under test.
+		limit := uint64(64 << 20)
+		if err := syscall.Setrlimit(syscall.RLIMIT_DATA, &syscall.Rlimit{Cur: limit, Max: limit}); err != nil {
+			os.Exit(1)
+		}
+		var keep [][]byte
+		for {
+			keep = append(keep, make([]byte, 1<<20))
+			if len(keep) > 4096 {
+				// Unreachable: the data limit refuses the allocation long before
+				// 4 GiB is held.
+				os.Exit(1)
+			}
+		}
+	case "panic":
+		panic("unhandled panic")
 	}
 }
 

@@ -172,15 +172,22 @@ func TestRunScriptEnforcesMemoryBound(t *testing.T) {
 	// The same allocation is run under two bounds. The small bound must refuse it
 	// and the large one must allow it: that is what shows the data limit is what
 	// stops the script, rather than the runtime failing at a size of its own
-	// choosing. A single bound cannot tell those apart.
-	script := []byte(`bomb = "x" * 134217728`)
+	// choosing. A single bound cannot tell those apart. The refusing runs are
+	// repeated because which allocation the data limit refuses first varies —
+	// heap arena, thread stack — and each death must still be labeled memory.
+	// The declared bomb is twice the small bound, so it can never fit under it:
+	// the kernel refuses the allocation no matter how the runtime lays out its
+	// arenas, and the worker's real memory use stays capped at the bound.
+	script := []byte(`bomb = "x" * 536870912`)
 	small := sandboxLimits()
 	small.MaxMemoryBytes = 256 << 20
-	_, err := mutation.RunScript(context.Background(), &mutation.ScriptRequest{
-		Script:   script,
-		MaxSteps: 100,
-	}, small)
-	requireKind(t, err, mutation.FailureMemory)
+	for range 5 {
+		_, err := mutation.RunScript(context.Background(), &mutation.ScriptRequest{
+			Script:   script,
+			MaxSteps: 100,
+		}, small)
+		requireKind(t, err, mutation.FailureMemory)
+	}
 
 	large := sandboxLimits()
 	large.MaxMemoryBytes = 1024 << 20

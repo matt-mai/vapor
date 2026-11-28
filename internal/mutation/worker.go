@@ -94,10 +94,12 @@ func runWorker(
 	// sandbox's memory limit.
 	reply := &boundedBuffer{buffer: &stdout, limit: bound}
 	command.Stdout = reply
-	// The worker's stderr is discarded rather than inherited: it carries the
-	// runtime's own message, including source paths and possibly script content, and
-	// the reply is the only channel a caller reads.
-	command.Stderr = &boundedBuffer{buffer: &bytes.Buffer{}, limit: maxDiagnosticBytes}
+	// The worker's stderr is captured but never forwarded: it carries the
+	// runtime's own message, including source paths and possibly script content.
+	// It is the only way to tell which fatal error exited the worker, because
+	// every runtime fatal error exits with the same status.
+	var stderr bytes.Buffer
+	command.Stderr = &boundedBuffer{buffer: &stderr, limit: maxDiagnosticBytes}
 	command.WaitDelay = time.Second
 
 	pipe, err := newReadPipe()
@@ -109,23 +111,23 @@ func runWorker(
 		return nil, err
 	}
 	if readErr != nil {
-		return nil, readFailure(readErr, runErr)
+		return nil, readFailure(readErr, runErr, stderr.Bytes())
 	}
-	return finishWorker(runErr, reply, request, limits)
+	return finishWorker(runErr, reply, stderr.Bytes(), request, limits)
 }
 
-func readFailure(readErr, runErr error) error {
+func readFailure(readErr, runErr error, stderr []byte) error {
 	if exit, ok := errors.AsType[*exec.ExitError](runErr); readErr == errBodyPipeClosed && ok {
 		switch exit.ExitCode() {
 		case runtimeFatalExitCode, workerCPUExitCode:
-			return workerExitError(runErr)
+			return workerExitError(runErr, stderr)
 		}
 	}
 	return readErr
 }
 
 func finishWorker(
-	runErr error, reply *boundedBuffer, request *ScriptRequest, limits *SandboxLimits,
+	runErr error, reply *boundedBuffer, stderr []byte, request *ScriptRequest, limits *SandboxLimits,
 ) (*ScriptResult, error) {
 	// A reply that had to be truncated is not a result, whatever it decodes to.
 	if reply.truncated {
@@ -139,7 +141,7 @@ func finishWorker(
 	if runErr == nil {
 		return nil, &ScriptError{Kind: FailureWorkerDeath, Message: "worker result is malformed"}
 	}
-	return nil, workerExitError(runErr)
+	return nil, workerExitError(runErr, stderr)
 }
 
 // acceptedReply returns a decoded reply's result, or the failure it carries. A
@@ -243,12 +245,14 @@ func canceled(ctx context.Context) error {
 // reports its own failures on stdout and exits 1, so any other exit without a
 // reply means the process died rather than the script failing.
 //
-// The exit code is the signal, not the message: a Go runtime fatal error exits 2,
-// and an allocation refused by the address-space limit is the only fatal error a
-// worker can hit. The CPU bound has its own code, written by the worker's signal
-// handler. A negative code means an unaccounted signal ended the process; the
-// signal number alone does not say which bound, if any, was involved.
-func workerExitError(runErr error) error {
+// The CPU bound has its own exit code, written by the worker's signal handler. A
+// negative code means an unaccounted signal ended the process; the signal number
+// alone does not say which bound, if any, was involved. Exit 2 is shared by every
+// Go runtime fatal error — an allocation refused by the data limit, but also
+// deadlock detection, stack overflow and unhandled panics — so the runtime's own
+// stderr decides whether the memory bound was the cause; the exit code alone
+// cannot.
+func workerExitError(runErr error, stderr []byte) error {
 	var exitErr *exec.ExitError
 	if !errors.As(runErr, &exitErr) {
 		return errors.New("mutation worker could not be started")
@@ -257,14 +261,43 @@ func workerExitError(runErr error) error {
 	case workerCPUExitCode:
 		return &ScriptError{Kind: FailureCPUTime, Message: "worker was terminated by the CPU bound"}
 	case runtimeFatalExitCode:
-		// The runtime's own message is not forwarded: it carries source paths and
-		// can quote script content, which belongs in neither a build error nor a log.
-		return &ScriptError{Kind: FailureMemory, Message: "worker exceeded the memory bound"}
+		if isMemoryFatal(stderr) {
+			return &ScriptError{Kind: FailureMemory, Message: "worker exceeded the memory bound"}
+		}
+		return &ScriptError{Kind: FailureWorkerDeath, Message: "worker died with a runtime fatal error"}
 	default:
 		// Death by an unexplained signal reports the death, not a bound: blaming
 		// the CPU limit for a kill nobody can attribute would misdirect the reader.
 		return &ScriptError{Kind: FailureWorkerDeath, Message: "worker exited without a result"}
 	}
+}
+
+// isMemoryFatal reports whether a runtime fatal error was an allocation the data
+// limit refused. The runtime names a refused allocation on a "fatal error:" line
+// ("out of memory", "cannot allocate memory"), cgo names a refused thread stack
+// on a "runtime/cgo:" line ("out of memory in thread_start", "pthread_create
+// failed"), and a refused mmap the runtime does not check surfaces as a fatal
+// signal line (SIGSEGV/SIGBUS) instead of a throw. Every other fatal error —
+// deadlock detection, stack overflow, an unhandled panic — exits with the same
+// status but says none of these, and a panic's own text can never masquerade as
+// a throw because the match is anchored to the line prefix.
+func isMemoryFatal(stderr []byte) bool {
+	for line := range bytes.Lines(stderr) {
+		if bytes.HasPrefix(line, []byte("fatal error:")) &&
+			(bytes.Contains(line, []byte("out of memory")) ||
+				bytes.Contains(line, []byte("cannot allocate memory"))) {
+			return true
+		}
+		if bytes.HasPrefix(line, []byte("runtime/cgo:")) &&
+			(bytes.Contains(line, []byte("out of memory")) ||
+				bytes.Contains(line, []byte("pthread_create failed"))) {
+			return true
+		}
+		if bytes.HasPrefix(line, []byte("SIGSEGV:")) || bytes.HasPrefix(line, []byte("SIGBUS:")) {
+			return true
+		}
+	}
+	return false
 }
 
 // workerReply is the worker's single reply: either a result or a failure.
@@ -297,7 +330,11 @@ func RunWorker(stdin io.Reader, stdout io.Writer) int {
 	}
 	if os.Getenv(workerHangEnv) == "1" {
 		// Block until the parent's wall clock or cancellation kills the process.
-		select {}
+		// A bare select{} would trip the runtime's deadlock detector, which exits
+		// 2 and the parent would report as a fatal error rather than a hang.
+		for {
+			time.Sleep(time.Hour)
+		}
 	}
 	// Decoding the file index must also stay inside the kernel memory limit.
 	if err := applyBootstrapLimits(); err != nil {
