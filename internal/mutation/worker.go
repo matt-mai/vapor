@@ -255,21 +255,24 @@ func canceled(ctx context.Context) error {
 //
 // The exit code is the signal, not the message: a Go runtime fatal error exits 2,
 // and an allocation refused by the address-space limit is the only fatal error a
-// worker can hit. A negative code means a signal ended the process, which is how
-// the CPU limit is enforced.
+// worker can hit. The CPU bound has its own code, written by the worker's signal
+// handler. A negative code means an unaccounted signal ended the process; the
+// signal number alone does not say which bound, if any, was involved.
 func workerExitError(runErr error) error {
 	var exitErr *exec.ExitError
 	if !errors.As(runErr, &exitErr) {
 		return errors.New("mutation worker could not be started")
 	}
-	switch code := exitErr.ExitCode(); {
-	case code == workerCPUExitCode, code < 0:
+	switch code := exitErr.ExitCode(); code {
+	case workerCPUExitCode:
 		return &ScriptError{Kind: FailureCPUTime, Message: "worker was terminated by the CPU bound"}
-	case code == runtimeFatalExitCode:
+	case runtimeFatalExitCode:
 		// The runtime's own message is not forwarded: it carries source paths and
 		// can quote script content, which belongs in neither a build error nor a log.
 		return &ScriptError{Kind: FailureMemory, Message: "worker exceeded the memory bound"}
 	default:
+		// Death by an unexplained signal reports the death, not a bound: blaming
+		// the CPU limit for a kill nobody can attribute would misdirect the reader.
 		return &ScriptError{Kind: FailureWorkerDeath, Message: "worker exited without a result"}
 	}
 }

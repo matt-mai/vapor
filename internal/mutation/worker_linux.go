@@ -105,9 +105,15 @@ func bootstrapMemory() (int64, error) {
 // large address-space arenas at startup that count against RLIMIT_AS, so an
 // address-space bound near the intended heap size makes the runtime fail to start
 // at all. RLIMIT_DATA bounds the heap the script can actually reach.
+//
+// The CPU bound sets a hard limit one second above the soft one. At the soft limit
+// the kernel sends SIGXCPU, which watchCPULimit turns into workerCPUExitCode; the
+// extra second is the window for that handler to exit on its own. With no window the
+// kernel's SIGKILL wins and the parent sees an unattributable signal instead of the
+// CPU bound the worker reported.
 func applyWorkerLimits(limits *SandboxLimits) error {
 	cpu := seconds(limits.MaxCPUTime)
-	if err := syscall.Setrlimit(syscall.RLIMIT_CPU, &syscall.Rlimit{Cur: cpu, Max: cpu}); err != nil {
+	if err := syscall.Setrlimit(syscall.RLIMIT_CPU, &syscall.Rlimit{Cur: cpu, Max: cpu + 1}); err != nil {
 		return errors.New("worker could not set its CPU limit")
 	}
 	return setDataLimit(limits.MaxMemoryBytes)

@@ -58,6 +58,12 @@ which is why the memory bound is 512 MiB rather than something smaller.
 enforced as a whole second. `Validate` refuses such a bound instead of silently
 loosening it.
 
+The soft CPU limit is set one second under the hard limit. At the soft limit the
+kernel sends `SIGXCPU`, the worker turns that into its own exit code, and the extra
+second is the window for it to do so. Without the window the kernel's `SIGKILL`
+would be the only report, and a kill by signal says nothing about which bound
+stopped the worker: the parent would have to guess.
+
 Only Linux is supported. `CheckSandboxPlatform` fails closed everywhere else, because
 the limits are the guarantee and running untrusted code without them is not an
 option. `SandboxSupported` applies the same rule to the current host.
