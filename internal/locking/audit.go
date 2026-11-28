@@ -30,6 +30,12 @@ func AuditWithPolicy(ctx context.Context, lockfile *lock.Lockfile, store BlobSto
 	if err := verify.RepositoriesWithPolicy(lockfile, store, policy); err != nil {
 		return Stats{}, fmt.Errorf("audit repository evidence: %w", err)
 	}
+	// Repository verification does not watch the context, and repository blobs are
+	// only counted below, so a cancellation during verification needs this final
+	// check before the audit can report success.
+	if err := ctx.Err(); err != nil {
+		return Stats{}, err
+	}
 	stats := Stats{Packages: len(lockfile.Packages)}
 	for i := range blobs {
 		if err := auditBlob(ctx, store, &blobs[i], &stats); err != nil {

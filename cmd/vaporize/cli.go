@@ -2,9 +2,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 )
@@ -12,8 +16,18 @@ import (
 var errOperation = errors.New("operation failed")
 
 func run(args []string, stdout, stderr io.Writer) int {
+	// The first interrupt or termination request cancels the command context so
+	// long operations stop cleanly; restoring the default disposition afterwards
+	// lets a second signal kill a command that ignores cancellation.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	out, diagnostics := &outputWriter{Writer: stdout}, &outputWriter{Writer: stderr}
 	root := newRoot()
+	root.SetContext(ctx)
 	root.SetOut(out)
 	root.SetErr(diagnostics)
 	root.SetArgs(append([]string{}, args...))
