@@ -5,18 +5,19 @@ title: Releases
 # Releases
 
 A release is a git tag on `main`, pushed. The workflow in
-`.github/workflows/release.yml` first proves that the exact tagged commit passed
-CI, then GoReleaser builds the binaries, writes the archives and checksums, and
-publishes them as a GitHub release. Pull requests are gated separately by
+`.github/workflows/release.yml` first proves in a read-only job that the exact
+tagged commit passed CI, then a second job with write access runs GoReleaser,
+which builds the binaries, writes the archives and checksums, and publishes them
+as a GitHub release. Pull requests are gated separately by
 `.github/workflows/ci.yml`, which runs the lint and race-test jobs without
 publishing anything.
 
 ## What the release workflow verifies
 
-Publishing is the only step with write access, so it does not rely on a GitHub
-ruleset or on the tag having been pushed carefully. Before GoReleaser runs, the
-workflow reads the CI results back from GitHub and refuses the release unless all
-of this holds:
+The check runs in a read-only `gate` job that must finish before the write-enabled
+`publish` job can start, so the release does not rely on a GitHub ruleset or on
+the tag having been pushed carefully. The gate reads the CI results back from
+GitHub and refuses the release unless all of this holds:
 
 - The tagged commit is an ancestor of `origin/main`.
 - The newest `ci` run for that exact commit, started by a push or by hand, has

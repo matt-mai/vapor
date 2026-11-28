@@ -9,17 +9,15 @@ permissions:
   contents: read
 
 jobs:
-  # This is the only job with write access, so it proves for itself that the exact
-  # tagged commit passed CI instead of assuming a branch ruleset did it. A ruleset
-  # lives outside the repository and can be edited away without a review, and a tag
-  # can point anywhere, so both the main ancestry and the checks of that commit are
-  # read back from GitHub.
-  publish:
+  # Read-only gate: it proves that the exact tagged commit passed CI before any
+  # job with write access starts. A ruleset lives outside the repository and can
+  # be edited away without a review, and a tag can point anywhere, so both the
+  # main ancestry and the checks of that commit are read back from GitHub.
+  gate:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      # Reading the ci runs and jobs back needs the actions scope; without it the
-      # release API calls are denied and no release can ship.
+      contents: read
+      # Reading the ci runs and jobs back needs the actions scope.
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,6 +63,18 @@ jobs:
             [ "${line#* }" = success ] ||
               fail "ci job '$name' concluded '${line#* }' in run $run"
           done
+  # This is the only job with write access, and it cannot start until the
+  # read-only gate above has passed for the exact tagged commit.
+  publish:
+    needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

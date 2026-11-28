@@ -11,16 +11,30 @@ workflow="$here/../../.github/workflows/release.yml"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# The step under test, taken from the workflow itself so the test cannot drift
-# from what CI runs.
+# The gate must be a read-only job that the write-enabled publish waits for,
+# and the step under test is taken from the workflow itself so the test cannot
+# drift from what CI runs.
 python3 - "$workflow" "$tmp/gate.sh" <<'PY'
 import sys, yaml
 workflow, out = sys.argv[1], sys.argv[2]
-steps = yaml.safe_load(open(workflow))["jobs"]["publish"]["steps"]
+doc = yaml.safe_load(open(workflow))
+jobs = doc["jobs"]
+if doc.get("permissions") != {"contents": "read"}:
+    sys.exit("the workflow default must be read-only")
+gate_job = jobs.get("gate")
+if gate_job is None:
+    sys.exit("the gate must be its own job, not a step of the write-enabled job")
+if gate_job.get("permissions") != {"contents": "read", "actions": "read"}:
+    sys.exit("the gate job must be read-only")
+publish = jobs.get("publish")
+if publish is None or publish.get("needs") != "gate":
+    sys.exit("publish must wait for the gate job")
+if publish.get("permissions") != {"contents": "write"}:
+    sys.exit("publish must be the only job with write access")
+if any("run" in s for s in publish.get("steps", [])):
+    sys.exit("the gate must not run inside the write-enabled job")
+steps = gate_job["steps"]
 gate = next(i for i, s in enumerate(steps) if "run" in s)
-release = next(i for i, s in enumerate(steps) if "goreleaser" in str(s.get("uses", "")))
-if gate >= release:
-    sys.exit("the gate must run before GoReleaser")
 open(out, "w").write(steps[gate]["run"])
 PY
 
