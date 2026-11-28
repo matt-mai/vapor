@@ -4,6 +4,7 @@
 package conformance_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -11,8 +12,11 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -218,10 +222,48 @@ func matrixRows(t *testing.T) []row {
 	return rows
 }
 
-// collectTestFiles returns the *_test.go files in dirs that the current build
-// would compile. A file excluded by build constraints or a GOOS/GOARCH filename
-// suffix declares tests go test never runs, so it is not evidence.
+// discoveryContext returns the build configuration the running test binary was
+// compiled with, so file discovery agrees with the suite the invoking go test
+// command actually ran. That command's -tags and its -race/-msan/-asan flags
+// (which become implicit build tags) are recorded in the binary's build
+// settings; build.Default alone does not know them and could disagree with the
+// compiled suite.
+func discoveryContext() build.Context {
+	ctxt := build.Default
+	ctxt.GOOS = runtime.GOOS
+	ctxt.GOARCH = runtime.GOARCH
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ctxt
+	}
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "GOOS":
+			ctxt.GOOS = setting.Value
+		case "GOARCH":
+			ctxt.GOARCH = setting.Value
+		case "CGO_ENABLED":
+			ctxt.CgoEnabled = setting.Value == "1"
+		case "-tags":
+			for tag := range strings.SplitSeq(setting.Value, ",") {
+				if tag != "" {
+					ctxt.BuildTags = append(ctxt.BuildTags, tag)
+				}
+			}
+		case "-race", "-msan", "-asan":
+			if setting.Value == "true" {
+				ctxt.BuildTags = append(ctxt.BuildTags, strings.TrimPrefix(setting.Key, "-"))
+			}
+		}
+	}
+	return ctxt
+}
+
+// collectTestFiles returns the *_test.go files in dirs that the invoking go test
+// command would compile. A file excluded by build constraints or a GOOS/GOARCH
+// filename suffix declares tests go test never runs, so it is not evidence.
 func collectTestFiles(dirs []string) ([]string, error) {
+	ctxt := discoveryContext()
 	var files []string
 	for _, dir := range dirs {
 		matches, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
@@ -229,7 +271,7 @@ func collectTestFiles(dirs []string) ([]string, error) {
 			return nil, err
 		}
 		for _, file := range matches {
-			ok, err := build.Default.MatchFile(dir, filepath.Base(file))
+			ok, err := ctxt.MatchFile(dir, filepath.Base(file))
 			if err != nil {
 				return nil, fmt.Errorf("cannot evaluate build constraints of %s: %w", file, err)
 			}
@@ -509,6 +551,51 @@ func TestCollectTestFilesSkipsBuildConstrainedFiles(t *testing.T) {
 	}
 	if len(got) != 2 || filepath.Base(got[0]) != "plain_test.go" || filepath.Base(got[1]) != "tagged_test.go" {
 		t.Fatalf("files = %v", got)
+	}
+}
+
+// taggedRunEnv marks the inner run of TestCollectTestFilesFollowsInvokingBuildTags
+// that is compiled with a non-default tag.
+const taggedRunEnv = "VAPOR_CONFORMANCE_TAGGED_RUN"
+
+// taggedRunTag is the non-default build tag the regression run compiles with.
+const taggedRunTag = "vaporconformance"
+
+// TestCollectTestFilesFollowsInvokingBuildTags is the regression for discovery
+// using build.Default, which ignores the -tags and -race of the invoking go test
+// command and so could disagree with the suite that was compiled. The outer run
+// re-invokes this test with a non-default tag and the race detector; the inner
+// run then verifies that files gated on that tag and on race are discovered.
+func TestCollectTestFilesFollowsInvokingBuildTags(t *testing.T) {
+	if os.Getenv(taggedRunEnv) != "1" {
+		if _, err := exec.LookPath("go"); err != nil {
+			t.Skip("go tool not in PATH; run via go test to exercise the tagged rerun")
+		}
+		cmd := exec.CommandContext(context.Background(), "go", "test", "-race", "-tags="+taggedRunTag, "-run", "^"+t.Name()+"$", ".")
+		cmd.Env = append(os.Environ(), taggedRunEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("tagged rerun failed: %v\n%s", err, out)
+		}
+		return
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"plain_test.go":  "package x\n\nfunc TestPlain(t *testing.T) {}\n",
+		"tagged_test.go": "//go:build " + taggedRunTag + "\n\npackage x\n\nfunc TestTagged(t *testing.T) {}\n",
+		"race_test.go":   "//go:build race\n\npackage x\n\nfunc TestRace(t *testing.T) {}\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := collectTestFiles([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("files = %v, want all three including the tag- and race-gated ones", got)
 	}
 }
 
