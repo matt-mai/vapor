@@ -236,9 +236,8 @@ find. A platform no claim applies to gets no VEX attachment, because an OpenVEX
 document has to state something.
 
 `--attestations-dir` writes the OpenVEX document itself to
-`<image>-<platform>-vex.json`, with the image name percent-escaped, without the wrapper.
-`--sign-key` wraps the attached statement in a signed DSSE envelope, so the
-attachment's payload type becomes
+`<image>/<platform>-vex.json`, without the wrapper. `--sign-key` wraps the attached
+statement in a signed DSSE envelope, so the attachment's payload type becomes
 `application/vnd.in-toto+json` and the OpenVEX document is the signed predicate.
 
 ## Writing statements

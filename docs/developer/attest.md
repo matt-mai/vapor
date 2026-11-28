@@ -223,24 +223,17 @@ see [Signing statements](attest-signing.md).
 The statements go three places. The two attachment destinations carry the same bytes;
 the directory carries the document they wrap, because a file is read by a scanner:
 
-- **`--attestations-dir`** writes one `<image>-<platform>-<format>.json` file per
-  document — the SPDX document, the SLSA predicate or the OpenVEX document, without
-  the in-toto wrapper — with `0o600` files in a `0o750` directory. `--sign-key` does
-  not change these files: a signature covers the attachment, and wrapping a document a
-  scanner reads would defeat the purpose of the plain output. A file is written beside
-  its destination and renamed into place, so a rerun replaces the previous document
-  instead of truncating it, and a symlink at the destination is replaced rather than
-  followed.
-
-  Every byte of the image name outside `[a-z0-9._]` is percent-escaped, so the name is
-  injective: `example.invalid/app` is written as `example.invalid%2Fapp-...`, and
-  `reg:5000/app` as `reg%3A5000%2Fapp-...`. Escaping is required because the parts of
-  an image name that a plain file name cannot hold would otherwise collapse onto one
-  name — without it `reg/a-b` and `reg/a/b` both become `reg-a-b`, and the two builds
-  would overwrite each other. Several images may share one directory. A build removes
-  only the names it could itself have produced for its own image, so a file belonging
-  to another image, or a file a scan or a person left in the directory, is never
-  touched. A statement a previous build wrote and this build withdrew is removed.
+- **`--attestations-dir`** writes `<image>/<platform>-<format>.json` per document — the
+  SPDX document, the SLSA predicate or the OpenVEX document, without the in-toto
+  wrapper — with `0o600` files in a `0o750` directory. The image part of the name is
+  percent-encoded, so `/` and `:` become `%2F` and `%3A` and two images that differ
+  never share a directory. A build retires the files it could have written in its own
+  directory and nothing else, so images building into one directory leave each other
+  alone. `--sign-key` does not change
+  these files: a signature covers the attachment, and wrapping a document a scanner
+  reads would defeat the purpose of the plain output. A file is written beside its
+  destination and renamed into place, so a rerun replaces the previous document instead
+  of truncating it, and a symlink at the destination is replaced rather than followed.
 - **`--oci-dir`** writes each statement as a blob and lists its manifest as an extra
   descriptor in `index.json`. The build index blob is unchanged. The loadable archive
   from `--tarball` does not include statements.

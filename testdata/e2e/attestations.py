@@ -983,17 +983,20 @@ def main() -> None:
                  % (attached_to, ",".join(kinds) or "nothing", ",".join(wanted)))
 
     # The directory holds each attachment's predicate as a bare document, no more and
-    # no fewer, so a reader gets the payload without unwrapping a statement.
+    # no fewer, so a reader gets the payload without unwrapping a statement. Each image
+    # writes into its own subdirectory.
     written: set[str] = set()
-    for name in sorted(os.listdir(statements_dir)):
-        with open(os.path.join(statements_dir, name), "rb") as handle:
-            bare = load(handle.read(), "document " + name)
-        if not isinstance(bare, dict):
-            fail("%s is not a JSON object" % name)
-        entry = cast(dict[str, object], bare)
-        if "_type" in entry or "predicate" in entry:
-            fail("%s holds an in-toto statement, want the bare document" % name)
-        written.add(canonical(entry))
+    for root, _directories, files in os.walk(statements_dir):
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            with open(path, "rb") as handle:
+                bare = load(handle.read(), "document " + name)
+            if not isinstance(bare, dict):
+                fail("%s is not a JSON object" % path)
+            entry = cast(dict[str, object], bare)
+            if "_type" in entry or "predicate" in entry:
+                fail("%s holds an in-toto statement, want the bare document" % path)
+            written.add(canonical(entry))
     if written != documents:
         fail("the documents written and the predicates attached differ")
 

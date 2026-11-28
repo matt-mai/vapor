@@ -394,7 +394,7 @@ func TestRun_BuildAttachesStatements(t *testing.T) {
 	if attached != 2 {
 		t.Fatalf("index lists %d attachments, want 2 (spdx and provenance)", attached)
 	}
-	files, err := os.ReadDir(attestationsDir)
+	files, err := os.ReadDir(filepath.Join(attestationsDir, "example.invalid%2Fbuilt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,14 +404,14 @@ func TestRun_BuildAttachesStatements(t *testing.T) {
 	}
 	slices.Sort(names)
 	want := []string{
-		"example.invalid%2Fbuilt-linux-amd64-provenance.json",
-		"example.invalid%2Fbuilt-linux-amd64-spdx.json",
+		"linux-amd64-provenance.json",
+		"linux-amd64-spdx.json",
 	}
 	if !slices.Equal(names, want) {
 		t.Fatalf("attestation files = %v, want %v", names, want)
 	}
 	for _, name := range names {
-		body, err := os.ReadFile(filepath.Join(attestationsDir, name))
+		body, err := os.ReadFile(filepath.Join(attestationsDir, "example.invalid%2Fbuilt", name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -510,7 +510,7 @@ func TestRun_BuildSignsAttachedStatements(t *testing.T) {
 	if code := run(args, &stdout, &stderr); code != 0 {
 		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
 	}
-	files, err := os.ReadDir(attestationsDir)
+	files, err := os.ReadDir(filepath.Join(attestationsDir, "example.invalid%2Fbuilt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +518,7 @@ func TestRun_BuildSignsAttachedStatements(t *testing.T) {
 		t.Fatalf("attestation files = %d, want 2", len(files))
 	}
 	for _, file := range files {
-		body, err := os.ReadFile(filepath.Join(attestationsDir, file.Name()))
+		body, err := os.ReadFile(filepath.Join(attestationsDir, "example.invalid%2Fbuilt", file.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -622,18 +622,24 @@ func TestRun_BuildRetiresAWithdrawnStatement(t *testing.T) {
 	if code := run(args, &stdout, &stderr); code != 0 {
 		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
 	}
+	dir := filepath.Join(attestationsDir, "example.invalid%2Fbuilt")
 	for name, body := range map[string]string{
 		// A statement the previous build of this image withdrew.
-		"example.invalid%2Fbuilt-linux-amd64-vex.json": "{}",
-		// A file this build cannot have written, in the directory it shares.
+		"linux-amd64-vex.json": "{}",
+		// A file a scan or a person left in the image's own directory.
 		"scan.json": "{}",
-		// A statement of another image whose name shares this image's prefix. The
-		// previous build of 'example.invalid/built' retired it.
-		"example.invalid%2Fbuilt%2Dextra-linux-amd64-spdx.json": "{}",
 	} {
-		if err := os.WriteFile(filepath.Join(attestationsDir, name), []byte(body), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	foreignDir := filepath.Join(attestationsDir, "example.invalid%2Fbuilt-extra")
+	if err := os.MkdirAll(foreignDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(foreignDir, "linux-amd64-vex.json")
+	if err := os.WriteFile(foreign, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	stdout.Reset()
 	stderr.Reset()
@@ -642,49 +648,45 @@ func TestRun_BuildRetiresAWithdrawnStatement(t *testing.T) {
 	if code := run(args, &stdout, &stderr); code != 0 {
 		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(attestationsDir, "example.invalid%2Fbuilt-linux-amd64-vex.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "linux-amd64-vex.json")); !os.IsNotExist(err) {
 		t.Fatalf("withdrawn VEX statement still in the directory: %v", err)
 	}
-	for _, kept := range []string{"scan.json", "example.invalid%2Fbuilt%2Dextra-linux-amd64-spdx.json"} {
-		if _, err := os.Stat(filepath.Join(attestationsDir, kept)); err != nil {
-			t.Fatalf("%s was removed: %v", kept, err)
-		}
+	if _, err := os.Stat(filepath.Join(dir, "scan.json")); err != nil {
+		t.Fatalf("a file this build cannot have written was removed: %v", err)
+	}
+	if _, err := os.Stat(foreign); err != nil {
+		t.Fatalf("another image's statement was touched: %v", err)
 	}
 }
 
-// TestAttestationFileNameIsInjective checks that the file name of two different images
-// never collides. The separator inside an image name used to become a dash, so
-// 'reg/a-b' and 'reg/a/b' wrote one file and a build retired the other's statement.
-func TestAttestationFileNameIsInjective(t *testing.T) {
+// TestAttestationImageDirIsUnambiguous checks that the file names of two different
+// images never land in one directory. Both the separator a name uses and the escape
+// character are encoded, so a slash and a dash cannot both become a dash, and a name
+// holding an escape sequence cannot decode into another name.
+func TestAttestationImageDirIsUnambiguous(t *testing.T) {
 	t.Parallel()
-	images := []string{
+	names := []string{
 		"example.invalid/built", "example.invalid/built-extra", "example.invalid/built/extra",
 		"example.invalid:5000/built", "example.invalid/5000/built",
 		"example.invalid%2Fbuilt", "example.invalid%252Fbuilt",
-		// Names validation refuses, kept here because the file name must stay inside the
-		// directory whatever name reaches the writer.
-		"..", "../..", "a/../../b", "example.invalid/built\\extra",
 	}
-	seen := make(map[string]string, len(images))
-	for _, image := range images {
-		name := attestationFileName(image, "linux/amd64", kindSPDX)
-		if other, taken := seen[name]; taken {
-			t.Fatalf("%q and %q share the file name %q", image, other, name)
+	seen := make(map[string]string, len(names))
+	for _, name := range names {
+		dir := attestationImageDir(name)
+		if other, taken := seen[dir]; taken {
+			t.Fatalf("%q and %q share the directory %q", name, other, dir)
 		}
-		if strings.ContainsAny(name, `/\`) || strings.Contains(name, " ") {
-			t.Fatalf("%q becomes the unsafe file name %q", image, name)
+		// A name that reaches a directory without a separator cell cannot escape it.
+		if strings.ContainsAny(dir, `/\`) || dir == "." || dir == ".." {
+			t.Fatalf("%q becomes the unsafe directory %q", name, dir)
 		}
-		// A name of '.' or '..' would address the directory itself on removal.
-		if name != filepath.Base(name) || name == "." || name == ".." {
-			t.Fatalf("%q becomes the directory reference %q", image, name)
-		}
-		seen[name] = image
+		seen[dir] = name
 	}
 }
 
-// TestRun_BuildKeepsAnotherImagesStatements is the shared-directory case. Two images are
-// built into one attestations directory, one named as an extension of the other, and
-// neither build removes or replaces a file of the other.
+// TestRun_BuildKeepsAnotherImagesStatements is the shared-directory case. Two images
+// are built into one attestations directory, one of them named as an extension of the
+// other, and neither build removes or replaces a file of the other.
 func TestRun_BuildKeepsAnotherImagesStatements(t *testing.T) {
 	t.Parallel()
 	attestationsDir := filepath.Join(t.TempDir(), "attestations")
@@ -692,8 +694,8 @@ func TestRun_BuildKeepsAnotherImagesStatements(t *testing.T) {
 	second := newBuildFixture(t)
 	rewriteImage(t, second.specPath, "example.invalid/built-extra")
 	var stdout, stderr bytes.Buffer
-	// The longer name goes first: a build that retires by prefix only removes the other
-	// image's files when the shorter name runs last.
+	// The longer name goes first: a build that retires by prefix only removes files of the
+	// shorter name when it runs last.
 	for position, fixture := range []*buildFixture{second, first} {
 		if code := run(fixture.args("lock"), &stdout, &stderr); code != 0 {
 			t.Fatalf("lock %d code=%d stderr=%q", position, code, stderr.String())
@@ -707,23 +709,23 @@ func TestRun_BuildKeepsAnotherImagesStatements(t *testing.T) {
 			t.Fatalf("build %d code=%d stderr=%q", position, code, stderr.String())
 		}
 	}
-	entries, err := os.ReadDir(attestationsDir)
-	if err != nil {
-		t.Fatal(err)
+	written := map[string][]string{
+		"example.invalid%2Fbuilt":       {"linux-amd64-provenance.json", "linux-amd64-spdx.json"},
+		"example.invalid%2Fbuilt-extra": {"linux-amd64-provenance.json", "linux-amd64-spdx.json"},
 	}
-	found := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		found = append(found, entry.Name())
-	}
-	slices.Sort(found)
-	want := []string{
-		"example.invalid%2Fbuilt%2Dextra-linux-amd64-provenance.json",
-		"example.invalid%2Fbuilt%2Dextra-linux-amd64-spdx.json",
-		"example.invalid%2Fbuilt-linux-amd64-provenance.json",
-		"example.invalid%2Fbuilt-linux-amd64-spdx.json",
-	}
-	if !slices.Equal(found, want) {
-		t.Fatalf("attestations directory holds %v, want %v", found, want)
+	for dir, names := range written {
+		entries, err := os.ReadDir(filepath.Join(attestationsDir, dir))
+		if err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		found := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			found = append(found, entry.Name())
+		}
+		slices.Sort(found)
+		if !slices.Equal(found, names) {
+			t.Fatalf("%s holds %v, want %v", dir, found, names)
+		}
 	}
 }
 

@@ -98,7 +98,7 @@ func TestRun_OfflineWorkflow(t *testing.T) {
 	if want := []string{"linux/amd64", "linux/arm64"}; !slices.Equal(platforms, want) {
 		t.Fatalf("index platforms = %v, want %v", platforms, want)
 	}
-	files, err := os.ReadDir(statementsDir)
+	files, err := os.ReadDir(filepath.Join(statementsDir, "example.invalid%2Fe2e"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -144,11 +144,6 @@ Giving both stops with `spec path supplied twice`. Without `--output`, the lock
 sits beside the specification with the extension replaced: `app.yaml` becomes
 `app.lock.yaml`.
 
-The lock path may not be the specification, or any file the specification reads
-from disk: a trust key, a CA source, a VEX input, an artifact declared with
-`path`, or a local catalogue directory. Pointing `--output` at one of them stops
-with `a lock cannot replace its input` and writes nothing.
-
 ## vaporize build
 
 ```text
@@ -174,10 +169,9 @@ Every build produces a provenance document for each platform image, and an SPDX
 document unless the specification turns the SBOM off. `--oci-dir` includes the
 statements, which wrap those documents. A loadable `--tarball` contains the image but
 not the statements. `--attestations-dir` writes the documents themselves, without the
-wrapper, as plain JSON files named `<image>-<platform>-<format>.json`, with every byte
-of the image name outside `[a-z0-9._]` percent-escaped (`example.invalid/app` becomes
-`example.invalid%2Fapp`). Several images can share one directory; a build removes only
-the files it could have written for its own image.
+wrapper, as plain JSON files in a directory per image: `example.org/app` on
+`linux/amd64` becomes `<dir>/example.org%2Fapp/linux-amd64-spdx.json`. The `/` and `:`
+of the image name are percent-encoded, so two images never share a directory.
 
 By default, `--push` uploads the image and statements by digest before it writes any
 tags. If the registry does not support the Referrers API, the command fails without
@@ -191,7 +185,8 @@ write could not be confirmed and lists any earlier tags confirmed on the new dig
 of them with the same path.
 `--oci-dir` and `--tarball` need new paths. They do not replace anything, even if
 another process creates the path during the build. `--attestations-dir` can replace
-existing statement files. A negative `--jobs` is refused.
+existing statement files of the image being built, and removes a statement of that
+image the build no longer writes. It never removes or replaces a file of another image. A negative `--jobs` is refused.
 
 `--push` needs at least one tag in the specification. It requires HTTPS for the
 registry, authentication servers and any redirects.

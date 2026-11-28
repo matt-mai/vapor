@@ -245,10 +245,10 @@ and the manifest digest as the subject:
 ```
 
 `--attestations-dir` writes the SPDX document itself to a file named
-`<image>-<platform>-spdx.json`, with the image name percent-escaped, without the
-wrapper, so a scanner can read the file directly. The attachment is still the statement,
-and with `--sign-key` that statement is wrapped in a signed DSSE envelope; the SPDX
-document inside is byte-identical to the one in the directory either way. The
+`<image>/<platform>-spdx.json`, without the wrapper, so a scanner can read the file
+directly. The attachment is still the statement, and with `--sign-key` that statement
+is wrapped in a signed DSSE envelope; the SPDX document inside is byte-identical to the
+one in the directory either way. The
 [attachment page](attest.md#attachment-topology) explains why an attachment describes
 the platform manifest and not the index.
 

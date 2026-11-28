@@ -304,7 +304,7 @@ func TestRun_BuildImageOnlyPushesWithoutReferrers(t *testing.T) {
 		&stdout, &stderr); code != 0 {
 		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
 	}
-	files, err := os.ReadDir(attestationsDir)
+	files, err := os.ReadDir(filepath.Join(attestationsDir, attestationImageDir(host+"/built")))
 	if err != nil || len(files) < 2 {
 		t.Fatalf("local attestations: %v (%v)", files, err)
 	}

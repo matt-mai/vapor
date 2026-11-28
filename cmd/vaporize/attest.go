@@ -219,43 +219,40 @@ var attestationKinds = []string{kindSPDX, kindProvenance, kindVEX}
 // Each file is replaced by a rename, so a reader sees the previous document or the
 // complete new one.
 //
-// The directory may be reused, so a file this build could have written and did not is
-// removed: a claim this build withdrew would otherwise stay behind and be read beside
-// the new statements as if it still held. Only the names this image can produce are
-// removed, so another image sharing the directory keeps its files.
+// Every image writes into its own directory, and one the build reused is cleaned of the
+// statements this build did not write: a claim this build withdrew would otherwise stay
+// behind and be read beside the new statements as if it still held.
 func (options *buildOptions) writeAttestations(rendered []platformStatement) error {
 	if options.attestationsDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(options.attestationsDir, 0o750); err != nil {
+	dir := filepath.Join(options.attestationsDir, attestationImageDir(options.spec.Image))
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create attestations directory: %w", err)
 	}
 	written := make(map[string]bool, len(rendered))
 	for position := range rendered {
 		entry := &rendered[position]
-		name := attestationFileName(options.spec.Image, entry.platform, entry.statement.kind)
+		name := attestationFileName(entry.platform, entry.statement.kind)
 		written[name] = true
-		path := filepath.Join(options.attestationsDir, name)
-		if err := writeFileAtomic(path, entry.statement.document); err != nil {
+		if err := writeFileAtomic(filepath.Join(dir, name), entry.statement.document); err != nil {
 			return fmt.Errorf("write attestation %s: %w", name, err)
 		}
 	}
-	return retireAttestations(options.attestationsDir, options.spec.Image, written)
+	return retireAttestations(dir, written)
 }
 
-// retireAttestations removes the statements of this image that this build did not write.
-// The names this image can produce are computed from its own name and the fixed set of
-// platforms and kinds, so a file another image wrote, or one a scan or a person left in
-// the directory, is never a candidate.
-func retireAttestations(dir, image string, written map[string]bool) error {
+// retireAttestations removes the statements of one image that this build did not write.
+// The directory holds that image's files alone, and only a name its build could have
+// produced is removed, so a file a scan or a person left there keeps its own name.
+func retireAttestations(dir string, written map[string]bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read attestations directory: %w", err)
 	}
-	owned := ownedAttestationNames(image)
 	for _, entry := range entries {
 		name := entry.Name()
-		if written[name] || entry.IsDir() || !owned[name] {
+		if written[name] || entry.IsDir() || !couldHaveWritten(name) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, name)); err != nil {
@@ -265,16 +262,25 @@ func retireAttestations(dir, image string, written map[string]bool) error {
 	return nil
 }
 
-// ownedAttestationNames is every file name a build of this image can write, so a name
-// outside the set belongs to someone else.
-func ownedAttestationNames(image string) map[string]bool {
-	owned := make(map[string]bool, len(oci.SupportedPlatforms)*len(attestationKinds))
+// attestationImageDir is the directory one image's statements are written to. The
+// separators of an image name, and the escape character itself, are percent-encoded,
+// so two images that differ never share a directory: without the escape, 'reg/a-b' and
+// 'reg/a/b' would both become 'reg-a-b'.
+func attestationImageDir(name string) string {
+	return strings.NewReplacer("%", "%25", "/", "%2F", ":", "%3A").Replace(name)
+}
+
+// couldHaveWritten reports whether a name is one this image's build produces. The set is
+// fixed, so recognizing one needs no parsing of another image's name.
+func couldHaveWritten(name string) bool {
 	for _, platform := range oci.SupportedPlatforms {
 		for _, kind := range attestationKinds {
-			owned[attestationFileName(image, platform.String(), kind)] = true
+			if name == attestationFileName(platform.String(), kind) {
+				return true
+			}
 		}
 	}
-	return owned
+	return false
 }
 
 // mediaTypeOf names the encoded bytes, so a consumer reads a signed envelope as a DSSE
@@ -286,29 +292,10 @@ func mediaTypeOf(signed bool) string {
 	return oci.MediaTypeInToto
 }
 
-// attestationFileName turns an image, platform and kind into one file name. Every byte
-// of the image outside the set a name keeps verbatim is percent-encoded, so the escaping
-// is injective: two images that differ cannot produce one file name, and the separator
-// before the platform cannot be confused with a hyphen inside the image name.
-func attestationFileName(image, platform, kind string) string {
-	replacer := strings.NewReplacer("/", "-", ":", "-")
-	return escapeAttestationName(image) + "-" + replacer.Replace(platform) + "-" + kind + ".json"
-}
-
-// escapeAttestationName percent-encodes every byte outside [a-z0-9._], which an image
-// name never needs to keep readable and a file name separator must not contain.
-func escapeAttestationName(name string) string {
-	var escaped strings.Builder
-	for index := range len(name) {
-		character := name[index]
-		if character >= 'a' && character <= 'z' || character >= '0' && character <= '9' ||
-			character == '.' || character == '_' {
-			escaped.WriteByte(character)
-			continue
-		}
-		fmt.Fprintf(&escaped, "%%%02X", character)
-	}
-	return escaped.String()
+// attestationFileName names one statement inside its image's directory. The directory
+// already names the image, so the platform and the format identify the file.
+func attestationFileName(platform, kind string) string {
+	return strings.ReplaceAll(platform, "/", "-") + "-" + kind + ".json"
 }
 
 // toolchainVersion names the build that produced a statement. It is the module version
