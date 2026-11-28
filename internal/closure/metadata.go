@@ -42,6 +42,17 @@ var errSearchPathLimit = errors.New("expanded ELF search path exceeds the size l
 // parser would copy out of its name table would together exceed the size limit.
 var errSectionNamesLimit = errors.New("copied section names exceed the size limit")
 
+// errHeaderTableLimit is the reason an object is refused when one of its complete
+// header tables does not end within the bytes the file actually holds.
+var errHeaderTableLimit = errors.New("ELF header table extends beyond the end of the file")
+
+// sized is one object's complete bytes: a reader over them that also reports their
+// length, which is the only limit the header fields are checked against.
+type sized interface {
+	io.ReaderAt
+	Size() int64
+}
+
 // maxStringScanWork bounds the total bytes spent looking for the terminator of the
 // dynamic strings. Every string entry scans the table from its own offset, so a
 // table whose strings never terminate makes each entry rescan to the table's end;
@@ -68,14 +79,18 @@ const (
 	chdr64      = 24
 )
 
-// table locates the section table of an ELF file header.
+// table locates the header tables of an ELF file header: the section table and
+// the program table, each by offset, entry size and count.
 type table struct {
-	class     elf.Class
-	order     binary.ByteOrder
-	offset    int64
-	entsize   int
-	count     uint16
-	nameIndex uint16
+	class       elf.Class
+	order       binary.ByteOrder
+	offset      int64
+	entsize     int
+	count       uint16
+	nameIndex   uint16
+	progOffset  int64
+	progEntsize int
+	progCount   uint16
 }
 
 // offsetOf turns a file offset read from a header into one the reader accepts. An
@@ -115,11 +130,17 @@ func readTable(data io.ReaderAt) (table, bool) {
 	}
 	switch t.class {
 	case elf.ELFCLASS32:
+		t.progOffset = int64(t.order.Uint32(header[28:]))
+		t.progEntsize = int(t.order.Uint16(header[42:]))
+		t.progCount = t.order.Uint16(header[44:])
 		t.offset = int64(t.order.Uint32(header[32:]))
 		t.entsize = int(t.order.Uint16(header[46:]))
 		t.count = t.order.Uint16(header[48:])
 		t.nameIndex = t.order.Uint16(header[50:])
 	case elf.ELFCLASS64:
+		t.progOffset = offsetOf(t.order.Uint64(header[32:]))
+		t.progEntsize = int(t.order.Uint16(header[54:]))
+		t.progCount = t.order.Uint16(header[56:])
 		t.offset = offsetOf(t.order.Uint64(header[40:]))
 		t.entsize = int(t.order.Uint16(header[58:]))
 		t.count = t.order.Uint16(header[60:])
@@ -127,7 +148,7 @@ func readTable(data io.ReaderAt) (table, bool) {
 	default:
 		return table{}, false
 	}
-	return t, t.offset >= 0
+	return t, t.offset >= 0 && t.progOffset >= 0
 }
 
 // section reads one section header record.
@@ -225,20 +246,17 @@ func (t table) compressedHeader(data io.ReaderAt, section rawSection) error {
 	return nil
 }
 
-// uncompressedSize reports the size the section is read at once expanded: the
-// compression header's claim for an SHF_COMPRESSED section, the "ZLIB" claim for
-// a legacy-compressed one, and the section's own size otherwise. A header that
-// cannot be read leaves the section's own size, which the expansion check has
-// already bounded or left for debug/elf to report.
-func (t table) uncompressedSize(data io.ReaderAt, section rawSection) uint64 {
+// nameTableSize reports the bytes the parse reads the section name table at: the
+// compression header's claim for an SHF_COMPRESSED section, and the section's own
+// size otherwise. debug/elf reads an unflagged name table raw — it has to, to learn
+// the section names that would say the table is a .zdebug* one — so a legacy "ZLIB"
+// claim in an unflagged table is not a size the parse expands to, and the raw size
+// is the cost charged here.
+func (t table) nameTableSize(data io.ReaderAt, section rawSection) uint64 {
 	if section.flags&uint64(elf.SHF_COMPRESSED) != 0 {
 		if claim, ok := t.compressedClaim(data, section); ok {
 			return claim
 		}
-		return section.size
-	}
-	if claim, ok := zlibClaimAt(data, section.offset); ok {
-		return claim
 	}
 	return section.size
 }
@@ -249,9 +267,9 @@ func (t table) uncompressedSize(data io.ReaderAt, section rawSection) uint64 {
 // parsing, before any post-parse guard runs, so both its plain size and its
 // compressed claim are bounded here, from the raw section header: once the parsed
 // file exists, the copies have already happened. Each copied name is at most the
-// whole table, so the copies together are bounded by the section count times the
-// table's expanded size, and a header table that points every section at the same
-// long name is refused by that product before the parse makes the copies.
+// whole table as the parse reads it, so the copies together are bounded by the
+// section count times that size, and a header table that points every section at
+// the same long name is refused by that product before the parse makes the copies.
 func checkNameTableExpansion(data io.ReaderAt) error {
 	t, ok := readTable(data)
 	if !ok || t.offset == 0 {
@@ -274,8 +292,49 @@ func checkNameTableExpansion(data io.ReaderAt) error {
 	if err := t.expansion(data, section); err != nil {
 		return err
 	}
-	if uint64(t.count)*t.uncompressedSize(data, section) > maxMetadataSize {
+	// The product is checked without overflowing: a name table claiming close to
+	// 2^64 bytes times a section count would wrap a plain count*size product.
+	if size := t.nameTableSize(data, section); size > 0 && uint64(t.count) > maxMetadataSize/size {
 		return errSectionNamesLimit
+	}
+	return nil
+}
+
+// checkHeaderTables refuses an object whose complete section or program header
+// table does not end within the file's actual bytes. Both tables are located
+// entirely by header fields — offset, count and entry size — which untrusted
+// content can inflate, so before the parse trusts them each complete table, its
+// offset plus its count times its entry size, is bounded by the input's real
+// length. A table claiming to reach past the end of the file is refused rather
+// than left for the parser to read piecemeal.
+func checkHeaderTables(data sized) error {
+	t, ok := readTable(data)
+	if !ok {
+		return nil
+	}
+	size := data.Size()
+	if size < 0 {
+		return nil
+	}
+	tables := []struct {
+		offset  int64
+		entsize int
+		count   uint16
+	}{
+		{t.offset, t.entsize, t.count},
+		{t.progOffset, t.progEntsize, t.progCount},
+	}
+	for _, h := range tables {
+		if h.count == 0 || h.offset < 0 {
+			continue
+		}
+		// The entry size and count come from uint16 header fields, so their
+		// product always fits; the offset is compared before adding, so the
+		// extent cannot overflow either.
+		span := int64(h.entsize) * int64(h.count)
+		if h.offset > size || span > size-h.offset {
+			return errHeaderTableLimit
+		}
 	}
 	return nil
 }

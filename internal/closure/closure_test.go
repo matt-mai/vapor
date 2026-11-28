@@ -1453,3 +1453,75 @@ func TestCheck_RejectsExcessiveCopiedSectionNames(t *testing.T) {
 		t.Fatalf("error = %v, want no copied-names limit", err)
 	}
 }
+
+// An unflagged section name table is read raw by the parser — it has to be, to
+// learn the section names that would mark the table .zdebug* — so a legacy
+// "ZLIB" claim in it is not a size the parse expands to. The copied-names bound
+// is charged the table's raw size, not the claim: nine headers over a one-mebibyte
+// raw table holding a one-byte claim would copy nine mebibytes of names, which
+// the claim alone hides. The sizes below are header claims only, so the test
+// allocates nothing near what it refuses.
+func TestCheck_RejectsCopiedSectionNamesChargedTheRawNameTable(t *testing.T) {
+	out := build(t, elfSpec{})
+	binary.LittleEndian.PutUint16(out[60:], 9) // e_shnum
+	shdr := shoffOf(out) + 3*64
+	// Section 3 is .shstrtab: one mebibyte raw, with a legacy claim of one byte.
+	binary.LittleEndian.PutUint64(out[shdr+32:], 1<<20)
+	putZlibClaim(out, sectionOffset(out, 3), 1)
+	tree := vfs.New()
+	add(t, tree, "/usr/bin/app", out)
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "copied section names exceed the size limit") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+// The complete header tables are located entirely by header fields, so before
+// the parse trusts them each table's full extent — offset plus count times entry
+// size — must end within the bytes the file actually holds. The extents below
+// are claims in header fields only, so the test allocates nothing near them.
+func TestCheck_RejectsHeaderTableBeyondTheFile(t *testing.T) {
+	tests := []struct {
+		name   string
+		object func(t *testing.T) []byte
+	}{
+		{
+			name: "section header table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				// Nine section headers where the file holds four.
+				binary.LittleEndian.PutUint16(out[60:], 9) // e_shnum
+				return out
+			},
+		},
+		{
+			name: "program header table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				binary.LittleEndian.PutUint16(out[56:], 200) // e_phnum
+				return out
+			},
+		},
+		{
+			name: "section table offset past the end",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				binary.LittleEndian.PutUint64(out[40:], uint64(len(out))+1<<20) // e_shoff
+				return out
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := vfs.New()
+			add(t, tree, "/usr/bin/app", tc.object(t))
+			err := closure.Check(tree, "linux/amd64")
+			if err == nil || !strings.Contains(err.Error(), "ELF header table extends beyond the end of the file") {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}

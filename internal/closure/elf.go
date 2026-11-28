@@ -4,7 +4,6 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
-	"io"
 	"path"
 	"slices"
 	"strings"
@@ -62,7 +61,7 @@ func equalChains(a, b *inherited) bool {
 	return a == nil && b == nil
 }
 
-func checkObject(tree *vfs.Tree, t target, p string, data io.ReaderAt, from *inherited) []error {
+func checkObject(tree *vfs.Tree, t target, p string, data sized, from *inherited) []error {
 	file, err := parse(data)
 	if err != nil {
 		return []error{fmt.Errorf("%s: %w", p, err)}
@@ -183,11 +182,15 @@ func importedLibraries(file *elf.File) ([]string, error) {
 
 // parse reports a panic from debug/elf as a failure, because that package is not
 // hardened against hostile input and package bytes are still untrusted content.
-// Metadata expansion is bounded before and after the parse, because a claim debug/elf
-// believes and then allocates cannot be recovered from.
-func parse(data io.ReaderAt) (file *elf.File, err error) {
+// The complete header tables and the metadata expansion are bounded before and
+// after the parse, because a claim debug/elf believes and then allocates cannot
+// be recovered from.
+func parse(data sized) (file *elf.File, err error) {
 	return guard(func() (*elf.File, error) {
 		if limitErr := checkNameTableExpansion(data); limitErr != nil {
+			return nil, fmt.Errorf("unparsable ELF content: %w", limitErr)
+		}
+		if limitErr := checkHeaderTables(data); limitErr != nil {
 			return nil, fmt.Errorf("unparsable ELF content: %w", limitErr)
 		}
 		parsed, parseErr := elf.NewFile(data)
