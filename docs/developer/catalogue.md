@@ -57,8 +57,11 @@ contain.
 **Remote Git.** `ResolveRemote` pins a commit. It asks the host `git` for the
 advertisement of one reference, fetches exactly that commit at depth 1, and exports
 the tree with `git archive`. The bounds are 1 MiB of ref advertisement, 16 MiB of
-tree inspection and 512 MiB of archive. A tag or branch is resolved here, once, and
-the lock stores the commit; the build never runs `git` at all.
+tree inspection and 512 MiB of archive. The fetch itself is bounded too: the
+acquisition has a ten-minute deadline, and the temporary repository is measured
+while it is written, so a transfer larger than 1 GiB cancels the fetch instead of
+filling the disk. A tag or branch is resolved here, once, and the lock stores the
+commit; the build never runs `git` at all.
 
 **Embedded in the binary.** `init` writes a starter that references a catalogue; the
 lock is the thing that resolves it.
@@ -112,6 +115,8 @@ every loop over it has a ceiling:
 | Path length | 4,096 bytes |
 | Decompressed tar | 695 MiB |
 | Archive headers | 100,001 |
+| Temporary repository during a fetch | 1 GiB |
+| Remote acquisition time | 10 minutes |
 
 These are not memory-safety proofs. They are the difference between failing with a
 message and dying with an allocation.

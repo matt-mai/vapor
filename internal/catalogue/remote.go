@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/matt-mai/vapor/internal/schema/base"
 	"github.com/matt-mai/vapor/internal/schema/contents"
@@ -20,11 +23,40 @@ import (
 // decompressed. It leaves room for tar overhead above MaxTreeContentSize.
 const MaxRemoteArchiveSize int64 = 512 << 20
 
+// MaxRemoteRepositorySize bounds the temporary repository while a remote
+// catalogue is fetched. It is twice the archive bound so that pack overhead
+// cannot reject a catalogue the archive bound would accept.
+const MaxRemoteRepositorySize int64 = 2 * MaxRemoteArchiveSize
+
 const (
 	maxGitResponseSize int64 = 1 << 20
 	maxGitTreeSize     int64 = 16 << 20
 	maxArchiveSize     int64 = MaxRemoteArchiveSize
 )
+
+const (
+	// remoteFetchTimeout bounds one remote acquisition end to end. Git has no
+	// transfer bound of its own, so a stalled or hostile endpoint would otherwise
+	// hold a lock until the process is interrupted.
+	remoteFetchTimeout = 10 * time.Minute
+	// remoteStoragePollInterval is how often the temporary repository is measured.
+	// The storage bound is soft by at most one interval, because bytes already
+	// written cannot be taken back.
+	remoteStoragePollInterval = 250 * time.Millisecond
+)
+
+// remoteLimits carries the acquisition bounds so a test can compress them.
+type remoteLimits struct {
+	timeout time.Duration
+	storage int64
+	poll    time.Duration
+}
+
+var defaultRemoteLimits = remoteLimits{
+	timeout: remoteFetchTimeout,
+	storage: MaxRemoteRepositorySize,
+	poll:    remoteStoragePollInterval,
+}
 
 // RemoteSource selects one branch, tag or full commit from a catalogue URL.
 type RemoteSource struct {
@@ -66,11 +98,19 @@ func ResolveRemote(ctx context.Context, git GitRunner, source RemoteSource, stor
 	if err := validateRemoteSource(source); err != nil {
 		return RemoteSnapshot{}, err
 	}
-	commit, err := resolveRemoteCommit(ctx, git, source)
+	return resolveRemoteWithLimits(ctx, git, source, store, defaultRemoteLimits)
+}
+
+func resolveRemoteWithLimits(ctx context.Context, git GitRunner, source RemoteSource, store BlobStore,
+	limits remoteLimits,
+) (RemoteSnapshot, error) {
+	acquisition, cancel := context.WithTimeout(ctx, limits.timeout)
+	defer cancel()
+	commit, err := resolveRemoteCommit(acquisition, git, source)
 	if err != nil {
 		return RemoteSnapshot{}, err
 	}
-	archive, err := fetchRemoteArchive(ctx, git, source.URL, commit)
+	archive, err := fetchRemoteArchiveWithLimits(acquisition, git, source.URL, commit, limits)
 	if err != nil {
 		return RemoteSnapshot{}, err
 	}
@@ -127,7 +167,7 @@ func resolveRemoteCommit(ctx context.Context, git GitRunner, source RemoteSource
 	}
 	output, err := git.Run(ctx, maxGitResponseSize, args...)
 	if err != nil {
-		return "", errors.New("catalogue ref lookup failed")
+		return "", remoteFailure(ctx, "catalogue ref lookup failed")
 	}
 	commit, err := parseRemoteRefs(output, ref, tag)
 	if err != nil {
@@ -181,6 +221,12 @@ func recordRemoteRef(line, ref string, direct, peeled *string) error {
 }
 
 func fetchRemoteArchive(ctx context.Context, git GitRunner, url, commit string) ([]byte, error) {
+	return fetchRemoteArchiveWithLimits(ctx, git, url, commit, defaultRemoteLimits)
+}
+
+func fetchRemoteArchiveWithLimits(ctx context.Context, git GitRunner, url, commit string,
+	limits remoteLimits,
+) ([]byte, error) {
 	dir, err := os.MkdirTemp("", "vapor-catalogue-")
 	if err != nil {
 		return nil, errors.New("create catalogue acquisition directory failed")
@@ -194,9 +240,8 @@ func fetchRemoteArchive(ctx context.Context, git GitRunner, url, commit string) 
 		"--object-format="+objectFormat, dir); runErr != nil {
 		return nil, errors.New("initialize catalogue repository failed")
 	}
-	if _, runErr := git.Run(ctx, maxGitResponseSize, "-C", dir, "fetch", "--quiet", "--depth=1", "--no-tags", url,
-		commit); runErr != nil {
-		return nil, errors.New("catalogue commit is unavailable")
+	if fetchErr := fetchRemoteCommit(ctx, git, dir, url, commit, limits); fetchErr != nil {
+		return nil, fetchErr
 	}
 	output, err := git.Run(ctx, maxGitResponseSize, "-C", dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
 	if err != nil {
@@ -213,6 +258,94 @@ func fetchRemoteArchive(ctx context.Context, git GitRunner, url, commit string) 
 		return nil, errors.New("catalogue archive acquisition failed")
 	}
 	return archive, nil
+}
+
+// fetchRemoteCommit fetches exactly one commit while the temporary repository is
+// measured. Git has no transfer bound, so aborting the fetch is the only way to
+// stop an endpoint that ships more than a catalogue could ever contain.
+func fetchRemoteCommit(ctx context.Context, git GitRunner, dir, url, commit string, limits remoteLimits) error {
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watch := startStorageWatch(dir, limits.storage, limits.poll, cancel)
+	_, err := git.Run(fetchCtx, maxGitResponseSize, "-C", dir, "fetch", "--quiet", "--depth=1", "--no-tags", url,
+		commit)
+	if watch.stopAndReport() {
+		return errors.New("catalogue fetch exceeded the temporary storage limit")
+	}
+	if err != nil {
+		return remoteFailure(ctx, "catalogue commit is unavailable")
+	}
+	return nil
+}
+
+// remoteFailure reports an exhausted acquisition bound instead of a command
+// failure, so a timeout is not mistaken for a bad commit or ref.
+func remoteFailure(ctx context.Context, message string) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errors.New("catalogue acquisition timed out")
+	}
+	return errors.New(message)
+}
+
+type storageWatch struct {
+	dir      string
+	limit    int64
+	interval time.Duration
+	cancel   context.CancelFunc
+	stop     chan struct{}
+	done     chan struct{}
+	size     int64
+	full     bool
+}
+
+func startStorageWatch(dir string, limit int64, interval time.Duration, cancel context.CancelFunc) *storageWatch {
+	watch := &storageWatch{
+		dir: dir, limit: limit, interval: interval, cancel: cancel,
+		stop: make(chan struct{}), done: make(chan struct{}),
+	}
+	go watch.run()
+	return watch
+}
+
+func (w *storageWatch) run() {
+	defer close(w.done)
+	ticker := time.NewTicker(w.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stop:
+			return
+		case <-ticker.C:
+			w.size = repositorySize(w.dir)
+			if w.size > w.limit {
+				w.full = true
+				w.cancel()
+				return
+			}
+		}
+	}
+}
+
+func (w *storageWatch) stopAndReport() bool {
+	close(w.stop)
+	<-w.done
+	return w.full
+}
+
+// repositorySize sums the regular files below dir. An entry that vanishes mid
+// fetch is skipped rather than failing the measurement.
+func repositorySize(dir string) int64 {
+	var size int64
+	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil //nolint:nilerr // A concurrent removal is not a measurement failure.
+		}
+		if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() {
+			size += info.Size()
+		}
+		return nil
+	})
+	return size
 }
 
 func inspectRemoteTree(ctx context.Context, git GitRunner, dir, commit string) error {
