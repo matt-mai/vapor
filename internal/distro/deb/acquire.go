@@ -53,9 +53,14 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 	return acquireIndexFallback(ctx, fetcher, store, index, digest)
 }
 
-// cachedIndex reads the verified cache, but a run that ended while the blob was
-// read does not get its bytes back: the caller must not parse them.
+// cachedIndex reads the verified cache, but a run that ended does not get its
+// bytes back: the cancellation is checked before the blob is read and verified,
+// and again after, for a run that ended while it was read. Either way the caller
+// must not parse the bytes.
 func cachedIndex(ctx context.Context, store IndexStore, index *Index, digest string) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	data, ok := readCachedIndex(store, index, digest)
 	if !ok {
 		return nil, false, nil
@@ -110,6 +115,11 @@ func acquireIndexPath(ctx context.Context, fetcher IndexFetcher, store IndexStor
 			err = errors.Join(err, ctxErr)
 		}
 		return nil, fmt.Errorf("fetch %q: %w", path, err)
+	}
+	// The run may have ended while the response was in flight: bytes that arrive
+	// just before cancellation are neither verified nor stored.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 	data, err := VerifyIndex(index, compressed)
 	if err != nil {

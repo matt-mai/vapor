@@ -427,8 +427,9 @@ func TestAcquireIndexCacheHitAfterCancellationReturnsNoBytes(t *testing.T) {
 }
 
 // TestAcquireIndexSuccessfulFetchAfterCancellationReturnsNoBytes covers the check
-// before fetched bytes are returned: the fetcher answers with valid, verified bytes
-// after the run was canceled, and those bytes must not reach the caller.
+// before fetched bytes are verified and stored: the fetcher answers with valid
+// bytes after the run was canceled, and those bytes must neither reach the caller
+// nor enter the cache.
 func TestAcquireIndexSuccessfulFetchAfterCancellationReturnsNoBytes(t *testing.T) {
 	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -444,6 +445,48 @@ func TestAcquireIndexSuccessfulFetchAfterCancellationReturnsNoBytes(t *testing.T
 	if data != nil {
 		t.Fatalf("data = %q, want none", data)
 	}
+	if _, err := store.Open(index.SHA256, index.Size); err == nil {
+		t.Fatal("bytes received after cancellation entered the cache")
+	}
+}
+
+// TestAcquireIndexCanceledRunDoesNotReadTheCache covers the check before the warm
+// path touches its cache entry: a run that is already over never opens, reads or
+// verifies the cached blob.
+func TestAcquireIndexCanceledRunDoesNotReadTheCache(t *testing.T) {
+	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
+	fetcher := &recordingFetcher{data: map[string][]byte{index.AcquirePaths[0]: compressed}}
+	if _, err := deb.AcquireIndex(context.Background(), fetcher, store, &index); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	opening := &openCountingStore{IndexStore: store}
+	fetcher.calls = nil
+	data, err := deb.AcquireIndex(ctx, fetcher, opening, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if data != nil {
+		t.Fatalf("data = %q, want none", data)
+	}
+	if opening.opens != 0 {
+		t.Fatalf("cache opens = %d, want none for a canceled run", opening.opens)
+	}
+	if len(fetcher.calls) != 0 {
+		t.Fatalf("fetch calls = %v, want none", fetcher.calls)
+	}
+}
+
+// openCountingStore records how often the warm path opens the cache.
+type openCountingStore struct {
+	deb.IndexStore
+	opens int
+}
+
+func (s *openCountingStore) Open(digest string, size int64) (io.ReadCloser, error) {
+	s.opens++
+	return s.IndexStore.Open(digest, size)
 }
 
 // cancelOnOpenStore cancels the context the first time the cache is opened, so the

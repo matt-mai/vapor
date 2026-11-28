@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"testing"
@@ -12,10 +14,12 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 
+	"github.com/matt-mai/vapor/internal/acquire"
 	"github.com/matt-mai/vapor/internal/cache"
 	"github.com/matt-mai/vapor/internal/catalogue"
 	"github.com/matt-mai/vapor/internal/distro/deb"
 	slicespkg "github.com/matt-mai/vapor/internal/distro/slices"
+	"github.com/matt-mai/vapor/internal/distro/ubuntu"
 	"github.com/matt-mai/vapor/internal/schema/lock"
 	"github.com/matt-mai/vapor/internal/schema/spec"
 )
@@ -102,6 +106,36 @@ func TestDefaultTrustRecordsAndStoresKeys(t *testing.T) {
 	sum := sha256.Sum256(key)
 	if _, err := store.Open(hex.EncodeToString(sum[:]), int64(len(key))); err != nil {
 		t.Fatalf("provider key was not cached: %v", err)
+	}
+}
+
+// TestCollectStopsBeforeResolutionWhenCanceled covers the check between repository
+// acquisition and resolution: a run that ended during acquisition reports the
+// cancellation instead of carrying on into resolving packages.
+func TestCollectStopsBeforeResolutionWhenCanceled(t *testing.T) {
+	t.Parallel()
+	request := &Request{
+		Spec: &spec.Spec{
+			Version: 1, Name: "canceled", Image: "example.invalid/canceled",
+			Distro: "ubuntu", Release: "26.04", Platforms: []string{"linux/amd64"},
+		},
+		SpecDir:  t.TempDir(),
+		Provider: ubuntu.New("26.04"),
+		Cache:    testCache(t),
+		Repository: func(url string, _ bool) (Fetcher, error) {
+			return nil, fmt.Errorf("no repository is expected: %s", url)
+		},
+		Artifacts: acquire.HTTPFetcher{},
+		Git:       catalogue.CommandGit{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	evidence, err := Collect(ctx, request)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if evidence != nil {
+		t.Fatalf("evidence = %#v, want none from a canceled run", evidence)
 	}
 }
 

@@ -66,6 +66,10 @@ func Collect(ctx context.Context, request *Request) (*locking.Evidence, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A run that ended during the last index does not carry on into resolution.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	evidence.Packages, err = resolveWholePackages(request.Spec, archives)
 	if err != nil {
 		return nil, err

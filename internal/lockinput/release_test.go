@@ -63,6 +63,76 @@ func TestAcquireIndexesDoesNotParseBytesFromACanceledRun(t *testing.T) {
 	}
 }
 
+// TestAcquireIndexesStopsWhenALaterIndexIsCanceled covers the loop side of the
+// cancellation rule: the first component is acquired and scanned, the run ends
+// while the second component's index is in flight, and acquisition stops there —
+// the canceled index is neither parsed nor recorded.
+func TestAcquireIndexesStopsWhenALaterIndexIsCanceled(t *testing.T) {
+	t.Parallel()
+	packageStanza := func(name string) []byte {
+		return []byte("Package: " + name + "\nVersion: 1.0-1\nArchitecture: amd64\n" +
+			"Filename: pool/main/d/" + name + "/" + name + "_1.0-1_amd64.deb\nSize: 1\nSHA256: " + strings.Repeat("ab", 32) + "\n\n")
+	}
+	gzipBytes := func(t *testing.T, content []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		writer := gzip.NewWriter(&buf)
+		if _, err := writer.Write(content); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	mainContent := packageStanza("demo")
+	extraContent := packageStanza("extra")
+	mainCompressed := gzipBytes(t, mainContent)
+	extraCompressed := gzipBytes(t, extraContent)
+	mainSum := sha256.Sum256(mainCompressed)
+	extraSum := sha256.Sum256(extraCompressed)
+	mainPlainSum := sha256.Sum256(mainContent)
+	extraPlainSum := sha256.Sum256(extraContent)
+	release := &deb.Release{Files: map[string]deb.ReleaseFile{
+		"main/binary-amd64/Packages.gz":  {SHA256: hex.EncodeToString(mainSum[:]), Size: int64(len(mainCompressed))},
+		"main/binary-amd64/Packages":     {SHA256: hex.EncodeToString(mainPlainSum[:]), Size: int64(len(mainContent))},
+		"extra/binary-amd64/Packages.gz": {SHA256: hex.EncodeToString(extraSum[:]), Size: int64(len(extraCompressed))},
+		"extra/binary-amd64/Packages":    {SHA256: hex.EncodeToString(extraPlainSum[:]), Size: int64(len(extraContent))},
+	}}
+	store, err := cache.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &Request{Cache: store}
+	state := &repository{
+		record:     lock.Repository{Name: "ubuntu", Platform: "linux/amd64", Suite: "resolute", Architecture: "amd64"},
+		components: []string{"main", "extra"},
+		byHash:     deb.ByHashDisable,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fetcher := releaseFetchFunc(func(_ context.Context, name string) (io.ReadCloser, error) {
+		switch name {
+		case "dists/resolute/main/binary-amd64/Packages.gz":
+			return io.NopCloser(bytes.NewReader(mainCompressed)), nil
+		case "dists/resolute/extra/binary-amd64/Packages.gz":
+			cancel()
+			return io.NopCloser(bytes.NewReader(extraCompressed)), nil
+		}
+		return nil, errors.New("not found: " + name)
+	})
+	err = acquireIndexes(ctx, request, state, release, fetcher, newAcquisitionBudget())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if len(state.packages) != 1 || state.packages[0].Name != "demo" {
+		t.Fatalf("packages = %#v, want only the first component's package", state.packages)
+	}
+	if len(state.record.Indexes) != 1 || state.record.Indexes[0].Component != "main" {
+		t.Fatalf("indexes = %#v, want only the first component's index recorded", state.record.Indexes)
+	}
+}
+
 type releaseFetchFunc func(context.Context, string) (io.ReadCloser, error)
 
 func (f releaseFetchFunc) Fetch(ctx context.Context, name string) (io.ReadCloser, error) {

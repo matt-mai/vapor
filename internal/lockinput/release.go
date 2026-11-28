@@ -115,21 +115,38 @@ func acquireIndexes(ctx context.Context, request *Request, state *repository, re
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		// Each stanza is charged and retained as it is decoded, so a set of indexes
-		// is refused at the aggregate cap instead of after every index was retained.
-		err = deb.ScanPackages(data, &index, state.record.Suite, func(pkg deb.Package) error {
-			if chargeErr := budget.charge(state.record.Platform); chargeErr != nil {
-				return chargeErr
-			}
-			state.packages = append(state.packages, pkg)
-			return nil
-		})
-		if err != nil {
+		if err := scanAcquiredIndex(ctx, data, &index, state, budget); err != nil {
 			return err
 		}
 		state.record.Indexes = append(state.record.Indexes, lock.Index{
 			Component: index.Component, Path: index.Path, SHA256: index.SHA256, Size: index.Size,
 		})
+	}
+	return nil
+}
+
+// scanAcquiredIndex decodes one verified index into the repository state. Each
+// stanza is charged and retained as it is decoded, so a set of indexes is refused
+// at the aggregate cap instead of after every index was retained. The visitor and
+// the completion check cancellation, so a run that ends mid-index stops decoding
+// instead of carrying on into the next stanza or into resolution.
+func scanAcquiredIndex(ctx context.Context, data []byte, index *deb.Index, state *repository,
+	budget *acquisitionBudget) error {
+	err := deb.ScanPackages(data, index, state.record.Suite, func(pkg deb.Package) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if chargeErr := budget.charge(state.record.Platform); chargeErr != nil {
+			return chargeErr
+		}
+		state.packages = append(state.packages, pkg)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	return nil
 }
