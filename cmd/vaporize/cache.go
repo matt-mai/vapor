@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -70,7 +71,7 @@ introduce content the lock does not name. The build that follows reads only the 
 and stays offline.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return options.unbundle(cmd.OutOrStdout(), args[0])
+			return options.unbundle(cmd.Context(), cmd.OutOrStdout(), args[0])
 		},
 	}
 	return command
@@ -209,7 +210,7 @@ func outputAliases(output, input string) (bool, error) {
 	return os.SameFile(outputInfo, inputInfo), nil
 }
 
-func (options *cacheOptions) unbundle(out io.Writer, bundlePath string) error {
+func (options *cacheOptions) unbundle(ctx context.Context, out io.Writer, bundlePath string) error {
 	dir, err := options.resolveDir()
 	if err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
@@ -223,7 +224,7 @@ func (options *cacheOptions) unbundle(out io.Writer, bundlePath string) error {
 		return fmt.Errorf("%w: %v", errOperation, err)
 	}
 	defer func() { _ = file.Close() }()
-	added, present, unbundleErr := locking.Unbundle(store, file)
+	added, present, unbundleErr := locking.Unbundle(ctx, store, file)
 	if unbundleErr != nil {
 		return fmt.Errorf("%w: %v", errOperation, unbundleErr)
 	}

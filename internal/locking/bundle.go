@@ -2,6 +2,7 @@ package locking
 
 import (
 	"archive/tar"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -89,22 +90,79 @@ func writeBlob(archive *tar.Writer, store BlobStore, blob *Blob) error {
 	return nil
 }
 
+// BundleLimits bounds one bundle import. Every field is required: a zero limit would
+// silently accept an unbounded bundle, so callers pass DefaultBundleLimits or their
+// own explicit values.
+type BundleLimits struct {
+	// MaxEntries bounds the members one bundle may hold, and with it the map of
+	// digests the import keeps.
+	MaxEntries int
+	// MaxMemberSize bounds the logical size one member may declare. A PAX sparse
+	// member can declare far more bytes than the archive holds, and the import
+	// stages what the header declares before the digest is known.
+	MaxMemberSize int64
+	// MaxTotalSize bounds the bytes the import may stage in total, because every
+	// member is written to the cache before its digest check completes.
+	MaxTotalSize int64
+	// MaxStreamSize bounds the decompressed bytes the archive may yield, counting
+	// headers, padding and PAX metadata the tar reader consumes internally before
+	// any entry rule applies.
+	MaxStreamSize int64
+}
+
+// DefaultBundleLimits returns the bounds used for bundle import.
+func DefaultBundleLimits() BundleLimits {
+	return BundleLimits{
+		MaxEntries:    1 << 20,
+		MaxMemberSize: 4 << 30,
+		MaxTotalSize:  64 << 30,
+		MaxStreamSize: 128 << 30,
+	}
+}
+
+func (l BundleLimits) validate() error {
+	if l.MaxEntries <= 0 || l.MaxMemberSize <= 0 || l.MaxTotalSize <= 0 || l.MaxStreamSize <= 0 {
+		return errors.New("bundle limits must all be positive")
+	}
+	return nil
+}
+
 // Unbundle extracts a bundle into a cache and reports how many blobs were added and how
-// many the cache already held.
+// many the cache already held. The import runs under DefaultBundleLimits and stops
+// between members when ctx is canceled.
 //
-// A bundle is not trusted input: an entry is accepted only at a cache path, and the
-// cache keeps only bytes that match their own digest.
-func Unbundle(store *cache.Cache, r io.Reader) (added, present int, err error) {
+// A bundle is not trusted input: an entry is accepted only at a cache path, it is
+// refused once the import's entry, size or stream bounds are exceeded, and the cache
+// keeps only bytes that match their own digest.
+func Unbundle(ctx context.Context, store *cache.Cache, r io.Reader) (added, present int, err error) {
 	if store == nil {
 		return 0, 0, errors.New("unbundle requires a cache")
 	}
-	return unbundleEntries(store, tar.NewReader(r))
+	return unbundle(ctx, store, r, DefaultBundleLimits())
 }
 
-func unbundleEntries(store *cache.Cache, archive *tar.Reader) (int, int, error) {
+func unbundle(ctx context.Context, store *cache.Cache, r io.Reader, limits BundleLimits) (int, int, error) {
+	if err := limits.validate(); err != nil {
+		return 0, 0, err
+	}
+	if r == nil {
+		return 0, 0, errors.New("unbundle requires a reader")
+	}
+	// The budget sits beneath tar.Reader, so it counts every decompressed byte the
+	// reader consumes, including the metadata it handles without yielding an entry.
+	// The context reader turns a cancellation into a read failure mid-archive.
+	stream := &streamBudget{reader: contextReader{ctx: ctx, reader: r}, left: limits.MaxStreamSize}
+	return unbundleEntries(ctx, store, tar.NewReader(stream), limits)
+}
+
+func unbundleEntries(ctx context.Context, store *cache.Cache, archive *tar.Reader, limits BundleLimits) (int, int, error) {
 	seen := make(map[string]bool)
+	budget := bundleBudget{limits: limits}
 	added, present := 0, 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return added, present, err
+		}
 		digest, size, done, err := nextBundleEntry(archive, seen)
 		if err != nil {
 			return added, present, err
@@ -112,7 +170,7 @@ func unbundleEntries(store *cache.Cache, archive *tar.Reader) (int, int, error) 
 		if done {
 			return added, present, nil
 		}
-		held, err := takeEntry(store, archive, digest, size)
+		held, err := takeBoundedEntry(store, archive, &budget, digest, size)
 		if err != nil {
 			return added, present, err
 		}
@@ -124,6 +182,83 @@ func unbundleEntries(store *cache.Cache, archive *tar.Reader) (int, int, error) 
 	}
 }
 
+// takeBoundedEntry charges one member against the import's bounds and only then stores
+// it, so a header alone cannot commit disk or work past the bounds.
+func takeBoundedEntry(store *cache.Cache, archive io.Reader, budget *bundleBudget, digest string, size int64) (bool, error) {
+	if err := budget.charge(size); err != nil {
+		return false, err
+	}
+	return takeEntry(store, archive, digest, size)
+}
+
+// bundleBudget carries the running bounds of one import: how many members it has
+// accepted and how many bytes it has allowed to be staged.
+type bundleBudget struct {
+	limits  BundleLimits
+	entries int
+	staged  int64
+}
+
+// charge accepts one member's declared size against the remaining bounds before any
+// of its bytes are staged, so a header alone cannot commit disk or work.
+func (b *bundleBudget) charge(size int64) error {
+	b.entries++
+	if b.entries > b.limits.MaxEntries {
+		return fmt.Errorf("bundle exceeds %d entries", b.limits.MaxEntries)
+	}
+	if size > b.limits.MaxMemberSize {
+		return fmt.Errorf("bundle member of %d bytes exceeds the %d byte member bound",
+			size, b.limits.MaxMemberSize)
+	}
+	if size > b.limits.MaxTotalSize-b.staged {
+		return fmt.Errorf("bundle exceeds the %d byte storage bound", b.limits.MaxTotalSize)
+	}
+	b.staged += size
+	return nil
+}
+
+// errStreamBound reports a bundle that yielded more decompressed bytes than
+// MaxStreamSize. It is a sentinel so the caller can report the stream bound rather
+// than a decode failure, which is what a truncated read otherwise looks like.
+var errStreamBound = errors.New("bundle exceeds the decompressed stream bound")
+
+// streamBudget fails once the archive has yielded more than left bytes. It is the
+// only bound that applies to metadata, because tar.Reader consumes PAX and GNU
+// headers itself and never presents them as entries.
+//
+// The budget is spent exactly when the stream ends on its last byte, so an
+// exhausted budget is not an overflow by itself: the next read asks the stream
+// whether it has anything left, and only a byte that exists is over the bound.
+type streamBudget struct {
+	reader io.Reader
+	left   int64
+}
+
+func (b *streamBudget) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return b.overflow()
+	}
+	if int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.reader.Read(p)
+	b.left -= int64(n)
+	return n, err
+}
+
+// overflow reports a read past the budget, unless the stream has already ended.
+func (b *streamBudget) overflow() (int, error) {
+	var probe [1]byte
+	n, err := b.reader.Read(probe[:])
+	if n > 0 {
+		return 0, errStreamBound
+	}
+	if errors.Is(err, io.EOF) {
+		return 0, io.EOF
+	}
+	return 0, err
+}
+
 // nextBundleEntry reads the next entry and reports whether the archive ended.
 func nextBundleEntry(archive *tar.Reader, seen map[string]bool) (string, int64, bool, error) {
 	header, err := archive.Next()
@@ -131,6 +266,9 @@ func nextBundleEntry(archive *tar.Reader, seen map[string]bool) (string, int64, 
 		return "", 0, true, nil
 	}
 	if err != nil {
+		if errors.Is(err, errStreamBound) {
+			return "", 0, false, errStreamBound
+		}
 		return "", 0, false, fmt.Errorf("read bundle: %w", err)
 	}
 	digest, err := cacheEntryDigest(header)

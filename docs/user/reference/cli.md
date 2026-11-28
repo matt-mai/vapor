@@ -310,6 +310,10 @@ Nothing in a bundle is trusted on arrival. Each entry is hashed while it is stor
 must match the digest its path names, and an entry that is not a cache path is refused.
 A blob the cache already holds is counted rather than stored again.
 
+Import also has fixed bounds on how much a bundle may declare and how many bytes it may
+yield, so a crafted bundle cannot fill the disk or keep the import running. A bundle that
+exceeds them is refused partway through, and nothing past the bound is stored.
+
 The build that follows re-reads everything: it checks the lock against the
 specification, verifies each package against the metadata the lock recorded, and
 refuses a blob whose digest does not match. It does not resolve dependencies again, so
