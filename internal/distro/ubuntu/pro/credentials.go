@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/matt-mai/vapor/internal/schema/base"
 )
 
@@ -83,11 +85,15 @@ func LoadCredentials(archiveURL, authDir string) (Credentials, error) {
 	if authDir == "" {
 		return Credentials{}, ErrCredentialsNotFound
 	}
-	entries, err := os.ReadDir(authDir)
+	// Anchor to the directory so entries are opened relative to it: a path
+	// swapped for a symlink after the listing is refused, not followed.
+	root, err := openAuthRoot(authDir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return Credentials{}, ErrCredentialsNotFound
-		}
+		return Credentials{}, err
+	}
+	defer func() { _ = root.Close() }()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
 		return Credentials{}, errors.New("cannot read pro credentials directory")
 	}
 	budget := MaxAuthDirSize
@@ -95,7 +101,7 @@ func LoadCredentials(archiveURL, authDir string) (Credentials, error) {
 		if !authFileCandidate(entry) {
 			continue
 		}
-		credentials, matched, err := credentialsFromFile(filepath.Join(authDir, entry.Name()), query, &budget)
+		credentials, matched, err := credentialsFromFile(root, entry.Name(), query, &budget)
 		if err != nil {
 			return Credentials{}, err
 		}
@@ -104,6 +110,17 @@ func LoadCredentials(archiveURL, authDir string) (Credentials, error) {
 		}
 	}
 	return Credentials{}, ErrCredentialsNotFound
+}
+
+func openAuthRoot(authDir string) (*os.Root, error) {
+	root, err := os.OpenRoot(authDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrCredentialsNotFound
+		}
+		return nil, errors.New("cannot read pro credentials directory")
+	}
+	return root, nil
 }
 
 func authFileCandidate(entry fs.DirEntry) bool {
@@ -115,18 +132,27 @@ func authFileCandidate(entry fs.DirEntry) bool {
 	return ext == "" || ext == ".conf"
 }
 
-func credentialsFromFile(path string, query credentialsQuery, budget *int64) (Credentials, bool, error) {
-	//nolint:gosec // path is a directory entry name from ReadDir, not caller text.
-	info, err := os.Stat(path)
+func credentialsFromFile(root *os.Root, name string, query credentialsQuery, budget *int64) (Credentials, bool, error) {
+	// Open relative to the directory without following links; a symlink
+	// swapped in after the listing fails here instead of being followed.
+	// O_NONBLOCK keeps the open from blocking on a FIFO or device entry;
+	// it has no effect on the regular files the validation below requires.
+	//nolint:gosec // name is a directory entry name from ReadDir, not caller text.
+	file, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return Credentials{}, false, nil
+	}
+	defer func() { _ = file.Close() }()
+	// Validate the opened descriptor, not the listed entry: only the file
+	// behind this handle is read.
+	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return Credentials{}, false, nil
 	}
-	//nolint:gosec // path is a directory entry name from ReadDir, not caller text.
-	file, err := os.Open(path)
-	if err != nil {
-		return Credentials{}, false, errors.New("cannot read pro credentials file")
+	// The descriptor is a regular file; blocking reads are fine now.
+	if err = unix.SetNonblock(int(file.Fd()), false); err != nil {
+		return Credentials{}, false, nil
 	}
-	defer func() { _ = file.Close() }()
 	// Charge the budget for bytes actually consumed, not the stat size: a
 	// sparse or truncated file must not exhaust the budget it never read.
 	// The +1 detects a file with more content than the budget allows.

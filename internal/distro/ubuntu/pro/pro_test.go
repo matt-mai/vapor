@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/matt-mai/vapor/internal/retry"
 )
@@ -152,6 +155,88 @@ func TestLoadCredentialsRejectsInvalidEntries(t *testing.T) {
 func TestLoadCredentialsRejectsNonHTTPS(t *testing.T) {
 	if _, err := LoadCredentials("http://esm.example.com/apps/ubuntu/", t.TempDir()); err == nil {
 		t.Fatal("http archive URL was accepted")
+	}
+}
+
+func TestCredentialsFromFileDoesNotFollowSwappedSymlink(t *testing.T) {
+	archive := "https://esm.example.com/apps/ubuntu/"
+	query, err := credentialsQueryFor(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A regular file swapped for a symlink after the directory was opened
+	// must not be followed: the link target's credentials must not load.
+	dir := t.TempDir()
+	writeAuthFile(t, dir, "auth.conf", "machine https://other.example.com login other password other-secret\n")
+	outside := t.TempDir()
+	writeAuthFile(t, outside, "target.conf", "machine "+archive+" login leaked password leaked-secret\n")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	if err = os.Remove(filepath.Join(dir, "auth.conf")); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(filepath.Join(outside, "target.conf"), filepath.Join(dir, "auth.conf")); err != nil {
+		t.Fatal(err)
+	}
+	budget := MaxAuthDirSize
+	_, matched, err := credentialsFromFile(root, "auth.conf", query, &budget)
+	if err != nil || matched {
+		t.Fatalf("swapped symlink was followed: matched=%v err=%v", matched, err)
+	}
+
+	// A regular file still loads through the opened descriptor.
+	writeAuthFile(t, dir, "real.conf", "machine "+archive+" login token password pro-secret\n")
+	credentials, matched, err := credentialsFromFile(root, "real.conf", query, &budget)
+	if err != nil || !matched || credentials.Empty() {
+		t.Fatalf("regular file rejected: matched=%v err=%v credentials=%v", matched, err, credentials)
+	}
+}
+
+func TestLoadCredentialsSkipsSymlinkedEntry(t *testing.T) {
+	archive := "https://esm.example.com/apps/ubuntu/"
+	outside := t.TempDir()
+	writeAuthFile(t, outside, "target.conf", "machine "+archive+" login leaked password leaked-secret\n")
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(outside, "target.conf"), filepath.Join(dir, "link.conf")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCredentials(archive, dir); !errors.Is(err, ErrCredentialsNotFound) {
+		t.Fatalf("symlinked entry was read: %v", err)
+	}
+}
+
+func TestLoadCredentialsSkipsFIFOWithoutBlocking(t *testing.T) {
+	archive := "https://esm.example.com/apps/ubuntu/"
+	dir := t.TempDir()
+	// The FIFO sorts first so the scan must open it before reaching the
+	// matching entry.
+	if err := unix.Mkfifo(filepath.Join(dir, "00-pipe.conf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeAuthFile(t, dir, "auth.conf", "machine "+archive+" login token password pro-secret\n")
+	type result struct {
+		credentials Credentials
+		err         error
+	}
+	done := make(chan result, 1)
+	go func() {
+		credentials, err := LoadCredentials(archive, dir)
+		done <- result{credentials, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.credentials.Empty() {
+			t.Fatal("credentials not loaded past the FIFO entry")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("LoadCredentials blocked on a FIFO entry")
 	}
 }
 
