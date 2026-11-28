@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -122,44 +121,10 @@ func TestAcquireIndexReplacesTamperedCache(t *testing.T) {
 	}
 }
 
-// TestAcquireIndexIgnoresAnEditedDecodedEntry is the rule the decoded entry exists for:
-// the signed plain index digest and size are the authority, so an entry that describes
-// different packages is not an answer, however well formed it is.
-func TestAcquireIndexIgnoresAnEditedDecodedEntry(t *testing.T) {
-	index, content, store, compressed, dir := acquireFixture(t, deb.ByHashPrefer)
-	fetcher := &recordingFetcher{data: map[string][]byte{index.AcquirePaths[0]: compressed}}
-	if _, err := deb.AcquireIndex(context.Background(), fetcher, store, &index); err != nil {
-		t.Fatal(err)
-	}
-	plainSHA256, plainSize := sha256Of(content)
-	if _, ok := store.ReadDerived(index.SHA256, plainSHA256, plainSize, 1<<20); !ok {
-		t.Fatal("the first acquisition did not remember the decoded index")
-	}
-	edited := bytes.Replace(content, []byte("Version: 1.0-1"), []byte("Version: 9.9-9"), 1)
-	payload := make([]byte, 8+len(edited))
-	binary.BigEndian.PutUint64(payload, uint64(len(edited)))
-	copy(payload[8:], edited)
-	path := filepath.Join(dir, "sha256", index.SHA256[:2], index.SHA256+".decoded")
-	if err := os.WriteFile(path, payload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fetcher.calls = nil
-	data, err := deb.AcquireIndex(context.Background(), fetcher, store, &index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(data, content) {
-		t.Fatalf("data = %q, want %q", data, content)
-	}
-	if len(fetcher.calls) != 0 {
-		t.Fatalf("fetch calls = %v, want none", fetcher.calls)
-	}
-}
-
-// TestAcquireIndexRemembersNothingWithoutAPlainIndex states the price of the check above:
-// a release that names no plain index gives a decoded entry nothing to be checked
-// against, so it is not written and every run decodes the verified bytes itself.
-func TestAcquireIndexRemembersNothingWithoutAPlainIndex(t *testing.T) {
+// TestAcquireIndexReusesCacheWithoutAPlainIndex covers a release that names no plain
+// index: there is nothing extra to check a decode against, but the warm hit still
+// decodes the verified cached blob, so the second run fetches nothing.
+func TestAcquireIndexReusesCacheWithoutAPlainIndex(t *testing.T) {
 	index, content, store, compressed, _ := acquireFixtureWithoutPlain(t)
 	if index.PlainSHA256 != "" || index.PlainSize != 0 {
 		t.Fatalf("plain = %q/%d, want none", index.PlainSHA256, index.PlainSize)
@@ -174,17 +139,15 @@ func TestAcquireIndexRemembersNothingWithoutAPlainIndex(t *testing.T) {
 			t.Fatalf("data = %q, want %q", data, content)
 		}
 	}
-	if _, ok := store.ReadDerived(index.SHA256, "", 0, 1<<20); ok {
-		t.Fatal("wrote a decoded entry no release can check")
-	}
 	if len(fetcher.calls) != 1 {
 		t.Fatalf("fetch calls = %v, want one fetch", fetcher.calls)
 	}
 }
 
-// TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith states that the signed
-// plain record decides the answer on both paths: a cold decode that does not reproduce it
-// is not used, and neither is a decoded entry read back from the cache.
+// TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith states the parity rule:
+// the signed plain record decides the answer on both paths. A cold decode that does not
+// reproduce it is not used, and neither is a cached blob whose decode disagrees with it —
+// a warm hit runs the same verified decode, so it accepts exactly what a cold run accepts.
 func TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith(t *testing.T) {
 	content := []byte("Package: demo\nVersion: 1.0-1\nArchitecture: amd64\nFilename: pool/main/d/demo/demo_1.0-1_amd64.deb\nSize: 1\nSHA256: " + validSHA256 + "\n\n")
 	other := bytes.Replace(content, []byte("Version: 1.0-1"), []byte("Version: 9.9-9"), 1)
@@ -198,7 +161,8 @@ func TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := cache.New(t.TempDir())
+	dir := t.TempDir()
+	store, err := cache.New(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +175,19 @@ func TestAcquireIndexRefusesADecodedIndexThePlainRecordDisagreesWith(t *testing.
 	}
 	if _, err := store.Open(index.SHA256, index.Size); err == nil {
 		t.Fatal("a decode the plain index disagrees with entered the cache")
+	}
+	// Warm: the same blob planted in the cache must be refused the same way, because
+	// the warm hit decodes the verified blob instead of trusting anything beside it.
+	if err := os.MkdirAll(filepath.Join(dir, "sha256", index.SHA256[:2]), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sha256", index.SHA256[:2], index.SHA256), compressed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fetcher.calls = nil
+	fetcher.data = map[string][]byte{}
+	if _, err := deb.AcquireIndex(context.Background(), fetcher, store, &index); err == nil {
+		t.Fatal("a warm hit accepted a decode the signed plain index disagrees with")
 	}
 }
 
@@ -329,26 +306,21 @@ func (*countingReader) Close() error {
 	return nil
 }
 
-// TestAcquireIndexRefusesADecodedEntryOverATamperedBlob states the rule the decoded
-// cache rests on: the compressed blob stays the authority. A memo of the bytes a blob
-// used to hold must not hide the fact that the blob has since been changed.
-func TestAcquireIndexRefusesADecodedEntryOverATamperedBlob(t *testing.T) {
+// TestAcquireIndexWarmHitDecodesTheCachedBlob states what a warm hit is: the cached blob
+// Open already verified is decoded through the same VerifyIndex path a fetch takes, so
+// the answer comes from the blob and the fetcher is never asked again.
+func TestAcquireIndexWarmHitDecodesTheCachedBlob(t *testing.T) {
 	index, content, store, compressed, dir := acquireFixture(t, deb.ByHashPrefer)
-	fetcher := &recordingFetcher{data: map[string][]byte{index.AcquirePaths[0]: compressed}}
-	if _, err := deb.AcquireIndex(context.Background(), fetcher, store, &index); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "sha256", index.SHA256[:2]), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// The decoded entry is now warm and would answer on its own.
-	plainSHA256, plainSize := sha256Of(content)
-	if _, ok := store.ReadDerived(index.SHA256, plainSHA256, plainSize, 1<<20); !ok {
-		t.Fatal("the first acquisition did not remember the decoded index")
-	}
-	tampered := bytes.Clone(compressed)
-	tampered[len(tampered)-1] ^= 0xff
-	if err := os.WriteFile(filepath.Join(dir, "sha256", index.SHA256[:2], index.SHA256), tampered, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "sha256", index.SHA256[:2], index.SHA256), compressed, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fetcher.calls = nil
+	fetcher := &recordingFetcher{errs: map[string]error{}}
+	for _, path := range index.AcquirePaths {
+		fetcher.errs[path] = errors.New("archive unreachable")
+	}
 	data, err := deb.AcquireIndex(context.Background(), fetcher, store, &index)
 	if err != nil {
 		t.Fatal(err)
@@ -356,8 +328,8 @@ func TestAcquireIndexRefusesADecodedEntryOverATamperedBlob(t *testing.T) {
 	if !bytes.Equal(data, content) {
 		t.Fatalf("data = %q, want %q", data, content)
 	}
-	if len(fetcher.calls) != 1 {
-		t.Fatalf("fetch calls = %v, want one replacement fetch", fetcher.calls)
+	if len(fetcher.calls) != 0 {
+		t.Fatalf("fetch calls = %v, want none", fetcher.calls)
 	}
 }
 

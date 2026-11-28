@@ -278,31 +278,3 @@ func assertAbsent(t *testing.T, path string) {
 		t.Fatalf("%s still present: %v", filepath.Base(path), err)
 	}
 }
-
-// TestGCSweepsADecodedEntryWithItsBlob keeps a decoded entry tied to the blob it came
-// from: it is a pure function of that blob, so keeping one without the other would be
-// dead weight and keeping it after the blob is gone would be a stale answer.
-func TestGCSweepsADecodedEntryWithItsBlob(t *testing.T) {
-	t.Parallel()
-	f := newGCFixture(t)
-	kept := f.writeBlob(t, "kept", blobAge)
-	stale := f.writeBlob(t, "stale", blobAge)
-	for _, digest := range []string{kept, stale} {
-		decoded := []byte("decoded " + digest)
-		plainSHA256, plainSize := plainOf(decoded)
-		if !f.cache.StoreDerived(digest, plainSHA256, plainSize, decoded) {
-			t.Fatalf("StoreDerived(%q) failed", digest)
-		}
-		f.setAge(t, f.cache.derivedPath(digest), blobAge)
-	}
-	stats, err := f.cache.GC(map[string]struct{}{kept: {}}, f.options(true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// One blob and its decoded entry stay; one blob and its decoded entry go.
-	if stats.Kept != 2 || stats.Removed != 2 {
-		t.Fatalf("stats = %+v", stats)
-	}
-	assertPresent(t, f.cache.derivedPath(kept))
-	assertAbsent(t, f.cache.derivedPath(stale))
-}

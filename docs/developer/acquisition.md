@@ -71,45 +71,15 @@ A package index is stored compressed, because that is the form its signed releas
 names. Nothing can use it in that form: the resolver needs the text. Decoding is
 therefore repeated on every run, and it dominates the cost of asking the cheap
 questions. Measured on the Ubuntu `universe` index, 16 MB compressed and 77 MB of text,
-xz spends about six seconds per run. Second runs of `vaporize outdated` were slow for
-that reason alone, not for network or git.
+xz spends about six seconds per run.
 
-So the cache also keeps the decoded bytes, in `<digest>.decoded` beside the blob. Five
-properties make that safe to do:
-
-- **It is a pure function of a verified blob.** The name is the digest of the compressed
-  input, so a decoded entry cannot be confused with a decode of something else. If the
-  compressed blob is removed, `gc` removes the decoded entry with it, because both are
-  keyed by the same digest.
-- **The signed release names the bytes it hands out.** A release file hashes the plain
-  `Packages` index as well as the compressed one, so `SelectIndex` records that digest and
-  size and `ReadDerived` recomputes both before returning anything. An entry that
-  describes different packages is refused even when its own header and length agree.
-  This is the check that closes the gap between "a memo of these bytes" and "a memo of
-  *some* bytes": `verify` can only confirm that the records the resolver selected exist
-  in the signed index, never that the resolver did not omit one.
-- **It can only save work.** `ReadDerived` reports failure for anything missing, short,
-  longer than it declares, larger than the caller allows, or naming bytes the release does
-  not, and the caller then decodes the verified compressed bytes itself. A wrong or stale
-  entry costs time, never correctness: cold and warm resolution reach the same answer.
-  The cold decode is held to the same plain record inside `VerifyIndex`, so a signed
-  representation that disagrees with the plain one fails the acquisition instead of
-  yielding a different list.
-- **It carries its own length.** A truncated package index parses as a shorter index
-  instead of failing, so a half-written entry would silently change the answer. The
-  header holds the payload length, and an entry whose file size disagrees with it is
-  refused.
-- **It is never the authority.** The compressed blob stays the thing the lock names and
-  the audit replays. A decoded entry is a memo of work already done on bytes that were
-  already authenticated.
-
-A release that names no plain `Packages` index leaves a decoded entry nothing to check
-against, so none is written and every run decodes the verified bytes. That is the
-accepted cost of the rule above.
-
-The type that carries this is `deb.DerivedIndexStore`, an optional interface on the
-index store. `cache.Cache` implements it; a test double need not, and then every call
-decodes as before.
+A warm cache hit does not skip that decode, and it does not trust anything stored beside
+the blob either. The cached blob `Open` already verified is read back and passed through
+`VerifyIndex` — the same size, digest, decode and plain-record checks a fetched blob
+gets — so a warm hit accepts exactly what a cold run accepts. A release file hashes the
+plain `Packages` index as well as the compressed one, and `VerifyIndex` holds the decode
+to that signed plain record, so a signed representation that disagrees with the plain
+one fails the acquisition warm or cold instead of yielding a different list.
 
 The cache has no eviction and no parent-directory fsync. Both are deliberate: the cache
 is a build input, so deleting from it under a running build would be a foot-gun, and a
@@ -272,10 +242,9 @@ holds the matching rules; see [distribution](distribution.md#pro-archives).
 ## Boundaries worth naming
 
 - A missing or corrupt blob is a build failure. Nothing retries by downloading.
-- A decoded index is a memo, not a source. It is named by the digest of the blob it came
-  from, refused when its length disagrees with itself, and dropped with that blob. If it
-  is absent or unreadable the decode is repeated, so the only thing it can ever cost is
-  the time it was meant to save.
+- A cached index is decoded, not remembered. The warm hit runs the same verified decode
+  as a cold fetch, so the two paths accept exactly the same bytes and a cache entry can
+  never answer for content the signed release does not confirm.
 - Verification happens before parsing, always. No exception for "we already checked
   this at lock time". The bytes are hashed twice, once before they are handed out and
   once as they are read, so a caller never parses unverified content and never emits

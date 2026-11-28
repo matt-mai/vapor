@@ -24,22 +24,11 @@ type IndexStore interface {
 	Store(reader io.Reader, digest string, size int64) error
 }
 
-// DerivedIndexStore remembers a decoded index beside the compressed blob it came from.
-// Decoding is most of the cost of a repeat run: the Ubuntu universe index is 16 MB
-// compressed and 77 MB of text, and xz spends several seconds on it every time.
-//
-// The entry is used only while the signed release names the decoded text in the plain
-// Packages path, digest and size both, so an entry that says something else is refused
-// and the verified compressed bytes are decoded again. Resolution is therefore the same
-// cold or warm; the memo only saves the decode.
-type DerivedIndexStore interface {
-	ReadDerived(digest, plainSHA256 string, plainSize, limit int64) ([]byte, bool)
-	StoreDerived(digest, plainSHA256 string, plainSize int64, data []byte) bool
-}
-
 // AcquireIndex returns a verified, decompressed package index. A valid cached
-// blob is reused without fetching. Otherwise each acquisition path is tried in
-// order; only bytes matching the authenticated SHA256 and size enter the cache.
+// blob is reused without fetching, but it is decoded through the same verified
+// path a fetched blob takes, so a warm cache accepts exactly what a cold run
+// accepts. Otherwise each acquisition path is tried in order; only bytes matching
+// the authenticated SHA256 and size enter the cache.
 func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, index *Index) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("index acquisition context is nil")
@@ -51,7 +40,7 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 		return nil, errors.New("index size is outside the acquisition bound")
 	}
 	digest := strings.ToLower(index.SHA256)
-	if data, ok := readDecodedIndex(store, index, digest); ok {
+	if data, ok := readCachedIndex(store, index, digest); ok {
 		return data, nil
 	}
 	var failures []error
@@ -72,47 +61,6 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 		return nil, errors.New("index acquisition failed: metadata names no acquisition path")
 	}
 	return nil, errors.Join(failures...)
-}
-
-// readDecodedIndex returns the index from the cache without decoding it again. The
-// compressed blob stays the authority: a decoded entry is only used while the blob it
-// was derived from still verifies, because a tampered blob must fail the run instead of
-// being masked by a memo of the bytes it used to hold. Hashing the blob costs a fraction
-// of decoding it.
-func readDecodedIndex(store IndexStore, index *Index, digest string) ([]byte, bool) {
-	if !blobVerifies(store, digest, index.Size) {
-		return nil, false
-	}
-	// A plain index needs no decoding, so a memo of it would only duplicate the blob.
-	derived, remembers := store.(DerivedIndexStore)
-	if remembers && index.Format != IndexFormatPlain {
-		if data, found := derived.ReadDerived(digest, index.PlainSHA256, index.PlainSize, MaxIndexSize); found {
-			return data, true
-		}
-	}
-	data, ok := readCachedIndex(store, index, digest)
-	if !ok {
-		return nil, false
-	}
-	if remembers {
-		derived.StoreDerived(digest, index.PlainSHA256, index.PlainSize, data)
-	}
-	return data, true
-}
-
-// blobVerifies reads a cached blob to the end, which is what proves its digest. The bytes
-// are discarded; only the fact that they hash correctly matters here.
-func blobVerifies(store IndexStore, digest string, size int64) bool {
-	reader, err := store.Open(digest, size)
-	if err != nil {
-		if reader != nil {
-			_ = reader.Close()
-		}
-		return false
-	}
-	_, copyErr := io.Copy(io.Discard, reader)
-	closeErr := reader.Close()
-	return copyErr == nil && closeErr == nil
 }
 
 // acquireIndexPath reports why one path failed instead of dropping the failure, so a
@@ -139,13 +87,12 @@ func acquireIndexPath(ctx context.Context, fetcher IndexFetcher, store IndexStor
 	if err := store.Store(bytes.NewReader(compressed), digest, index.Size); err != nil {
 		return nil, fmt.Errorf("store %q: %w", path, err)
 	}
-	if derived, ok := store.(DerivedIndexStore); ok && index.Format != IndexFormatPlain {
-		// Worth remembering for the next run, not worth failing this one.
-		derived.StoreDerived(digest, index.PlainSHA256, index.PlainSize, data)
-	}
 	return data, nil
 }
 
+// readCachedIndex is the warm path. Open already proved the cached blob's digest, and
+// the bytes then go through VerifyIndex — the same size, digest, decode and plain-record
+// checks a fetched blob gets — so a warm hit cannot accept anything a cold run refuses.
 func readCachedIndex(store IndexStore, index *Index, digest string) ([]byte, bool) {
 	reader, err := store.Open(digest, index.Size)
 	if err != nil {

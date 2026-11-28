@@ -138,9 +138,6 @@ func (c *Cache) collectEntry(dir, shard string, entry fs.DirEntry, keep map[stri
 		stats.Removed++
 		return path, nil
 	}
-	if digest, decoded := isDerived(name); decoded {
-		return collectDerived(path, digest, keep, fresh, stats), nil
-	}
 	if !validDigest(name) || name[:2] != shard {
 		stats.Skipped++
 		return "", nil
@@ -164,22 +161,6 @@ func (c *Cache) collectEntry(dir, shard string, entry fs.DirEntry, keep map[stri
 	stats.Removed++
 	stats.RemovedBytes += info.Size()
 	return path, nil
-}
-
-// collectDerived decides a decoded entry by the blob it came from, which is the same
-// answer the blob itself gets: a memo of a kept blob is kept, and one of a removed blob
-// is removed with it.
-func collectDerived(path, digest string, keep map[string]struct{}, fresh bool, stats *GCStats) string {
-	if _, ok := keep[digest]; ok {
-		stats.Kept++
-		return ""
-	}
-	if fresh {
-		stats.TooNew++
-		return ""
-	}
-	stats.Removed++
-	return path
 }
 
 // freshFile reports whether an entry is young enough to belong to a running command.
