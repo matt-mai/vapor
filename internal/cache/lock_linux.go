@@ -31,7 +31,7 @@ func (c *Cache) LockGC(exclusive bool) (func(), error) {
 	if err := unix.Flock(fd, mode|unix.LOCK_NB); err != nil {
 		release()
 		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, errors.New("cache is busy; retry when the lock or cache gc command finishes")
+			return nil, errors.New("cache is busy; retry when the lock, cache gc or cache clean command finishes")
 		}
 		return nil, fmt.Errorf("acquire cache GC guard: %w", err)
 	}

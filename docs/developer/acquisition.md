@@ -117,8 +117,9 @@ Reclaiming space is an explicit operation instead: `vaporize cache gc` keeps the
 set of locks references and removes the rest. `gc` learns what a lock references from
 `locking.Blobs`, the same walk the audit uses, so a blob kind that is added to the lock
 cannot be checked without also being kept. `lock` holds a shared filesystem lock from
-acquisition through publication, and `cache gc` holds it exclusively from discovery
-through the sweep. A command that cannot acquire the lock returns a busy error. The
+acquisition through publication, and `cache gc` and `cache clean --apply` hold it
+exclusively for as long as they touch the cache. A command that cannot acquire the lock
+returns a busy error. The
 `.gc.lock` file stays in the cache directory so all processes lock the same file.
 
 GC keeps recent unmarked blobs and refuses to sweep when it sees a recent staging

@@ -243,6 +243,11 @@ func (options *cacheOptions) clean(out io.Writer) error {
 		_, writeErr := fmt.Fprintf(out, "would delete every cached input in %s; repeat with --apply\n", dir)
 		return writeErr
 	}
+	release, err := store.LockGC(true)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errOperation, err)
+	}
+	defer release()
 	if cleanErr := store.Clean(); cleanErr != nil {
 		return fmt.Errorf("%w: %v", errOperation, cleanErr)
 	}

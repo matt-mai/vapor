@@ -254,8 +254,8 @@ on the command line; without arguments it keeps every `*.lock.yaml` below the cu
 directory and stops with an error when it finds none. A lock that references an input
 the cache no longer holds is reported, not treated as an error.
 
-If `lock` or another `cache gc` is using the same cache, `cache gc` reports that the
-cache is busy. Run it again after the other command finishes. If projects share a
+If `lock`, `cache gc` or another `cache clean` is using the same cache, the command reports
+that the cache is busy. Run it again after the other command finishes. If projects share a
 cache, pass every lock file you want to keep, including those in other projects.
 
 By default, `cache gc` also leaves files written in the last hour alone. Use

@@ -179,6 +179,7 @@ func TestRun_CacheGCCannotSweepWhileLockPublishes(t *testing.T) {
 	resume, result := pauseLockPublication(t, fixture.args("lock"))
 	gc := []string{"cache", "gc", "--cache-dir", fixture.cacheDir, "--apply"}
 	assertGCBusy(t, gc)
+	assertGCBusy(t, []string{"cache", "clean", "--cache-dir", fixture.cacheDir, "--apply"})
 	writeLockReferencing(t, filepath.Join(fixture.dir, "other.lock.yaml"), strings.Repeat("a", 64))
 	assertGCBusy(t, gc)
 	resume()
