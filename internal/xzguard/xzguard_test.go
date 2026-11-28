@@ -205,6 +205,24 @@ func TestCheckRejectsABlockTheIndexHides(t *testing.T) {
 	}
 }
 
+// TestDecoderWalksTheSameBlocksAsCheck pins the equivalence the guard relies
+// on: the decoder delimits each block by walking its LZMA2 chunk headers — the
+// sizes a block header declares are verified against the walk, never used to
+// find the next block — so the extent Check validates is the extent the decoder
+// reads. On the index-hiding payload the decoder must fail with the index
+// record mismatch at the walked boundary, not stop where the index claims block
+// 0 ends.
+func TestDecoderWalksTheSameBlocksAsCheck(t *testing.T) {
+	payload := hiddenBlock(t)
+	reader, err := xz.ReaderConfig{DictCap: MaxDictionarySize}.NewReader(bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("reader: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, reader); err == nil || !strings.Contains(err.Error(), "record 0") {
+		t.Fatalf("the decoder did not report the index record mismatch at the walked boundary: %v", err)
+	}
+}
+
 // blockHeaderBytes returns a block header declaring the given LZMA2 dictionary
 // code, with one filter and no sizes.
 func blockHeaderBytes(code byte) []byte {

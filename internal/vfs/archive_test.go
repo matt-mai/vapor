@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -319,5 +320,18 @@ func TestImportArchive_RejectsAnXZDictionaryOverTheLimit(t *testing.T) {
 	_, err = vfs.ImportArchive(buffer.Bytes(), vfs.Origin{Package: "demo"}, vfs.DefaultLimits())
 	if err == nil || !strings.Contains(err.Error(), "dictionary") {
 		t.Fatalf("error = %v, want a dictionary rejection", err)
+	}
+	// The payload declares a 128 MiB dictionary. The container check rejects it
+	// before a decoder exists, so that allocation must never happen.
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = vfs.ImportArchive(buffer.Bytes(), vfs.Origin{Package: "demo"}, vfs.DefaultLimits())
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "dictionary") {
+		t.Fatalf("error = %v, want a dictionary rejection", err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 16<<20 {
+		t.Fatalf("ImportArchive allocated %d MiB for a payload declaring a 128 MiB dictionary", allocated>>20)
 	}
 }

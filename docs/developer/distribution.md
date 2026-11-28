@@ -395,7 +395,9 @@ another. All three xz readers use it — indexes, package members and archive
 artifacts — so there is one policy rather than three copies of a constant.
 
 The library has no fix to upgrade to: v0.6 removes the setting and derives the
-window from the stream, which is worse. `TestLibraryIgnoresTheLimit` and
+window from the stream, which is worse. `TestDecoderWalksTheSameBlocksAsCheck`
+pins that the decoder delimits blocks by the same chunk walk the check performs.
+`TestLibraryIgnoresTheLimit` and
 `TestCheckRejectsABlockTheIndexHides` in `internal/xzguard` fail if a future release
 makes `DictCap` a real ceiling, which is the signal to delete the guard.
 
