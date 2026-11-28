@@ -23,13 +23,21 @@ cleanup() {
     if [ "${E2E_KEEP_CONTAINERS:-0}" = 1 ]; then
         return 0
     fi
+    local failed=0
     if [ -s "$store/container" ]; then
-        "${limit[@]}" "${podman[@]}" rm --force --ignore --cidfile "$store/container" >/dev/null || true
+        # A removal that fails is reported and the store kept, so the container id
+        # file is not lost with it.
+        if ! "${limit[@]}" "${podman[@]}" rm --force --ignore --cidfile "$store/container" >/dev/null; then
+            echo "check-tarball: could not remove container $(cat "$store/container"); keeping $store/container" >&2
+            failed=1
+        fi
     fi
     if [[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]]; then
         "${limit[@]}" "${podman[@]}" image rm "$image" >/dev/null || true
     fi
-    rm -rf "$store"
+    if [ "$failed" = 0 ]; then
+        rm -rf "$store"
+    fi
 }
 trap cleanup EXIT
 
@@ -39,7 +47,9 @@ if ! [[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]]; then
     echo 'expected exactly one image in the isolated archive store' >&2
     exit 1
 fi
-output=$("${limit[@]}" "${podman[@]}" run --rm --cidfile "$store/container" --pull=never --network=none \
+# No --rm: the container has to stay in the store so cleanup can remove it through
+# its id file, and E2E_KEEP_CONTAINERS can leave it for inspection.
+output=$("${limit[@]}" "${podman[@]}" run --cidfile "$store/container" --pull=never --network=none \
     --timeout 30 --platform linux/amd64 --entrypoint "$entrypoint" "$image" "$@" 2>&1) || {
     echo "$output" >&2
     exit 1

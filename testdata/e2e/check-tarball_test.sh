@@ -26,15 +26,27 @@ case "$1 $2" in
         [[ -d $root ]]
         printf '%064d\n' 1
         ;;
-    'run --rm')
+    'run --cidfile')
         [[ -d $root && " $* " == *' --pull=never '* && " $* " == *' --help ' ]]
+        # No --rm: the container has to stay in the store so cleanup can remove it
+        # through its id file and E2E_KEEP_CONTAINERS can leave it for inspection.
+        if [[ " $* " == *' --rm '* ]]; then
+            echo 'the run passed --rm, so an exited container would vanish on its own' >&2
+            exit 1
+        fi
         while [ $# -gt 0 ]; do
             [ "$1" = --cidfile ] && printf 'tarball-container\n' > "$2"
             shift
         done
         printf '%s\n' "${HELP_OUTPUT:-port to listen on}"
         ;;
-    'rm --force') echo "rm $*" >> "$ENGINE_LOG" ;;
+    'rm --force')
+        echo "rm $*" >> "$ENGINE_LOG"
+        if [ "${RM_FAILS:-0}" = 1 ]; then
+            echo 'mock engine refuses to remove' >&2
+            exit 1
+        fi
+        ;;
     'image rm')
         echo "image rm $*" >> "$ENGINE_LOG"
         [[ -d $root ]]
@@ -76,12 +88,15 @@ if grep -Fq 'rm --force' "$ENGINE_LOG" || grep -Fq 'image rm' "$ENGINE_LOG"; the
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+# The kept store stays behind on purpose; clear it so the failed-removal check below
+# sees only its own store.
+rm -rf "$tmp"/tmp.*
 
 # An engine that never answers has to fail the check, not hang the run that called it.
 # The mock sleeps 30s when HANG_ON names the call and ignores TERM, so only the kill
 # grace can cut the bound short.
 started=$SECONDS
-if E2E_IMAGE_TIMEOUT=1 E2E_KILL_GRACE=1 HANG_ON='run --rm' \
+if E2E_IMAGE_TIMEOUT=1 E2E_KILL_GRACE=1 HANG_ON='run --cidfile' \
     bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/server 'port to listen on' --help 2> "$tmp/error"; then
     echo 'a hanging engine unexpectedly passed' >&2
     exit 1
@@ -90,3 +105,22 @@ if ((SECONDS - started > 10)); then
     echo "a hanging engine was not bounded: it took $((SECONDS - started))s to fail" >&2
     exit 1
 fi
+
+# A removal that fails is reported and the store with the container id file is
+# kept, so the id is not lost.
+if ! RM_FAILS=1 bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/server 'port to listen on' --help 2> "$tmp/error"; then
+    echo 'a failed removal failed the check itself' >&2
+    cat "$tmp/error" >&2
+    exit 1
+fi
+grep -Fq 'could not remove container tarball-container' "$tmp/error" || {
+    echo 'a failed removal was not reported' >&2
+    cat "$tmp/error" >&2
+    exit 1
+}
+kept=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d -name 'tmp.*')
+[ -n "$kept" ] && grep -Fq 'tarball-container' "$kept/container" || {
+    echo 'the id of the container that could not be removed was lost' >&2
+    exit 1
+}
+rm -rf "$kept"

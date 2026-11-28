@@ -20,7 +20,11 @@ printf 'catalogue\n' > "$upstream/chisel.yaml"
 git -C "$upstream" add chisel.yaml
 git -C "$upstream" commit --quiet -m catalogue
 
-mkdir -p "$tmp/bin" "$tmp/testdata/e2e" "$tmp/cmd" "$tmp/internal"
+mkdir -p "$tmp/bin" "$tmp/realbin" "$tmp/testdata/e2e" "$tmp/cmd" "$tmp/internal"
+# The hang test at the end runs with these ahead of the mocks: a mocked timeout or
+# sleep would let it pass without ever killing the wedged call.
+ln -s "$(command -v timeout)" "$tmp/realbin/timeout"
+ln -s "$(command -v sleep)" "$tmp/realbin/sleep"
 touch "$tmp/go.mod" "$tmp/go.sum"
 cp -r "$here/." "$tmp/testdata/e2e/"
 rm -rf "$tmp/testdata/e2e/.work"
@@ -94,7 +98,13 @@ case "$1" in
     create) echo created-container ;;
     export) cat "$EXPORT_TAR" ;;
     logs) echo 'mock container log' ;;
-    rm) exit 0 ;;
+    rm)
+        if [ "${RM_FAILS:-0}" = 1 ]; then
+            echo 'mock engine refuses to remove' >&2
+            exit 1
+        fi
+        exit 0
+        ;;
     run)
         shift
         all=$*
@@ -195,6 +205,13 @@ if grep -Fq 'vapor-e2e-' "$ENGINE_LOG" || [ -n "$(ls -d "$tmp/testdata/e2e/.work
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+# No container run passes --rm: auto-removal would make an exited container
+# disappear even under E2E_KEEP_CONTAINERS.
+if grep -Eq '(^| )run( |$).* --rm( |$)' "$ENGINE_LOG"; then
+    echo 'a container run passed --rm, so an exited container would vanish on its own' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
 
 # A container the engine never created is never removed: the engine fails the start,
 # so no id is ever written and the cleanup path has nothing to name.
@@ -220,6 +237,48 @@ if grep -Fq 'rm -f serving-container' "$ENGINE_LOG" ||
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+rm -rf "$tmp/testdata/e2e/.work"
+
+# A removal that fails is reported and the id files are kept, so the ids survive for
+# a manual removal instead of being lost with the id directory.
+: > "$ENGINE_LOG"
+if env RM_FAILS=1 bash "$tmp/testdata/e2e/run.sh" runtime-artifact > "$tmp/output" 2>&1; then
+    echo 'the runner passed without ever reaching the failure' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fq 'the server did not answer' "$tmp/output" || {
+    echo 'the runner stopped somewhere other than the missing server' >&2
+    cat "$tmp/output" >&2
+    exit 1
+}
+grep -Fq 'could not remove container serving-container' "$tmp/output" || {
+    echo 'a failed removal was not reported' >&2
+    cat "$tmp/output" >&2
+    exit 1
+}
+grep -Fq 'could not remove container foreground-container' "$tmp/output" || {
+    echo 'a failed foreground removal was not reported' >&2
+    cat "$tmp/output" >&2
+    exit 1
+}
+kept=$(ls -d "$tmp/testdata/e2e/.work/containers."* 2>/dev/null) || kept=
+if [ -z "$kept" ]; then
+    echo 'the id directory was removed although removals failed' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+for idfile in "$kept"/*; do
+    [ -s "$idfile" ] || {
+        echo "the id file $idfile was emptied or deleted although its removal failed" >&2
+        exit 1
+    }
+done
+grep -Fq 'serving-container' "$kept"/runtime-artifact-* || {
+    echo 'the detached container id was lost with the failed removal' >&2
+    exit 1
+}
+rm -rf "$tmp/testdata/e2e/.work"
 
 # An image with several foreground checks starts several containers: each gets its own
 # id file, and cleanup removes every one of them.
@@ -248,10 +307,13 @@ if [ "$(grep -Fxc 'rm -f foreground-container' "$ENGINE_LOG")" != 3 ]; then
 fi
 
 # An engine call that ignores TERM is still bounded: the kill grace stops it, so a
-# wedged start fails the run instead of hanging it.
+# wedged start fails the run instead of hanging it. This run uses the real timeout
+# and sleep ahead of the mocks, so the bound is actually enforced and the wedged
+# call is actually killed: with mocked timing tools it could pass without killing
+# anything.
 : > "$ENGINE_LOG"
 started=$SECONDS
-if env E2E_RUN_TIMEOUT=1 E2E_KILL_GRACE=1 HANG_RUN=1 \
+if env PATH="$tmp/realbin:$PATH" E2E_RUN_TIMEOUT=1 E2E_KILL_GRACE=1 HANG_RUN=1 \
     bash "$tmp/testdata/e2e/run.sh" runtime-artifact > "$tmp/output" 2>&1; then
     echo 'the runner passed although the engine never answered' >&2
     cat "$tmp/output" >&2

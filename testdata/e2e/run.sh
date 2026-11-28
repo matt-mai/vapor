@@ -86,22 +86,32 @@ next_cidfile() {
     cidfile="$cid_dir/run-$cid_seq"
 }
 # stop_container removes the container whose id is in the file, if that file still
-# names one: a container that exited on its own (--rm) takes its id file with it.
+# names one. A removal that fails is reported and the id file is kept, so the id is
+# never lost; cleanup leaves the id directory behind when a removal failed.
 stop_container() {
-    local cidfile=$1
+    local cidfile=$1 cid
     [ -s "$cidfile" ] || return 0
-    "${run_limit[@]}" "$engine" rm -f "$(cat "$cidfile")" >/dev/null 2>&1 || true
+    cid=$(cat "$cidfile")
+    if ! "${run_limit[@]}" "$engine" rm -f "$cid" >/dev/null 2>&1; then
+        printf 'could not remove container %s; keeping %s\n' "$cid" "$cidfile" |
+            tee -a "${E2E_LOG:-/dev/null}" >&2
+        return 1
+    fi
     rm -f "$cidfile"
 }
 cleanup() {
     [ -z "$catalogue_stage" ] || rm -rf "$catalogue_stage"
     [ "${E2E_KEEP_CONTAINERS:-0}" = 1 ] && return 0
     [ -n "$cid_dir" ] || return 0
-    local cidfile
+    local cidfile failed=0
     for cidfile in "$cid_dir"/*; do
-        stop_container "$cidfile"
+        stop_container "$cidfile" || failed=1
     done
-    rm -rf "$cid_dir"
+    # The id files of containers that could not be removed stay on disk, so their
+    # ids survive for a manual removal.
+    if [ "$failed" = 0 ]; then
+        rm -rf "$cid_dir"
+    fi
 }
 trap cleanup EXIT
 
@@ -563,7 +573,10 @@ check_image() {
             log "$name: serving on 127.0.0.1:$port ($platform)"
             port=$((port + 1))
             cidfile="$cid_dir/$name-$port"
-            "${run_limit[@]}" "$engine" run -d --rm --cidfile "$cidfile" --platform "$platform" \
+            # No --rm: an exited server has to stay in the engine so a failed run
+            # can keep it under E2E_KEEP_CONTAINERS, and cleanup removes it through
+            # its id file either way.
+            "${run_limit[@]}" "$engine" run -d --cidfile "$cidfile" --platform "$platform" \
                 -p "127.0.0.1:$port:8080" "$image" >/dev/null
             response=
             for _ in $(seq 1 100); do
@@ -581,8 +594,9 @@ check_image() {
                 *"hello from vapor"*)
                     echo "response: $page"
                     # A run that got this far has nothing to inspect, so the container
-                    # goes even when the run keeps failed ones.
-                    stop_container "$cidfile"
+                    # goes even when the run keeps failed ones. A failed removal is
+                    # reported by stop_container and its id file kept.
+                    stop_container "$cidfile" || true
                     ;;
                 *) fail "$name: unexpected response: $page" ;;
             esac
