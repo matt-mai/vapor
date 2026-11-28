@@ -34,6 +34,10 @@ var errDynamicStringsLimit = errors.New("copied dynamic strings exceed the size 
 // for the end of its dynamic strings would scan more than maxStringScanWork bytes.
 var errDynamicScanLimit = errors.New("dynamic string scan exceeds the work limit")
 
+// errSectionNamesLimit is the reason an object is refused when the section names the
+// parser would copy out of its name table would together exceed the size limit.
+var errSectionNamesLimit = errors.New("copied section names exceed the size limit")
+
 // maxStringScanWork bounds the total bytes spent looking for the terminator of the
 // dynamic strings. Every string entry scans the table from its own offset, so a
 // table whose strings never terminate makes each entry rescan to the table's end;
@@ -66,8 +70,8 @@ type table struct {
 	order     binary.ByteOrder
 	offset    int64
 	entsize   int
-	count     int
-	nameIndex int
+	count     uint16
+	nameIndex uint16
 }
 
 // offsetOf turns a file offset read from a header into one the reader accepts. An
@@ -109,13 +113,13 @@ func readTable(data io.ReaderAt) (table, bool) {
 	case elf.ELFCLASS32:
 		t.offset = int64(t.order.Uint32(header[32:]))
 		t.entsize = int(t.order.Uint16(header[46:]))
-		t.count = int(t.order.Uint16(header[48:]))
-		t.nameIndex = int(t.order.Uint16(header[50:]))
+		t.count = t.order.Uint16(header[48:])
+		t.nameIndex = t.order.Uint16(header[50:])
 	case elf.ELFCLASS64:
 		t.offset = offsetOf(t.order.Uint64(header[40:]))
 		t.entsize = int(t.order.Uint16(header[58:]))
-		t.count = int(t.order.Uint16(header[60:]))
-		t.nameIndex = int(t.order.Uint16(header[62:]))
+		t.count = t.order.Uint16(header[60:])
+		t.nameIndex = t.order.Uint16(header[62:])
 	default:
 		return table{}, false
 	}
@@ -190,32 +194,60 @@ func (t table) expansion(data io.ReaderAt, section rawSection) error {
 	return nil
 }
 
-// compressedHeader refuses an SHF_COMPRESSED section whose compression header
-// claims more than maxMetadataSize uncompressed bytes.
-func (t table) compressedHeader(data io.ReaderAt, section rawSection) error {
+// compressedClaim reads the uncompressed size an SHF_COMPRESSED section's
+// compression header claims.
+func (t table) compressedClaim(data io.ReaderAt, section rawSection) (uint64, bool) {
 	length := chdr64
 	if t.class == elf.ELFCLASS32 {
 		length = chdr32
 	}
 	record := make([]byte, length)
 	if _, err := data.ReadAt(record, section.offset); err != nil {
-		return nil
+		return 0, false
 	}
 	expanded := uint64(t.order.Uint32(record[4:]))
 	if t.class == elf.ELFCLASS64 {
 		expanded = t.order.Uint64(record[8:])
 	}
-	if expanded > maxMetadataSize {
+	return expanded, true
+}
+
+// compressedHeader refuses an SHF_COMPRESSED section whose compression header
+// claims more than maxMetadataSize uncompressed bytes.
+func (t table) compressedHeader(data io.ReaderAt, section rawSection) error {
+	if expanded, ok := t.compressedClaim(data, section); ok && expanded > maxMetadataSize {
 		return errMetadataLimit
 	}
 	return nil
 }
 
+// uncompressedSize reports the size the section is read at once expanded: the
+// compression header's claim for an SHF_COMPRESSED section, the "ZLIB" claim for
+// a legacy-compressed one, and the section's own size otherwise. A header that
+// cannot be read leaves the section's own size, which the expansion check has
+// already bounded or left for debug/elf to report.
+func (t table) uncompressedSize(data io.ReaderAt, section rawSection) uint64 {
+	if section.flags&uint64(elf.SHF_COMPRESSED) != 0 {
+		if claim, ok := t.compressedClaim(data, section); ok {
+			return claim
+		}
+		return section.size
+	}
+	if claim, ok := zlibClaimAt(data, section.offset); ok {
+		return claim
+	}
+	return section.size
+}
+
 // checkNameTableExpansion refuses an object whose section name table would be read
-// or expanded past maxMetadataSize bytes. debug/elf copies the section names out of
-// that table while parsing, before any post-parse guard runs, so both its plain
-// size and its compressed claim are bounded here, from the raw section header:
-// once the parsed file exists, the copies have already happened.
+// or expanded past maxMetadataSize bytes, or whose section names would be copied
+// past it in total. debug/elf copies the section names out of that table while
+// parsing, before any post-parse guard runs, so both its plain size and its
+// compressed claim are bounded here, from the raw section header: once the parsed
+// file exists, the copies have already happened. Each copied name is at most the
+// whole table, so the copies together are bounded by the section count times the
+// table's expanded size, and a header table that points every section at the same
+// long name is refused by that product before the parse makes the copies.
 func checkNameTableExpansion(data io.ReaderAt) error {
 	t, ok := readTable(data)
 	if !ok || t.offset == 0 {
@@ -225,17 +257,23 @@ func checkNameTableExpansion(data io.ReaderAt) error {
 	// real index, in section 0. Reading those would mean a second section-header
 	// parser for an object that is untrusted anyway, and an image object with 0xff00
 	// sections is not something the check has to support, so the form is refused.
-	if t.count == 0 || t.nameIndex == int(elf.SHN_XINDEX) {
+	if t.count == 0 || t.nameIndex == uint16(elf.SHN_XINDEX) {
 		return errors.New("ELF section table uses an extended section count or name index")
 	}
 	if t.nameIndex == 0 || t.nameIndex >= t.count {
 		return nil
 	}
-	section, ok := t.section(data, t.nameIndex)
+	section, ok := t.section(data, int(t.nameIndex))
 	if !ok {
 		return nil
 	}
-	return t.expansion(data, section)
+	if err := t.expansion(data, section); err != nil {
+		return err
+	}
+	if uint64(t.count)*t.uncompressedSize(data, section) > maxMetadataSize {
+		return errSectionNamesLimit
+	}
+	return nil
 }
 
 // claimedExpansion reports the uncompressed size debug/elf will expand a parsed

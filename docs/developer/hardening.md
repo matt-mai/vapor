@@ -160,8 +160,9 @@ What it deliberately does not do:
 - It does not trust a section's stated size. A compressed section is expanded to the
   size in its own header, so a few kilobytes can ask the parser for gigabytes. The
   section name table, the dynamic section and its string table are refused when they
-  claim more than 8 MiB uncompressed, and a parser panic is reported as an image
-  defect. Nothing that large occurs in an image Vapor builds, so the limit only stops
+  claim more than 8 MiB uncompressed, the section names the parser would copy in
+  total are refused past the same 8 MiB, and a parser panic is reported as an image
+  defect. Nothing that large occurs in an image Vapor builds, so the limits only stop
   objects that try to exhaust memory.
 - It collects all failures before returning, in path order, so one unreadable file does
   not hide the rest.

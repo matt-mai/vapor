@@ -1071,3 +1071,71 @@ func TestCheck_RejectsExcessiveDynamicStringScan(t *testing.T) {
 		t.Fatalf("error = %v, want no scan-work limit", err)
 	}
 }
+
+// The parser copies one section name out of the name table per section header while
+// it parses, before any post-parse guard runs, so a header table that points every
+// section at the same long name copies that name once per section. The table's own
+// cap does not bound that cumulative copy, so the preflight bounds the section count
+// times the table's expanded size, read from the raw headers before the parse runs.
+// The sizes below are claims in headers only, so the test allocates nothing near
+// what it refuses.
+func TestCheck_RejectsExcessiveCopiedSectionNames(t *testing.T) {
+	// Nine section headers over a name table claiming one mebibyte would copy nine
+	// mebibytes of names in total, while the table itself stays within the limit.
+	tests := []struct {
+		name   string
+		object func(t *testing.T) []byte
+	}{
+		{
+			name: "plain name table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				binary.LittleEndian.PutUint16(out[60:], 9) // e_shnum
+				// Section 3 is .shstrtab.
+				shdr := shoffOf(out) + 3*64
+				binary.LittleEndian.PutUint64(out[shdr+32:], 1<<20)
+				return out
+			},
+		},
+		{
+			name: "compressed name table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				binary.LittleEndian.PutUint16(out[60:], 9)
+				shdr := shoffOf(out) + 3*64
+				binary.LittleEndian.PutUint64(out[shdr+8:], shfCompressed)
+				binary.LittleEndian.PutUint64(out[shdr+32:], 24) // small compressed size
+				// The compression header at the section data claims 1 MiB uncompressed.
+				chdr := sectionOffset(out, 3)
+				binary.LittleEndian.PutUint32(out[chdr:], 1) // ELFCOMPRESS_ZLIB
+				binary.LittleEndian.PutUint64(out[chdr+8:], 1<<20)
+				return out
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := vfs.New()
+			add(t, tree, "/usr/bin/app", tc.object(t))
+			err := closure.Check(tree, "linux/amd64")
+			if err == nil || !strings.Contains(err.Error(), "copied section names exceed the size limit") {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+
+	// The same shape whose copies stay within the limit is not refused for this
+	// reason: four sections over a table claiming two mebibytes is exactly the
+	// limit. The object still fails, because the claimed table is not really in
+	// the file, but not for the copied-names reason.
+	out := build(t, elfSpec{})
+	binary.LittleEndian.PutUint64(out[shoffOf(out)+3*64+32:], 2<<20)
+	tree := vfs.New()
+	add(t, tree, "/usr/bin/app", out)
+	err := closure.Check(tree, "linux/amd64")
+	if err != nil && strings.Contains(err.Error(), "copied section names exceed the size limit") {
+		t.Fatalf("error = %v, want no copied-names limit", err)
+	}
+}
