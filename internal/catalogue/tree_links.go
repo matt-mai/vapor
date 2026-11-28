@@ -47,7 +47,9 @@ func (r *linkResolver) resolve(name string) ([]string, error) {
 	case 1:
 		return nil, fmt.Errorf("catalogue symlink cycle at %q", name)
 	case 2:
-		return append([]string(nil), r.resolved[name]...), nil
+		// The memoized stack is immutable, so aliases of the same target
+		// share one backing array instead of retaining a copy each.
+		return r.resolved[name], nil
 	}
 	r.state[name] = 1
 	stack, err := r.walk(splitComponents(path.Dir(name)), r.entries[name].Target, name)
@@ -55,7 +57,7 @@ func (r *linkResolver) resolve(name string) ([]string, error) {
 		return nil, err
 	}
 	r.state[name] = 2
-	r.resolved[name] = append([]string(nil), stack...)
+	r.resolved[name] = stack
 	return stack, nil
 }
 func (r *linkResolver) walk(stack []string, target, link string) ([]string, error) {
@@ -97,7 +99,12 @@ func (r *linkResolver) walkPart(stack []string, part string, rest []string, link
 	if exists && entry.Kind != KindDir && hasRemainingComponent(rest) {
 		return nil, fmt.Errorf("catalogue symlink %q passes through non-directory %q", link, candidate)
 	}
-	return append(stack, part), nil
+	// Grow into a fresh backing array: the incoming stack may be a shared
+	// memoized result, and no slice is mutated after it is stored.
+	next := make([]string, len(stack)+1)
+	copy(next, stack)
+	next[len(stack)] = part
+	return next, nil
 }
 func splitComponents(value string) []string {
 	if value == "" || value == "." {
