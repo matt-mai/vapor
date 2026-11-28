@@ -49,7 +49,14 @@ func Bundle(lockfile *lock.Lockfile, store *cache.Cache, w io.Writer) (int, int6
 	return count, bytes, nil
 }
 
-func writeBlob(archive *tar.Writer, store *cache.Cache, blob *Blob) error {
+// writeBlob takes a BlobStore rather than a cache so its reader can be a test double.
+func writeBlob(archive *tar.Writer, store BlobStore, blob *Blob) error {
+	if !validBundleDigest(blob.Digest) {
+		return fmt.Errorf("bundle %s: invalid digest %q", blob.Label, blob.Digest)
+	}
+	if blob.Size < 0 {
+		return fmt.Errorf("bundle %s: invalid size %d", blob.Label, blob.Size)
+	}
 	header := &tar.Header{
 		Typeflag: tar.TypeReg, Name: cacheEntryPath(blob.Digest), Mode: 0o600,
 		Size: blob.Size, Format: tar.FormatPAX,
@@ -64,8 +71,17 @@ func writeBlob(archive *tar.Writer, store *cache.Cache, blob *Blob) error {
 	}
 	defer func() { _ = reader.Close() }()
 	// The cache verifies the bytes as it reads them, so a blob that no longer matches
-	// its digest fails here instead of traveling as trusted content.
+	// its digest fails here instead of traveling as trusted content. That check runs at
+	// the end of the reader, which a copy stopping at the recorded size never reaches,
+	// so read one byte past it: the digest is then checked, and a byte that is still
+	// there means the blob is longer than the header says.
 	if _, err := io.CopyN(archive, reader, blob.Size); err != nil {
+		return fmt.Errorf("bundle %s: %w", blob.Label, err)
+	}
+	if _, err := io.CopyN(io.Discard, reader, 1); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = fmt.Errorf("cache blob is longer than %d bytes", blob.Size)
+		}
 		return fmt.Errorf("bundle %s: %w", blob.Label, err)
 	}
 	return nil

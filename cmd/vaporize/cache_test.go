@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -402,6 +403,25 @@ func TestRun_CacheBundleRefusesTheLockfileAsOutput(t *testing.T) {
 	after, err := os.ReadFile(workspace.lockPath)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("lockfile changed: %v", err)
+	}
+}
+
+// A lock naming something that is not a digest is still a decodable lock, so bundling
+// has to refuse it: the digest becomes a cache path, and a short one used to panic. No
+// archive may be published either way.
+func TestRun_CacheBundleRefusesAnInvalidDigest(t *testing.T) {
+	t.Parallel()
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	writeLockReferencing(t, workspace.lockPath, "a")
+	bundlePath := filepath.Join(workspace.dir, "inputs.tar")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"cache", "bundle", workspace.lockPath, "--cache-dir", workspace.cacheDir,
+		"--output", bundlePath}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "invalid digest") {
+		t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+	}
+	if _, err := os.Lstat(bundlePath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("bundle published: %v", err)
 	}
 }
 
