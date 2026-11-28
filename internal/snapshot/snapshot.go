@@ -82,6 +82,30 @@ func Snapshot(specDir string, specification *spec.Spec, store Store) (Result, er
 	return Result{Inputs: inputs, Catalogues: catalogues}, nil
 }
 
+// LocalPaths lists every path a lock reads from the specification directory: the
+// three snapshot roles, artifact payloads declared by path, and local catalogues.
+// A lock written to one of them would replace an input the next lock needs.
+func LocalPaths(specification *spec.Spec) []string {
+	paths := make([]string, 0)
+	for _, item := range collectDeclarations(specification) {
+		paths = append(paths, item.path)
+	}
+	for i := range specification.Contents.Artifacts {
+		for _, source := range specification.Contents.Artifacts[i].Sources {
+			if source.Path != "" {
+				paths = append(paths, source.Path)
+			}
+		}
+	}
+	for i := range specification.Contents.Catalogues {
+		if declared := specification.Contents.Catalogues[i].Path; declared != nil {
+			paths = append(paths, *declared)
+		}
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
 func collectDeclarations(specification *spec.Spec) []declaration {
 	unique := make(map[string]*declaration)
 	add := func(role, path string, fingerprints []string) {

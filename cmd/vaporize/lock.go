@@ -20,6 +20,7 @@ import (
 	"github.com/matt-mai/vapor/internal/lockinput"
 	"github.com/matt-mai/vapor/internal/schema/lock"
 	"github.com/matt-mai/vapor/internal/schema/spec"
+	"github.com/matt-mai/vapor/internal/snapshot"
 	"github.com/matt-mai/vapor/internal/ui"
 	"github.com/matt-mai/vapor/internal/verify"
 )
@@ -132,6 +133,9 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	loaded, err := spec.LoadSpec(options.specPath)
 	if err != nil {
 		return err
+	}
+	if aliasErr := options.refuseInputOutput(loaded); aliasErr != nil {
+		return aliasErr
 	}
 	provider, err := distro.Select(loaded.Distro, loaded.Release)
 	if err != nil {
@@ -277,6 +281,30 @@ func streamAcquired(reporter *ui.Reporter) func(acquire.Acquired, int64) {
 }
 
 // defaultSpecFile is the specification a command reads when none is named.
+// refuseInputOutput stops the lock from being published over a file the specification
+// declares as a local input. The rename would leave a lockfile where the next lock
+// expects a trust key, CA bundle, VEX document, artifact payload or catalogue, and a
+// lock written inside a declared catalogue tree changes the tree the next lock records.
+func (options *lockOptions) refuseInputOutput(specification *spec.Spec) error {
+	output := resolvePath(options.output)
+	specDir := resolvePath(filepath.Dir(options.specPath))
+	for _, declared := range snapshot.LocalPaths(specification) {
+		input := resolvePath(filepath.Join(specDir, filepath.FromSlash(declared)))
+		if output == input {
+			return fmt.Errorf("output %q is the declared local input %q; a lock cannot replace its input",
+				options.output, declared)
+		}
+		// A lock written inside a declared catalogue directory joins the tree the next
+		// lock records. The specification directory is exempt: the default lock lives
+		// there, and a catalogue declared as "." would otherwise refuse every default.
+		if input != specDir && strings.HasPrefix(output, input+string(filepath.Separator)) {
+			return fmt.Errorf("output %q is inside the declared local input %q; a lock cannot replace its input",
+				options.output, declared)
+		}
+	}
+	return nil
+}
+
 const defaultSpecFile = "image.yaml"
 
 // resolvePath returns an absolute path with symlinks resolved when it exists. A lock

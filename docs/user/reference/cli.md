@@ -144,6 +144,11 @@ Giving both stops with `spec path supplied twice`. Without `--output`, the lock
 sits beside the specification with the extension replaced: `app.yaml` becomes
 `app.lock.yaml`.
 
+The lock path may not be the specification, or any file the specification reads
+from disk: a trust key, a CA source, a VEX input, an artifact declared with
+`path`, or a local catalogue directory. Pointing `--output` at one of them stops
+with `a lock cannot replace its input` and writes nothing.
+
 ## vaporize build
 
 ```text

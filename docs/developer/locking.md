@@ -18,6 +18,7 @@ This page is about the code that produces and consumes it.
 - [Assemble](#assemble)
 - [Audit](#audit)
 - [Compare](#compare)
+- [Where the lock may be written](#where-the-lock-may-be-written)
 - [What lockinput collects](#what-lockinput-collects)
 - [What the lock deliberately does not hold](#what-the-lock-deliberately-does-not-hold)
 - [Working on this package](#working-on-this-package)
@@ -111,6 +112,21 @@ two things apart on purpose:
 questions about a lock are "is it current" and "what changed", and answering them
 with the same code as "write a new one" would make it hard to be sure a check
 actually checked anything.
+
+## Where the lock may be written
+
+A lock is a result, and every path the specification declares on disk is an input,
+so the two may not meet. `vaporize lock` reads the specification before it acquires
+anything and refuses an output that resolves to the spec itself or to any declared
+trust key, CA source, VEX input, artifact `path` or local catalogue. An output inside
+a declared catalogue directory is refused too, because writing into that tree changes
+the next lock's evidence. Publishing a lock over one of these files would not record
+a result; it would delete the input that produced it, and the next lock would either
+fail on a missing file or read a lockfile as a key.
+
+The check runs before acquisition, so a refused path costs no download, and the
+comparison uses `resolvePath`, so a symlinked directory or a `./` in the middle does
+not slip past it.
 
 ## Outdated
 

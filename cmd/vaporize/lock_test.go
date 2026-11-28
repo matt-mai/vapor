@@ -232,6 +232,112 @@ platforms: [linux/amd64]
 	}
 }
 
+// Every file the specification declares on disk is an input the next lock reads, so
+// publishing a lock over one of them removes that input rather than recording a result.
+// A catalogue directory counts too: a lock written into one joins the tree the next lock
+// records. Like a bundle published over its own lockfile, this is refused as a failed
+// operation rather than as a usage error, because the paths are only known once the
+// specification is read.
+func TestRun_LockRefusesOutputThatIsALocalInput(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "image.yaml")
+	text := fmt.Sprintf(`version: 1
+name: inputs
+image: example.invalid/inputs
+distro: ubuntu
+release: "26.04"
+platforms: [linux/amd64]
+contents:
+  repositories:
+    - name: vendor
+      endpoints:
+        - platforms: [linux/amd64]
+          url: https://vendor.example.invalid/archive
+      suites: [stable]
+      components: [main]
+      trust:
+        keys:
+          - path: keys/vendor.asc
+            fingerprints: [%s]
+  catalogues:
+    - name: internal
+      path: catalogues/internal
+      archives:
+        vendor: vendor
+  artifacts:
+    - name: payload
+      dest: /payload
+      unpack: false
+      sbom: {name: payload, version: "1"}
+      sources:
+        - platforms: [linux/amd64]
+          path: files/payload
+          sha256: %s
+filesystem:
+  ca:
+    mode: append
+    sources: [certs/ca.pem]
+vex:
+  inputs: [vex/review.json]
+`, strings.Repeat("A", 40), strings.Repeat("b", 64))
+	if err := os.WriteFile(specPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	targets := map[string]string{
+		"trust key": "keys/vendor.asc",
+		"catalogue": "catalogues/internal",
+		"artifact":  "files/payload",
+		"CA bundle": "certs/ca.pem",
+		"VEX input": "vex/review.json",
+	}
+	for name, target := range targets {
+		path := filepath.Join(dir, filepath.FromSlash(target))
+		contents := []byte("kept: " + name + "\n")
+		// A catalogue input is a directory of files; the rest are single files.
+		file := path
+		if name == "catalogue" {
+			file = filepath.Join(path, "chisel.yaml")
+		}
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, contents, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, output := range []string{path, filepath.Join(dir, ".", filepath.FromSlash(target)),
+			filepath.Join(alias, filepath.FromSlash(target))} {
+			var stdout, stderr bytes.Buffer
+			if code := run([]string{"lock", "--spec", specPath, "--cache-dir", filepath.Join(dir, "cache"),
+				"--output", output}, &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
+				!strings.Contains(stderr.String(), "a lock cannot replace its input") {
+				t.Fatalf("%s output %q: code=%d stdout=%q stderr=%q", name, output, code, stdout.String(),
+					stderr.String())
+			}
+		}
+		if current, err := os.ReadFile(file); err != nil || !bytes.Equal(current, contents) {
+			t.Fatalf("%s changed: %v %q", name, err, current)
+		}
+		if name != "catalogue" {
+			continue
+		}
+		inside := filepath.Join(path, "image.lock.yaml")
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"lock", "--spec", specPath, "--cache-dir", filepath.Join(dir, "cache"),
+			"--output", inside}, &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
+			!strings.Contains(stderr.String(), "a lock cannot replace its input") {
+			t.Fatalf("inside catalogue code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if _, err := os.Stat(inside); !os.IsNotExist(err) {
+			t.Fatalf("lock written into the catalogue tree: %v", err)
+		}
+	}
+}
+
 func TestRun_InspectMissingLock(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer
