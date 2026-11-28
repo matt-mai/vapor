@@ -76,6 +76,13 @@ func (t *Tree) Entries() []Entry {
 	return result
 }
 
+// Len returns the number of entries Entries reports, without sorting or
+// copying, so a caller that only needs a count or a bound does not pay for a
+// whole-tree snapshot.
+func (t *Tree) Len() int {
+	return len(t.entries) - 1
+}
+
 // Children returns the sorted immediate entry paths of directory p, not bare
 // names. Directory paths are suffixed with "/" so a caller can tell them apart
 // without a lookup.

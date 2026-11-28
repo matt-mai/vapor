@@ -242,8 +242,9 @@ func indexNoticeDirs(dirs map[string]bool, notice string) {
 
 func protectChain(tree *vfs.Tree, candidates map[string]string, link, target string) error {
 	// Bounded by the entry count: confinement already refuses a cycle, and this
-	// only stops a pathological tree from being walked for each hop.
-	for range len(tree.Entries()) {
+	// only stops a pathological tree from being walked for each hop. Len is a
+	// count, not a snapshot, so a hop does not re-sort the whole tree.
+	for range tree.Len() {
 		// The final component is kept rather than resolved: an intermediate hop is
 		// itself a link, and it has to survive too.
 		resolved, err := keepTraversedLinks(tree, candidates, link, target)
@@ -328,7 +329,7 @@ func keepTraversedLinks(tree *vfs.Tree, candidates map[string]string, link, targ
 		parts = nil
 	}
 	parts = append(parts, splitTarget(target)...)
-	walk := linkWalk{tree: tree, candidates: candidates, parts: parts, budget: len(tree.Entries()) + 1}
+	walk := linkWalk{tree: tree, candidates: candidates, parts: parts, budget: tree.Len() + 1}
 	for len(walk.parts) > 0 {
 		if err := walk.step(); err != nil {
 			return "", fmt.Errorf("%s: %w", target, err)

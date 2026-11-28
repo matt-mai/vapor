@@ -1,6 +1,7 @@
 package hardening_test
 
 import (
+	"fmt"
 	"io/fs"
 	"strings"
 	"testing"
@@ -186,6 +187,47 @@ func TestApply_KeepsACopyrightLinkChain(t *testing.T) {
 		if !exists(tree, p) {
 			t.Fatalf("%s was removed", p)
 		}
+	}
+}
+
+// Many notices, each following its own multi-hop chain, walk the notice code once
+// per hop: the hop budget is a plain entry count, not a whole-tree snapshot, so
+// the pass stays linear in the tree size instead of re-sorting it per hop.
+func TestApply_KeepsManyCopyrightLinkChains(t *testing.T) {
+	tree := mergedTree(t)
+	addFile(t, tree, "/usr/share/LICENSE", 0o644, packageOrigin)
+	const notices = 64
+	for i := range notices {
+		pkg := fmt.Sprintf("/usr/share/doc/app%d", i)
+		if err := tree.Dir(pkg, vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+			t.Fatalf("Dir %s: %v", pkg, err)
+		}
+		for hop := 2; hop >= 0; hop-- {
+			target := "/usr/share/LICENSE"
+			if hop > 0 {
+				target = fmt.Sprintf("l%d", hop-1)
+			}
+			if err := tree.Symlink(fmt.Sprintf("%s/l%d", pkg, hop), target, vfs.Attrs{Origin: packageOrigin}); err != nil {
+				t.Fatalf("Symlink: %v", err)
+			}
+		}
+		if err := tree.Symlink(pkg+"/copyright", "l2", vfs.Attrs{Origin: packageOrigin}); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for i := range notices {
+		pkg := fmt.Sprintf("/usr/share/doc/app%d", i)
+		for _, p := range []string{pkg + "/copyright", pkg + "/l2", pkg + "/l1", pkg + "/l0"} {
+			if !exists(tree, p) {
+				t.Fatalf("%s was removed, leaving the notice dangling", p)
+			}
+		}
+	}
+	if !exists(tree, "/usr/share/LICENSE") {
+		t.Fatal("/usr/share/LICENSE was removed")
 	}
 }
 

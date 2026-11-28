@@ -38,6 +38,22 @@ func TestTree_EntriesAreSortedAndParentsImplicit(t *testing.T) {
 	}
 }
 
+func TestTree_LenMatchesEntriesWithoutTheRoot(t *testing.T) {
+	tree := New()
+	if tree.Len() != 0 {
+		t.Fatalf("new tree Len = %d, want 0", tree.Len())
+	}
+	if err := tree.File("/usr/bin/tool", []byte("x"), attrs(0o755)); err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	if err := tree.Symlink("/bin", "usr/bin", attrs(0o777)); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if got, want := tree.Len(), len(tree.Entries()); got != want {
+		t.Fatalf("Len = %d, want %d (the Entries count, without the implicit root)", got, want)
+	}
+}
+
 func TestTree_ExplicitDirReplacesImplicitParent(t *testing.T) {
 	tree := New()
 	if err := tree.File("/a/b", nil, attrs(0o644)); err != nil {
