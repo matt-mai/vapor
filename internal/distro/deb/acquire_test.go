@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/matt-mai/vapor/internal/cache"
@@ -357,5 +358,51 @@ func TestAcquireIndexRefusesADecodedEntryOverATamperedBlob(t *testing.T) {
 	}
 	if len(fetcher.calls) != 1 {
 		t.Fatalf("fetch calls = %v, want one replacement fetch", fetcher.calls)
+	}
+}
+
+// TestAcquireIndexFallbackFailureNamesEveryPath is the diagnostic a fallback owes the
+// reader: when every path fails, the error says which paths were tried and why each
+// one failed, rather than collapsing to "index acquisition failed".
+func TestAcquireIndexFallbackFailureNamesEveryPath(t *testing.T) {
+	index, _, store, _, _ := acquireFixture(t, deb.ByHashPrefer)
+	missing := errors.New("archive answered 404")
+	fetcher := &recordingFetcher{errs: map[string]error{}}
+	for _, path := range index.AcquirePaths {
+		fetcher.errs[path] = missing
+	}
+	_, err := deb.AcquireIndex(context.Background(), fetcher, store, &index)
+	if err == nil {
+		t.Fatal("acquisition succeeded without either path")
+	}
+	message := err.Error()
+	for _, path := range index.AcquirePaths {
+		if !strings.Contains(message, path) {
+			t.Fatalf("error does not name %q: %s", path, message)
+		}
+	}
+	if !errors.Is(err, missing) {
+		t.Fatalf("error does not carry the fetch failure: %v", err)
+	}
+}
+
+// TestAcquireIndexStopsTheFallbackOnCancellation covers the same rule from the other
+// side: a canceled run reports the cancellation and does not ask the next path.
+func TestAcquireIndexStopsTheFallbackOnCancellation(t *testing.T) {
+	index, _, store, _, _ := acquireFixture(t, deb.ByHashPrefer)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	fetcher := fetchFunc(func(context.Context, string) (io.ReadCloser, error) {
+		calls++
+		cancel()
+		return nil, errors.New("transport error")
+	})
+	_, err := deb.AcquireIndex(ctx, fetcher, store, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want one attempt before the cancellation ended the fallback", calls)
 	}
 }

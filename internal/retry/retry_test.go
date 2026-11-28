@@ -3,6 +3,7 @@ package retry_test
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"testing"
 	"time"
@@ -152,6 +153,28 @@ func TestDo_HonoursTheDelayAServerAsked(t *testing.T) {
 	}
 }
 
+// A server that asks for a shorter delay than the backoff would have waited is
+// obeyed too: it knows when its own window reopens, and waiting past that is as
+// wrong as arriving inside it.
+func TestDo_ShortensTheWaitToWhatTheServerAsked(t *testing.T) {
+	start := time.Now()
+	calls := 0
+	err := retry.Policy{Attempts: 2, Base: 200 * time.Millisecond, Max: 20 * time.Second}.
+		Do(context.Background(), func(context.Context) (bool, error) {
+			calls++
+			return true, &asked{delay: 5 * time.Millisecond}
+		})
+	if err == nil {
+		t.Fatal("no error after the attempts ran out")
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d", calls)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("waited %v, want the 5ms the server asked for", elapsed)
+	}
+}
+
 // The policy never sleeps longer than its own bound, however long the server asks
 // for, so a hostile Retry-After cannot stall a command indefinitely.
 func TestDo_CapsWhatAServerCanAsk(t *testing.T) {
@@ -224,6 +247,13 @@ func TestAfter(t *testing.T) {
 		{name: "zero seconds", header: "0", want: 0},
 		{name: "invalid", header: "soon", want: 0},
 		{name: "negative", header: "-5", want: 0},
+		{
+			// Clamped before the conversion: the largest whole-second delay a
+			// duration holds, so the value cannot wrap negative and slip past the cap.
+			name:   "absurd seconds",
+			header: "9223372036854775807",
+			want:   time.Duration(math.MaxInt64/int64(time.Second)) * time.Second,
+		},
 		{name: "past date", header: time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat), want: 0},
 		{
 			name:   "future date",

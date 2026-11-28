@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -53,16 +54,23 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 	if data, ok := readDecodedIndex(store, index, digest); ok {
 		return data, nil
 	}
+	var failures []error
 	for _, path := range index.AcquirePaths {
-		data, found, err := acquireIndexPath(ctx, fetcher, store, index, digest, path)
-		if err != nil {
-			return nil, err
-		}
-		if found {
+		data, err := acquireIndexPath(ctx, fetcher, store, index, digest, path)
+		if err == nil {
 			return data, nil
 		}
+		failures = append(failures, err)
+		if ctx.Err() != nil {
+			// A canceled context ends the fallback: no other path will answer, and
+			// the reason the last one was being tried has to survive the exit.
+			return nil, errors.Join(failures...)
+		}
 	}
-	return nil, errors.New("index acquisition failed")
+	if len(failures) == 0 {
+		return nil, errors.New("index acquisition failed: metadata names no acquisition path")
+	}
+	return nil, errors.Join(failures...)
 }
 
 // readDecodedIndex returns the index from the cache without decoding it again. The
@@ -106,27 +114,35 @@ func blobVerifies(store IndexStore, digest string, size int64) bool {
 	return copyErr == nil && closeErr == nil
 }
 
+// acquireIndexPath reports why one path failed instead of dropping the failure, so a
+// fallback that ends in failure still names what was tried and what each path said.
+// Index paths are relative suite paths, and the fetchers' own errors are Vapor's.
 func acquireIndexPath(ctx context.Context, fetcher IndexFetcher, store IndexStore,
-	index *Index, digest, path string) ([]byte, bool, error) {
+	index *Index, digest, path string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	compressed, err := fetchIndex(ctx, fetcher, path, index.Size)
 	if err != nil {
-		return nil, false, nil
+		// A fetcher may report its own text for a cancellation; the context is
+		// what proves the run was ended rather than the path failing.
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
+		return nil, fmt.Errorf("fetch %q: %w", path, err)
 	}
 	data, err := VerifyIndex(index, compressed)
 	if err != nil {
-		return nil, false, nil
+		return nil, fmt.Errorf("verify %q: %w", path, err)
 	}
 	if err := store.Store(bytes.NewReader(compressed), digest, index.Size); err != nil {
-		return nil, false, errors.New("index acquisition failed")
+		return nil, fmt.Errorf("store %q: %w", path, err)
 	}
 	if derived, ok := store.(DerivedIndexStore); ok && index.Format != IndexFormatPlain {
 		// Worth remembering for the next run, not worth failing this one.
 		derived.StoreDerived(digest, index.PlainSHA256, index.PlainSize, data)
 	}
-	return data, true, nil
+	return data, nil
 }
 
 func readCachedIndex(store IndexStore, index *Index, digest string) ([]byte, bool) {

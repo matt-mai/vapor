@@ -75,7 +75,10 @@ func (p Policy) wait(number int, err error) time.Duration {
 	delay := p.backoff(number)
 	var waiter Waiter
 	if errors.As(err, &waiter) {
-		if asked := waiter.RetryAfter(); asked > delay {
+		// A named delay is the server's answer, so it replaces the guess in both
+		// directions: retrying sooner than the backoff would is still what the
+		// server asked for. Max bounds it like every other delay.
+		if asked := waiter.RetryAfter(); asked > 0 {
 			delay = asked
 		}
 	}
