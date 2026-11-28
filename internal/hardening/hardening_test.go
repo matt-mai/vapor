@@ -598,6 +598,49 @@ func TestApply_KeepsADocumentationDirectoryLinkToANotice(t *testing.T) {
 	}
 }
 
+// A documentation link may reach its notice through another link. Resolution
+// follows the whole chain in one step, so the notice directory is still found.
+func TestApply_FollowsALinkChainToANoticeDirectory(t *testing.T) {
+	tree := mergedTree(t)
+	if err := tree.Dir("/usr/share/doc/upstream", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	addFile(t, tree, "/usr/share/doc/upstream/copyright", 0o644, packageOrigin)
+	if err := tree.Symlink("/usr/share/doc/alias", "upstream", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/app", "alias", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, p := range []string{"/usr/share/doc/app", "/usr/share/doc/alias", "/usr/share/doc/upstream", "/usr/share/doc/upstream/copyright"} {
+		if !exists(tree, p) {
+			t.Fatalf("%s was removed, so the notice is no longer reachable", p)
+		}
+	}
+	if exists(tree, "/usr/share/doc/upstream/README") {
+		t.Fatal("a sibling of the notice was kept")
+	}
+}
+
+// A documentation link that resolves to a file rather than a directory holds no
+// notice and is removed.
+func TestApply_RemovesADocumentationLinkToAFile(t *testing.T) {
+	tree := mergedTree(t)
+	addFile(t, tree, "/usr/share/doc/NOTICE", 0o644, packageOrigin)
+	if err := tree.Symlink("/usr/share/doc/app", "NOTICE", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if exists(tree, "/usr/share/doc/app") {
+		t.Fatal("a documentation link resolving to a file was kept")
+	}
+}
+
 // A documentation link that leads nowhere protected is still removed, so the pass
 // keeps notices rather than every directory link in the image.
 func TestApply_RemovesADocumentationDirectoryLinkWithoutANotice(t *testing.T) {

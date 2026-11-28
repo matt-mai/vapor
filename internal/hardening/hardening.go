@@ -131,7 +131,9 @@ func collect(tree *vfs.Tree, hardening policy.Hardening) (map[string]string, err
 // the notice it holds, so a directory whose copyright a link leads to is kept as
 // well, even though it looks like any other documentation directory.
 func protectNoticeTargets(tree *vfs.Tree, candidates map[string]string) error {
-	for _, entry := range tree.Entries() {
+	entries := tree.Entries()
+	notices := noticeDirectories(entries)
+	for _, entry := range entries {
 		if entry.Kind != vfs.Symlink || !isCopyright(entry.Path) {
 			continue
 		}
@@ -139,21 +141,21 @@ func protectNoticeTargets(tree *vfs.Tree, candidates map[string]string) error {
 			return err
 		}
 	}
-	return protectDirectoryLinks(tree, candidates)
+	return protectDirectoryLinks(tree, entries, notices, candidates)
 }
 
 // protectDirectoryLinks keeps the documentation links that are directories holding a
 // notice. The pass above follows a notice's own links, so it never visits these: they
 // are directories, not copyright notices themselves.
-func protectDirectoryLinks(tree *vfs.Tree, candidates map[string]string) error {
-	for _, entry := range tree.Entries() {
+func protectDirectoryLinks(tree *vfs.Tree, entries []vfs.Entry, notices map[string]bool, candidates map[string]string) error {
+	for _, entry := range entries {
 		if entry.Kind != vfs.Symlink || isCopyright(entry.Path) || !underDocumentation(entry.Path) {
 			continue
 		}
 		if _, held := candidates[entry.Path]; !held {
 			continue
 		}
-		keeps, err := holdsNotice(tree, entry.Path)
+		keeps, err := holdsNotice(tree, notices, entry.Path)
 		if err != nil {
 			return err
 		}
@@ -166,42 +168,33 @@ func protectDirectoryLinks(tree *vfs.Tree, candidates map[string]string) error {
 
 // holdsNotice reports whether the directory a documentation link points at holds a
 // copyright notice, or a link that leads to one.
-func holdsNotice(tree *vfs.Tree, link string) (bool, error) {
-	// Bounded the same way protectChain is: confinement refuses a cycle, and this only
-	// stops a pathological tree from being walked.
-	for range len(tree.Entries()) {
-		resolved, err := tree.Resolve(link)
-		if err != nil {
-			return false, fmt.Errorf("hardening.%s: %s: %w", stripDocs, link, err)
-		}
-		entry, exists := tree.Lookup(resolved)
-		if !exists {
-			return false, nil
-		}
-		switch entry.Kind {
-		case vfs.Symlink:
-			link = resolved
-		case vfs.Dir:
-			return treeHasCopyright(tree, resolved)
-		default:
-			return false, nil
-		}
+func holdsNotice(tree *vfs.Tree, notices map[string]bool, link string) (bool, error) {
+	// Resolve follows the whole chain including the final component, so one call
+	// gives the target and the result is never itself a link.
+	resolved, err := tree.Resolve(link)
+	if err != nil {
+		return false, fmt.Errorf("hardening.%s: %s: %w", stripDocs, link, err)
 	}
-	return false, fmt.Errorf("hardening.%s: %s links to too many targets", stripDocs, link)
+	entry, exists := tree.Lookup(resolved)
+	if !exists || entry.Kind != vfs.Dir {
+		return false, nil
+	}
+	return notices[resolved], nil
 }
 
-// treeHasCopyright reports whether a documentation directory holds a notice, either
-// directly or through one of the entries below it.
-func treeHasCopyright(tree *vfs.Tree, dir string) (bool, error) {
-	for _, entry := range tree.Entries() {
-		if !strings.HasPrefix(entry.Path, dir+"/") {
+// noticeDirectories indexes every directory holding a copyright notice at or
+// below it, so a resolved link target is checked without walking the entries.
+func noticeDirectories(entries []vfs.Entry) map[string]bool {
+	dirs := make(map[string]bool)
+	for _, entry := range entries {
+		if !isCopyright(entry.Path) {
 			continue
 		}
-		if isCopyright(entry.Path) {
-			return true, nil
+		for dir := path.Dir(entry.Path); dir != "/"; dir = path.Dir(dir) {
+			dirs[dir] = true
 		}
 	}
-	return false, nil
+	return dirs
 }
 
 func protectChain(tree *vfs.Tree, candidates map[string]string, link, target string) error {
