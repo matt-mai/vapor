@@ -60,7 +60,7 @@ func PlaceWithin(record *lock.Artifact, data []byte, limits vfs.Limits) (*vfs.Tr
 	origin := vfs.Origin{Package: record.Name, Path: record.Source()}
 	switch *record.Unpack {
 	case contents.ArtifactUnpackStandalone:
-		return standalone(record, data, uid, gid, origin)
+		return standalone(record, data, uid, gid, origin, limits)
 	case contents.ArtifactUnpackArchive:
 		return unpacked(record, data, uid, gid, origin, limits)
 	default:
@@ -70,13 +70,23 @@ func PlaceWithin(record *lock.Artifact, data []byte, limits vfs.Limits) (*vfs.Tr
 
 // standalone places one file, so the destination is the entry itself and the
 // declared mode is the file's mode.
-func standalone(record *lock.Artifact, data []byte, uid, gid uint32, origin vfs.Origin) (*vfs.Tree, error) {
+func standalone(record *lock.Artifact, data []byte, uid, gid uint32, origin vfs.Origin,
+	limits vfs.Limits,
+) (*vfs.Tree, error) {
 	if record.Dest == "/" {
 		return nil, fmt.Errorf("artifact %q: a standalone file cannot be placed at the root", record.Name)
 	}
 	mode, err := standaloneMode(record.Mode)
 	if err != nil {
 		return nil, fmt.Errorf("artifact %q: %w", record.Name, err)
+	}
+	// The destination and every directory above it are nodes the caller's bounds
+	// have not covered yet, so they are charged here, before anything is created.
+	if destChain(record.Dest) > limits.MaxEntries {
+		return nil, fmt.Errorf("artifact %q: placement exceeds %d entries", record.Name, limits.MaxEntries)
+	}
+	if int64(len(data)) > limits.MaxTotalSize {
+		return nil, fmt.Errorf("artifact %q: placement exceeds %d bytes", record.Name, limits.MaxTotalSize)
 	}
 	tree := vfs.New()
 	attrs := vfs.Attrs{Mode: mode, UID: uid, GID: gid, Origin: origin}
@@ -94,11 +104,11 @@ func unpacked(record *lock.Artifact, data []byte, uid, gid uint32, origin vfs.Or
 	if record.Mode != nil {
 		return nil, fmt.Errorf("artifact %q: unpacked artifacts preserve archive modes", record.Name)
 	}
-	payload, err := vfs.ImportArchive(data, origin, limits)
+	dest := record.Dest
+	payload, err := importBounded(data, origin, limits, dest)
 	if err != nil {
 		return nil, fmt.Errorf("artifact %q: %w", record.Name, err)
 	}
-	dest := record.Dest
 	tree := vfs.New()
 	if dest != "/" {
 		attrs := vfs.Attrs{Mode: DefaultDirMode, UID: uid, GID: gid, Origin: origin}
@@ -223,6 +233,30 @@ func confineLinks(tree *vfs.Tree, entries []vfs.Entry, dest string) error {
 		}
 	}
 	return nil
+}
+
+// importBounded imports the payload with the entry bound reduced by the nodes the
+// destination chain will create. The destination chain is created on top of the
+// imported payload, so payload and destination are charged together before either
+// exists: an over-bound artifact fails while it streams rather than after its
+// destination already exists.
+func importBounded(data []byte, origin vfs.Origin, limits vfs.Limits, dest string) (*vfs.Tree, error) {
+	chain := destChain(dest)
+	if chain >= limits.MaxEntries {
+		return nil, fmt.Errorf("placement exceeds %d entries", limits.MaxEntries)
+	}
+	limits.MaxEntries -= chain
+	return vfs.ImportArchive(data, origin, limits)
+}
+
+// destChain counts the nodes a placement creates for its own destination: the
+// destination itself and every directory above it. A root destination creates
+// none, because the payload is placed as-is.
+func destChain(dest string) int {
+	if dest == "/" {
+		return 0
+	}
+	return len(strings.Split(strings.TrimPrefix(dest, "/"), "/"))
 }
 
 // reRoot prefixes an entry path with the destination. Both are clean absolute

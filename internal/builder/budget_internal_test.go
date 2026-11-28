@@ -45,7 +45,10 @@ func TestBudget_NarrowsTheImportBound(t *testing.T) {
 	if err := budgeted.charge(spent); err != nil {
 		t.Fatalf("first package: %v", err)
 	}
-	limits := budgeted.limits()
+	limits, err := budgeted.limits()
+	if err != nil {
+		t.Fatalf("limits: %v", err)
+	}
 	if limits.MaxEntries != 2 || limits.MaxTotalSize != 16 {
 		t.Fatalf("limits = %+v, want the remaining budget", limits)
 	}
@@ -64,6 +67,38 @@ func TestBudget_NarrowsTheImportBound(t *testing.T) {
 	if _, err := vfs.ImportTar(bytes.NewReader(buffer.Bytes()), vfs.Origin{Package: "late"}, limits); err == nil ||
 		!strings.Contains(err.Error(), "exceeds 2 entries") {
 		t.Fatalf("error = %v, want the remaining entry bound enforced", err)
+	}
+}
+
+// An exhausted budget is not rounded up to one: the next payload is refused
+// before it is extracted, because the import limits must be positive and a zero
+// allowance cannot be expressed as one.
+func TestBudget_ExhaustedBudgetRefusesTheNextPayload(t *testing.T) {
+	spent := vfs.New()
+	for _, p := range []string{"/a", "/b"} {
+		if err := spent.File(p, nil, vfs.Attrs{Mode: 0o644}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budgeted := &extractionBudget{entries: 2, bytes: 8}
+	if err := budgeted.charge(spent); err != nil {
+		t.Fatalf("charge: %v", err)
+	}
+	if _, err := budgeted.limits(); err == nil ||
+		!strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("entries exhausted: error = %v, want a refusal", err)
+	}
+	budgeted = &extractionBudget{entries: 4, bytes: 8}
+	full := vfs.New()
+	if err := full.File("/c", make([]byte, 8), vfs.Attrs{Mode: 0o644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := budgeted.charge(full); err != nil {
+		t.Fatalf("charge to exactly the bound: %v", err)
+	}
+	if _, err := budgeted.limits(); err == nil ||
+		!strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("bytes exhausted: error = %v, want a refusal", err)
 	}
 }
 

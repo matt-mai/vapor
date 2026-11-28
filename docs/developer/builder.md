@@ -71,7 +71,9 @@ The stage also does three checks:
 Each platform's content has a budget of its own, since the import limits bound one
 archive and an image is the sum of many. Every payload is imported with the remaining
 budget as its entry and content bound, so a later archive is refused while it streams
-instead of after it is already held in memory.
+instead of after it is already held in memory. An exhausted budget refuses the next
+payload before anything is extracted, and an artifact's placement counts the nodes of
+its own destination against the same bound before creating them.
 
 A sliced package whose definition pins an archive must be locked in that archive.
 The catalogue's pin, not the lock, says where the catalogue meant the package to come

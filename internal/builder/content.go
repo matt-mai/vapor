@@ -66,12 +66,33 @@ func (b *extractionBudget) charge(tree *vfs.Tree) error {
 
 // limits returns the import bounds the remaining budget allows. A single archive
 // is otherwise bounded only by its own limits, so every package of a large image
-// could admit a full archive's worth before the budget ever notices.
-func (b *extractionBudget) limits() vfs.Limits {
+// could admit a full archive's worth before the budget ever notices. An exhausted
+// budget refuses the next payload outright instead of rounding up to one entry: the
+// import limits must all be positive, so a zero allowance is reported here, before
+// any payload is extracted.
+func (b *extractionBudget) limits() (vfs.Limits, error) {
+	if b.entries <= 0 {
+		return vfs.Limits{}, fmt.Errorf("image content exceeds %d filesystem entries", imageBudget().entries)
+	}
+	if b.bytes <= 0 {
+		return vfs.Limits{}, fmt.Errorf("image content exceeds %d bytes", imageBudget().bytes)
+	}
 	limits := vfs.DefaultLimits()
-	limits.MaxEntries = max(b.entries, 1)
-	limits.MaxTotalSize = max(b.bytes, 1)
-	return limits
+	limits.MaxEntries = b.entries
+	limits.MaxTotalSize = b.bytes
+	return limits, nil
+}
+
+// extractBounded imports one verified package payload with the bounds the
+// remaining image budget allows, so an over-budget archive fails while it
+// streams instead of after it is already held in memory. An exhausted budget
+// refuses the payload here, before extraction.
+func extractBounded(data []byte, origin vfs.Origin, budget *extractionBudget) (*deb.Extracted, error) {
+	limits, err := budget.limits()
+	if err != nil {
+		return nil, err
+	}
+	return deb.ExtractWithin(data, origin, limits)
 }
 
 // Content assembles one platform's filesystem from the verified cache: whole
@@ -146,7 +167,7 @@ func (i *Input) wholePackages(ctx context.Context, platform string, content *Con
 			return fmt.Errorf("package %q: %w", record.Name, err)
 		}
 		origin := vfs.Origin{Package: record.Name, Path: record.Content.Path}
-		extracted, err := deb.ExtractWithin(data, origin, content.budget.limits())
+		extracted, err := extractBounded(data, origin, &content.budget)
 		if err != nil {
 			return fmt.Errorf("package %q: %w", record.Name, err)
 		}
@@ -238,7 +259,7 @@ func (i *Input) sliceSource(ctx context.Context, source sliceReplaySource, sourc
 		return fmt.Errorf("slice package %q: %w", record.Package, err)
 	}
 	origin := vfs.Origin{Package: record.Package, Path: record.Content.Path}
-	extracted, err := deb.ExtractWithin(data, origin, content.budget.limits())
+	extracted, err := extractBounded(data, origin, &content.budget)
 	if err != nil {
 		return fmt.Errorf("slice package %q: %w", record.Package, err)
 	}
@@ -279,7 +300,11 @@ func (i *Input) placeArtifact(record *lock.Artifact, data []byte, architecture s
 	if record.Unpack != nil && *record.Unpack == contents.ArtifactUnpackPackage {
 		return i.localPackage(record, data, architecture, content)
 	}
-	tree, err := artifact.PlaceWithin(record, data, content.budget.limits())
+	limits, err := content.budget.limits()
+	if err != nil {
+		return fmt.Errorf("artifact %q: %w", record.Name, err)
+	}
+	tree, err := artifact.PlaceWithin(record, data, limits)
 	if err != nil {
 		return err
 	}
@@ -303,7 +328,7 @@ func (i *Input) placeArtifact(record *lock.Artifact, data []byte, architecture s
 // the files the payload carried instead of looking for a package the lock never names.
 func (i *Input) localPackage(record *lock.Artifact, data []byte, architecture string, content *Content) error {
 	origin := vfs.Origin{Package: record.Name, Path: record.Source()}
-	extracted, err := deb.ExtractWithin(data, origin, content.budget.limits())
+	extracted, err := extractBounded(data, origin, &content.budget)
 	if err != nil {
 		return fmt.Errorf("artifact %q: %w", record.Name, err)
 	}

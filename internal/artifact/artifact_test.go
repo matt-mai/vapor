@@ -399,6 +399,75 @@ func TestPlace_InternalParentOwnershipSurvivesMerge(t *testing.T) {
 	}
 }
 
+// Placement charges its destination nodes against the caller's entry bound before
+// creating them: the payload and the destination chain must fit together, so an
+// artifact that only overflows once re-rooted fails while it streams instead of
+// after its destination already exists.
+func TestPlaceWithin_ChargesDestinationBeforePlacement(t *testing.T) {
+	payload := bundlePayload(t) // six entries: /bin, /bin/tool, /bin/alias, /etc, /etc/config, /etc/current
+	// /opt/app adds two nodes of its own (/opt and /opt/app), so the six payload
+	// entries fit a bound of six but the placed tree needs eight: the import is
+	// refused at four, the bound minus the reserved destination chain.
+	tight := vfs.DefaultLimits()
+	tight.MaxEntries = 6
+	if _, err := artifact.PlaceWithin(unpackedRecord("/opt/app"), payload, tight); err == nil ||
+		!strings.Contains(err.Error(), "exceeds 4 entries") {
+		t.Fatalf("error = %v, want the destination chain reserved from the bound", err)
+	}
+	enough := vfs.DefaultLimits()
+	enough.MaxEntries = 8
+	tree, err := artifact.PlaceWithin(unpackedRecord("/opt/app"), payload, enough)
+	if err != nil {
+		t.Fatalf("place: %v", err)
+	}
+	if len(tree.Entries()) != 8 {
+		t.Fatalf("entries = %d, want 8", len(tree.Entries()))
+	}
+	// A root destination adds no nodes of its own, so the payload fits as-is.
+	root := vfs.DefaultLimits()
+	root.MaxEntries = 6
+	if _, err := artifact.PlaceWithin(unpackedRecord("/"), payload, root); err != nil {
+		t.Fatalf("root destination: %v", err)
+	}
+	// A destination chain that alone consumes the whole bound is refused before
+	// the payload is even imported.
+	deep := vfs.DefaultLimits()
+	deep.MaxEntries = 6
+	if _, err := artifact.PlaceWithin(unpackedRecord("/a/b/c/d/e/f"), payload, deep); err == nil ||
+		!strings.Contains(err.Error(), "exceeds 6 entries") {
+		t.Fatalf("error = %v, want the destination chain charged up front", err)
+	}
+}
+
+// A standalone file's destination chain and content are charged before the file
+// node is created, so an over-bound placement creates nothing.
+func TestPlaceWithin_ChargesStandaloneDestination(t *testing.T) {
+	record := standaloneRecord() // /usr/bin/server: three nodes, seven bytes
+	tight := vfs.DefaultLimits()
+	tight.MaxEntries = 2
+	if _, err := artifact.PlaceWithin(record, []byte("payload"), tight); err == nil ||
+		!strings.Contains(err.Error(), "exceeds 2 entries") {
+		t.Fatalf("entries: error = %v, want the destination chain charged", err)
+	}
+	small := vfs.DefaultLimits()
+	small.MaxEntries = 3
+	small.MaxTotalSize = 6
+	if _, err := artifact.PlaceWithin(record, []byte("payload"), small); err == nil ||
+		!strings.Contains(err.Error(), "exceeds 6 bytes") {
+		t.Fatalf("bytes: error = %v, want the content charged", err)
+	}
+	ok := vfs.DefaultLimits()
+	ok.MaxEntries = 3
+	ok.MaxTotalSize = 7
+	tree, err := artifact.PlaceWithin(record, []byte("payload"), ok)
+	if err != nil {
+		t.Fatalf("place: %v", err)
+	}
+	if len(tree.Entries()) != 3 {
+		t.Fatalf("entries = %d, want 3", len(tree.Entries()))
+	}
+}
+
 // A root destination has no destination directory of its own, so every directory
 // the payload implies belongs to the artifact.
 func TestPlace_RootDestinationOwnsInternalParents(t *testing.T) {
