@@ -42,13 +42,16 @@ func TestWorkerExitErrorClassifiesDeath(t *testing.T) {
 		{"memory fatal", "", "oom", FailureMemory},
 		// The runtime words a refused allocation two ways; both are the memory bound.
 		{"memory fatal arena", "echo 'fatal error: runtime: cannot allocate memory' >&2; exit 2", "", FailureMemory},
-		// A thread whose stack the data limit refused is named by cgo, in either
-		// of the two wordings it uses; both are the memory bound.
-		{"memory fatal thread", "echo 'runtime/cgo: pthread_create failed: Resource temporarily unavailable' >&2; exit 2", "", FailureMemory},
+		// A thread whose stack the data limit refused is named by cgo as out of
+		// memory in thread_start; that wording is the memory bound.
 		{"memory fatal thread start", "echo 'runtime/cgo: out of memory in thread_start' >&2; exit 2", "", FailureMemory},
-		// A refused mmap the runtime does not check surfaces as a fatal signal
-		// line, not a throw; in the worker that is still the data limit.
-		{"memory fatal signal", "echo 'SIGSEGV: segmentation violation' >&2; exit 2", "", FailureMemory},
+		// A generic thread-creation failure names no refused allocation: cgo can
+		// fail to start a thread for reasons other than the data limit, so it is
+		// a worker death, not the memory bound.
+		{"thread creation failure", "echo 'runtime/cgo: pthread_create failed: Resource temporarily unavailable' >&2; exit 2", "", FailureWorkerDeath},
+		// A fatal signal line says the process faulted, not why; without evidence
+		// the data limit was hit it is a worker death, not the memory bound.
+		{"fatal signal", "echo 'SIGSEGV: segmentation violation' >&2; exit 2", "", FailureWorkerDeath},
 		// A deadlock fatal exits 2 with a "fatal error:" line that names no
 		// refused allocation, so it must not be reported as the memory bound.
 		{"deadlock fatal", "echo 'fatal error: all goroutines are asleep - deadlock!' >&2; exit 2", "", FailureWorkerDeath},

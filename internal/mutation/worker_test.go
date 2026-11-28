@@ -174,7 +174,9 @@ func TestRunScriptEnforcesMemoryBound(t *testing.T) {
 	// stops the script, rather than the runtime failing at a size of its own
 	// choosing. A single bound cannot tell those apart. The refusing runs are
 	// repeated because which allocation the data limit refuses first varies —
-	// heap arena, thread stack — and each death must still be labeled memory.
+	// heap arena, thread stack — and the runtime words those deaths differently:
+	// only a stderr line that names a refused allocation is labeled memory, while
+	// an ambiguous death at the bound is reported as a worker death.
 	// The declared bomb is twice the small bound, so it can never fit under it:
 	// the kernel refuses the allocation no matter how the runtime lays out its
 	// arenas, and the worker's real memory use stays capped at the bound.
@@ -186,7 +188,14 @@ func TestRunScriptEnforcesMemoryBound(t *testing.T) {
 			Script:   script,
 			MaxSteps: 100,
 		}, small)
-		requireKind(t, err, mutation.FailureMemory)
+		var scriptErr *mutation.ScriptError
+		if !errors.As(err, &scriptErr) {
+			t.Fatalf("error is not a sandbox failure: %v", err)
+		}
+		if scriptErr.Kind != mutation.FailureMemory && scriptErr.Kind != mutation.FailureWorkerDeath {
+			t.Fatalf("failure kind = %s, want %s or %s (%v)",
+				scriptErr.Kind, mutation.FailureMemory, mutation.FailureWorkerDeath, err)
+		}
 	}
 
 	large := sandboxLimits()

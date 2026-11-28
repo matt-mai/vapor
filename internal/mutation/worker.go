@@ -273,14 +273,16 @@ func workerExitError(runErr error, stderr []byte) error {
 }
 
 // isMemoryFatal reports whether a runtime fatal error was an allocation the data
-// limit refused. The runtime names a refused allocation on a "fatal error:" line
-// ("out of memory", "cannot allocate memory"), cgo names a refused thread stack
-// on a "runtime/cgo:" line ("out of memory in thread_start", "pthread_create
-// failed"), and a refused mmap the runtime does not check surfaces as a fatal
-// signal line (SIGSEGV/SIGBUS) instead of a throw. Every other fatal error —
-// deadlock detection, stack overflow, an unhandled panic — exits with the same
-// status but says none of these, and a panic's own text can never masquerade as
-// a throw because the match is anchored to the line prefix.
+// limit refused. Only a line that names the refused allocation counts: the
+// runtime's "fatal error:" line ("out of memory", "cannot allocate memory") and
+// cgo's "runtime/cgo:" line when it says "out of memory" ("out of memory in
+// thread_start"). A fatal signal line (SIGSEGV/SIGBUS) and a generic thread
+// creation failure ("pthread_create failed") are ambiguous — they can be the
+// data limit, but nothing on the line says so — so they stay worker deaths.
+// Every other fatal error — deadlock detection, stack overflow, an unhandled
+// panic — exits with the same status but names no allocation, and a panic's own
+// text can never masquerade as a throw because the match is anchored to the
+// line prefix.
 func isMemoryFatal(stderr []byte) bool {
 	for line := range bytes.Lines(stderr) {
 		if bytes.HasPrefix(line, []byte("fatal error:")) &&
@@ -289,11 +291,7 @@ func isMemoryFatal(stderr []byte) bool {
 			return true
 		}
 		if bytes.HasPrefix(line, []byte("runtime/cgo:")) &&
-			(bytes.Contains(line, []byte("out of memory")) ||
-				bytes.Contains(line, []byte("pthread_create failed"))) {
-			return true
-		}
-		if bytes.HasPrefix(line, []byte("SIGSEGV:")) || bytes.HasPrefix(line, []byte("SIGBUS:")) {
+			bytes.Contains(line, []byte("out of memory")) {
 			return true
 		}
 	}
