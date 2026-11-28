@@ -237,3 +237,63 @@ func TestSBOMReadsTheTopLevelNameOnly(t *testing.T) {
 		t.Errorf("purl = %q, want %q", got, want)
 	}
 }
+
+// TestSBOMPythonFilesComeFromRECORD is the case a directory-based attribution gets wrong:
+// two distributions installed into one site-packages directory each own only the files
+// their own RECORD names, not every file beside them.
+func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
+	tree := vfs.New()
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const site = "/usr/lib/python3.13/site-packages"
+	// pip ships a module and a console script; requests ships its own module.
+	must(tree.File(site+"/pip-26.3.dist-info/METADATA",
+		[]byte("Metadata-Version: 2.1\nName: pip\nVersion: 26.3\n"), vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/pip-26.3.dist-info/RECORD",
+		[]byte("pip/__init__.py,sha256=x,10\npip/_internal/comma%2Cname.py,sha256=y,11\n"+
+			"../../../bin/pip,sha256=z,12\npip-26.3.dist-info/METADATA,,\n"),
+		vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/pip/__init__.py", []byte("pip"), vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/pip/_internal/comma,name.py", []byte("x"), vfs.Attrs{Mode: 0o644}))
+	must(tree.File("/usr/bin/pip", []byte("#!/usr/bin/python3"), vfs.Attrs{Mode: 0o755}))
+	must(tree.File(site+"/requests-2.32.3.dist-info/METADATA",
+		[]byte("Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n"),
+		vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/requests-2.32.3.dist-info/RECORD",
+		[]byte("requests/__init__.py,sha256=r,13\n"), vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/requests/__init__.py", []byte("requests"), vfs.Attrs{Mode: 0o644}))
+	// A file no distribution's RECORD names belongs to neither of them.
+	must(tree.File(site+"/leftover.py", []byte("stray"), vfs.Attrs{Mode: 0o644}))
+
+	document := documents(t, &attest.SBOMInput{
+		Name: "python-image", Platform: "linux/amd64",
+		Subject: "sha256:" + strings.Repeat("12", 32), Tree: tree,
+	})
+
+	pip := filesOf(t, document, "pip")
+	for _, want := range []string{
+		"SPDXRef-File--usr-lib-python3.13-site-packages-pip---init--.py",
+		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-comma-name.py",
+		"SPDXRef-File--usr-bin-pip",
+	} {
+		if !pip[want] {
+			t.Errorf("pip does not state %s; it states %v", want, keysOf(pip))
+		}
+	}
+	const requestsFile = "SPDXRef-File--usr-lib-python3.13-site-packages-requests---init--.py"
+	if pip[requestsFile] {
+		t.Errorf("pip claims a file requests' RECORD installs")
+	}
+	for _, stray := range []string{requestsFile,
+		"SPDXRef-File--usr-lib-python3.13-site-packages-leftover.py"} {
+		if pip[stray] {
+			t.Errorf("pip claims %s, which its RECORD does not name", stray)
+		}
+	}
+	if requests := filesOf(t, document, "requests"); !requests[requestsFile] {
+		t.Errorf("requests does not state its own module; it states %v", keysOf(requests))
+	}
+}

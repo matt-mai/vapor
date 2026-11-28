@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -32,7 +33,7 @@ type moduleEcosystem struct {
 	root string
 	// files overrides root when a manifest holds several modules whose content sits at
 	// a path each of them names.
-	files func(manifest string, stated moduleName, entries []vfs.Entry) []string
+	files func(tree *vfs.Tree, manifest string, stated moduleName, entries []vfs.Entry) []string
 }
 
 // moduleName is the identity one manifest states.
@@ -47,11 +48,12 @@ type moduleName struct {
 var moduleEcosystems = []moduleEcosystem{
 	{kind: "npm", manifest: func(name string) bool { return name == "package.json" },
 		parse: parseNPM},
-	// Installed distributions keep their metadata in <name>-<version>.dist-info and the
-	// files themselves beside it.
+	// Installed distributions keep their metadata in <name>-<version>.dist-info, and the
+	// site-packages directory beside it is shared with every other distribution there, so
+	// only the paths its own RECORD names belong to it.
 	{kind: "pypi", manifest: func(name string) bool {
 		return name == "METADATA" || name == "PKG-INFO"
-	}, parse: parsePython, root: ".."},
+	}, parse: parsePython, files: pythonFiles},
 	{kind: "nuget", manifest: func(name string) bool {
 		return strings.EqualFold(path.Ext(name), ".nuspec")
 	}, parse: parseNuGet, root: ".."},
@@ -191,7 +193,7 @@ func recordManifests(tree *vfs.Tree, entry *vfs.Entry, entries []vfs.Entry,
 		for _, current := range stated {
 			found := &module{kind: ecosystem.kind, namespace: current.namespace,
 				name: current.name, version: current.version}
-			files := rootOf(entry.Path, ecosystem, current, entries)
+			files := rootOf(tree, entry.Path, ecosystem, current, entries)
 			if existing, taken := seen[found.key()]; taken {
 				// The same module installed at two paths is one package; both file sets
 				// belong to it, because both are in the image.
@@ -207,11 +209,11 @@ func recordManifests(tree *vfs.Tree, entry *vfs.Entry, entries []vfs.Entry,
 
 // rootOf lists the files of one module: the entries under the directory its manifest
 // declares, or the manifest itself when the ecosystem keeps nothing else.
-func rootOf(manifest string, ecosystem *moduleEcosystem, stated moduleName,
+func rootOf(tree *vfs.Tree, manifest string, ecosystem *moduleEcosystem, stated moduleName,
 	entries []vfs.Entry,
 ) []string {
 	if ecosystem.files != nil {
-		return ecosystem.files(manifest, stated, entries)
+		return ecosystem.files(tree, manifest, stated, entries)
 	}
 	root := path.Dir(manifest)
 	if ecosystem.root != "" {
@@ -542,9 +544,76 @@ func goName(modulePath, version string) moduleName {
 		version: version}
 }
 
+// pythonFiles lists the files one Python distribution installed. An installed wheel
+// writes RECORD beside its metadata, naming every path it installed, so only those files
+// belong to it: two distributions sharing a site-packages directory otherwise claim each
+// other, and the interpreter's own tree as well. Without a RECORD, only the metadata
+// directory is known to be the distribution's, so nothing else is claimed.
+func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, entries []vfs.Entry) []string {
+	metadata := path.Dir(manifest)
+	recorded := pythonRecord(tree, metadata)
+	prefix := metadata + "/"
+	found := make([]string, 0, len(recorded))
+	for position := range entries {
+		if entries[position].Kind != vfs.File {
+			continue
+		}
+		current := entries[position].Path
+		if recorded[current] || strings.HasPrefix(current, prefix) {
+			found = append(found, current)
+		}
+	}
+	return found
+}
+
+// pythonRecord reads the paths an installed distribution's RECORD names, as tree paths.
+// Each line's first field is a path relative to the directory the distribution was
+// installed into; the field is escaped with URL quotes, and %2F stands in for a separator
+// because a comma separates the fields.
+func pythonRecord(tree *vfs.Tree, metadata string) map[string]bool {
+	recorded := map[string]bool{}
+	record := path.Join(metadata, "RECORD")
+	entry, exists := tree.Lookup(record)
+	if !exists || entry.Kind != vfs.File {
+		return recorded
+	}
+	if entry.Size > maxManifestSize {
+		return recorded
+	}
+	reader, err := tree.OpenFile(record)
+	if err != nil {
+		return recorded
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return recorded
+	}
+	installed := path.Dir(metadata)
+	for line := range strings.SplitSeq(string(data), "\n") {
+		name, _, _ := strings.Cut(strings.TrimRight(line, "\r"), ",")
+		if name == "" {
+			continue
+		}
+		recorded[path.Join(installed, unrecordPath(name))] = true
+	}
+	return recorded
+}
+
+// unrecordPath undoes RECORD's escaping. %2F separated the path's segments because the
+// writer had to encode it, while a quote inside one segment is a literal character.
+func unrecordPath(name string) string {
+	segments := strings.Split(name, "%2F")
+	for index := range segments {
+		if decoded, err := url.PathUnescape(segments[index]); err == nil {
+			segments[index] = decoded
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
 // golangFiles lists the files of one vendored Go module, which sit in a directory named by
 // the module path rather than beside the vendor list.
-func golangFiles(manifest string, stated moduleName, entries []vfs.Entry) []string {
+func golangFiles(_ *vfs.Tree, manifest string, stated moduleName, entries []vfs.Entry) []string {
 	root := path.Join(path.Dir(manifest), stated.namespace, stated.name)
 	prefix := root + "/"
 	found := make([]string, 0)

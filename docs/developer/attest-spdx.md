@@ -146,6 +146,14 @@ A module element states no checksum, because it has no payload of its own: its f
 the payload's. It is not given one by hashing the manifest either, because a manifest is
 not what a scanner checks an advisory against.
 
+A module's files are the ones it installed, not every file in the directory it was found
+in, because several ecosystems install into one shared directory. npm, NuGet, Maven and
+RubyGems keep each module in a directory of its own, so that directory is the module's.
+A Python distribution shares its `site-packages` directory with every other distribution
+installed there, so it owns only the paths its own `RECORD` names. A distribution without
+a `RECORD` — one installed by a distribution package rather than a wheel — owns only its
+metadata directory, and reports no other file.
+
 A vendored module and the payload carrying it both `CONTAINS` the same file. The payload
 really does hold those bytes and the module really is a package, so neither claim is
 dropped: a reader that asks what a deb installed still gets an answer, and a scanner that
