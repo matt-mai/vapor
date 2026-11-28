@@ -224,10 +224,10 @@ var attestationKinds = []string{kindSPDX, kindProvenance, kindVEX}
 //
 // Every image writes into its own directory, and one the build reused is cleaned of the
 // statements this build did not write: a claim this build withdrew would otherwise stay
-// behind and be read beside the new statements as if it still held. Everything happens
-// through a root confined to the attestations directory, and a symlink at the image's
-// own directory is refused, so neither a write nor a removal can be redirected into a
-// directory the build does not own.
+// behind and be read beside the new statements as if it still held. The image's directory
+// is validated and then opened once, and every write and removal goes through that open
+// handle, so a symlink at the image's own directory is refused and a name replaced after
+// the open cannot redirect a later operation into a directory the build does not own.
 func (options *buildOptions) writeAttestations(rendered []platformStatement) error {
 	if options.attestationsDir == "" {
 		return nil
@@ -241,47 +241,64 @@ func (options *buildOptions) writeAttestations(rendered []platformStatement) err
 	}
 	defer func() { _ = root.Close() }()
 	dir := attestationImageDir(options.spec.Image)
-	if err := ensureImageDir(root, dir); err != nil {
+	imageDir, err := openImageDir(root, options.attestationsDir, dir)
+	if err != nil {
 		return err
 	}
+	defer func() { _ = imageDir.Close() }()
 	written := make(map[string]bool, len(rendered))
 	for position := range rendered {
 		entry := &rendered[position]
 		name := attestationFileName(entry.platform, entry.statement.kind)
 		written[name] = true
-		if err := writeAtomic(root, dir, name, entry.statement.document); err != nil {
+		if err := writeAtomic(imageDir, ".", name, entry.statement.document); err != nil {
 			return fmt.Errorf("write attestation %s: %w", name, err)
 		}
 	}
-	return retireAttestations(root, dir, written)
+	return retireAttestations(imageDir, written)
 }
 
-// ensureImageDir creates the image's own directory inside root, or accepts the plain
-// directory already there. A symlink at that name is refused: following it would
-// redirect the build's writes and retirement into a directory it does not own.
-func ensureImageDir(root *os.Root, name string) error {
+// openImageDir creates the image's own directory inside root, or accepts the plain
+// directory already there, and opens it once. A symlink at that name is refused:
+// following it would redirect the build's writes and retirement into a directory it
+// does not own. The returned root is the validated directory itself, so every later
+// write and removal reaches that directory even if the name is replaced after the
+// open; the identity check refuses a name that changed between validation and open.
+func openImageDir(root *os.Root, rootPath, name string) (*os.Root, error) {
 	err := root.Mkdir(name, 0o750)
-	if err == nil {
-		return nil
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("create attestations directory: %w", err)
 	}
-	if !errors.Is(err, fs.ErrExist) {
-		return fmt.Errorf("create attestations directory: %w", err)
-	}
-	info, statErr := root.Lstat(name)
-	if statErr != nil {
-		return fmt.Errorf("inspect attestations directory: %w", statErr)
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, fmt.Errorf("inspect attestations directory: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("attestations directory %s is not a plain directory", name)
+		return nil, fmt.Errorf("attestations directory %s is not a plain directory", name)
 	}
-	return nil
+	opened, err := os.OpenRoot(filepath.Join(rootPath, name))
+	if err != nil {
+		return nil, fmt.Errorf("open attestations directory: %w", err)
+	}
+	openedInfo, err := opened.Stat(".")
+	if err != nil {
+		_ = opened.Close()
+		return nil, fmt.Errorf("inspect attestations directory: %w", err)
+	}
+	if !os.SameFile(info, openedInfo) {
+		_ = opened.Close()
+		return nil, fmt.Errorf("attestations directory %s changed before it was opened", name)
+	}
+	return opened, nil
 }
 
 // retireAttestations removes the statements of one image that this build did not write.
-// The directory holds that image's files alone, and only a name its build could have
-// produced is removed, so a file a scan or a person left there keeps its own name.
-func retireAttestations(root *os.Root, dir string, written map[string]bool) error {
-	entries, err := fs.ReadDir(root.FS(), dir)
+// The root is the image's own directory, opened once, so a name replaced after the open
+// cannot redirect a removal. The directory holds that image's files alone, and only a
+// name its build could have produced is removed, so a file a scan or a person left there
+// keeps its own name.
+func retireAttestations(root *os.Root, written map[string]bool) error {
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return fmt.Errorf("read attestations directory: %w", err)
 	}
@@ -290,7 +307,7 @@ func retireAttestations(root *os.Root, dir string, written map[string]bool) erro
 		if written[name] || entry.IsDir() || !couldHaveWritten(name) {
 			continue
 		}
-		if err := root.Remove(filepath.Join(dir, name)); err != nil {
+		if err := root.Remove(name); err != nil {
 			return fmt.Errorf("remove retired attestation %s: %w", name, err)
 		}
 	}
