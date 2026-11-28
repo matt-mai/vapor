@@ -283,7 +283,10 @@ rather than the check:
 
 - An image that already runs a script inside the container asserts dpkg and apt there.
   `apps/build.sh` lists a package from dpkg's database and runs `apt-get check`, so an
-  unreadable database or an unusable keyring fails during the run.
+  unreadable database or an unusable keyring fails during the run. It also counts the
+  certificates in the trust bundle after installing a package, because apt reports
+  success when a tool a post-install script calls is missing: the script that rebuilds
+  the bundle then appends a second copy of every root instead of replacing it.
 - A runtime image names a command, which replaces the entrypoint. That is how the
   packaged interpreter is exercised rather than the application: one run imports
   `json`, `http.server` and `ssl`, and `runtime-packages` additionally runs

@@ -30,6 +30,14 @@ contents:
       slice: bins
     - package: ca-certificates
       slice: data-with-certs
+    # apt runs the post-install script of a package it installs, and
+    # ca-certificates' one filters the config list with grep and egrep before
+    # update-ca-certificates rebuilds the bundle. A grep it cannot find leaves every
+    # config entry in place, so the rebuild appends a second copy of every root to the
+    # bundle already in the image instead of replacing it. The deprecated slice
+    # carries egrep and needs the bins slice, so one entry supplies both.
+    - package: grep
+      slice: deprecated
     - package: bash
       slice: bins
     - package: dash

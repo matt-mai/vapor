@@ -42,6 +42,25 @@ esac
 apt-get install -y -qq curl
 echo "== curl: $(curl --version | head -1)"
 
+# Installing curl installs ca-certificates, whose post-install script rebuilds the
+# bundle. apt reports success even when a tool that script calls is absent, and the
+# failure mode is silent: the rebuild appends the whole list to the bundle already in
+# the image. So the certificates are counted rather than the script's exit status read.
+echo "== trust bundle"
+/usr/bin/python3 - <<'PY'
+import re, ssl
+bundle = open("/etc/ssl/certs/ca-certificates.crt").read()
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", bundle, re.S)
+roots = ssl.create_default_context().get_ca_certs()
+if not blocks:
+    raise SystemExit("the bundle holds no certificate at all")
+if len(blocks) != len(set(blocks)):
+    raise SystemExit(f"the bundle repeats certificates: {len(blocks)} blocks, {len(set(blocks))} distinct")
+if len(roots) != len(blocks):
+    raise SystemExit(f"the bundle holds {len(blocks)} certificates and the interpreter trusts {len(roots)}")
+print(f"== trusted: {len(roots)} certificates, each once")
+PY
+
 echo "== unit tests"
 /tmp/venv/bin/python -m unittest discover -s /app -t /app -v
 

@@ -184,6 +184,8 @@ build rather than a probe:
 
 - installs a Python dependency with pip into a virtual environment,
 - installs `curl` with `apt-get` from the image's own configured archive,
+- counts the certificates in the trust bundle, which the post-install script of
+  `ca-certificates` rebuilds during that install,
 - runs the app's test suite,
 - starts the server and requests a page with the freshly installed `curl`,
 - lists a package from dpkg's database and runs `apt-get check` over the source
