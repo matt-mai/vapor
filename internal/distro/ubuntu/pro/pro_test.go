@@ -209,6 +209,28 @@ func TestLoadCredentialsSkipsSymlinkedEntry(t *testing.T) {
 	}
 }
 
+func TestLoadCredentialsFailsClosedOnUnreadableCandidate(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files regardless of permission bits")
+	}
+	archive := "https://esm.example.com/apps/ubuntu/"
+	dir := t.TempDir()
+	// The unreadable candidate sorts first: it must fail the load, not be
+	// skipped in favor of the matching entry behind it.
+	writeAuthFile(t, dir, "00-locked.conf", "machine https://other.example.com login other password other-secret\n")
+	if err := os.Chmod(filepath.Join(dir, "00-locked.conf"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	writeAuthFile(t, dir, "auth.conf", "machine "+archive+" login token password pro-secret\n")
+	credentials, err := LoadCredentials(archive, dir)
+	if err == nil || errors.Is(err, ErrCredentialsNotFound) {
+		t.Fatalf("unreadable candidate was skipped: credentials=%v err=%v", credentials, err)
+	}
+	if !credentials.Empty() {
+		t.Fatalf("unreadable candidate let a later entry supply credentials: %v", credentials)
+	}
+}
+
 func TestLoadCredentialsSkipsFIFOWithoutBlocking(t *testing.T) {
 	archive := "https://esm.example.com/apps/ubuntu/"
 	dir := t.TempDir()

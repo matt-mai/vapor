@@ -137,21 +137,38 @@ func credentialsFromFile(root *os.Root, name string, query credentialsQuery, bud
 	// swapped in after the listing fails here instead of being followed.
 	// O_NONBLOCK keeps the open from blocking on a FIFO or device entry;
 	// it has no effect on the regular files the validation below requires.
+	// Any other open failure (permissions, a vanished entry, resource
+	// exhaustion) is a read error, not a nonmatch: skipping an unreadable
+	// candidate could report "credentials not found" or let a later
+	// candidate supply credentials for an archive it does not match.
 	//nolint:gosec // name is a directory entry name from ReadDir, not caller text.
 	file, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return Credentials{}, false, nil
+		// A symlink is refused, not followed: it is a nonmatch. Root
+		// reports an escaping link as a synthetic "path escapes" error
+		// rather than ELOOP, so classify with Lstat as well.
+		if errors.Is(err, unix.ELOOP) {
+			return Credentials{}, false, nil
+		}
+		if info, lerr := root.Lstat(name); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+			return Credentials{}, false, nil
+		}
+		return Credentials{}, false, errors.New("cannot read pro credentials file")
 	}
 	defer func() { _ = file.Close() }()
 	// Validate the opened descriptor, not the listed entry: only the file
-	// behind this handle is read.
+	// behind this handle is read. A non-regular entry is a nonmatch; a
+	// failed stat leaves the file type unknown and fails closed.
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil {
+		return Credentials{}, false, errors.New("cannot read pro credentials file")
+	}
+	if !info.Mode().IsRegular() {
 		return Credentials{}, false, nil
 	}
 	// The descriptor is a regular file; blocking reads are fine now.
 	if err = unix.SetNonblock(int(file.Fd()), false); err != nil {
-		return Credentials{}, false, nil
+		return Credentials{}, false, errors.New("cannot read pro credentials file")
 	}
 	// Charge the budget for bytes actually consumed, not the stat size: a
 	// sparse or truncated file must not exhaust the budget it never read.

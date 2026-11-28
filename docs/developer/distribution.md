@@ -483,7 +483,9 @@ the limits on the search say nothing about the size of what it searches.
 is written to fail closed.
 
 `LoadCredentials` reads `.conf` files in lexical order, skips dotfiles, directories
-and symlinks, and bounds the total at 1 MiB. `LoadDefaultCredentials` uses
+and symlinks, and bounds the total at 1 MiB. A candidate that cannot be opened or
+read is an error, not a skipped entry: an unreadable file must not surface as
+"credentials not found" or let a later candidate supply credentials. `LoadDefaultCredentials` uses
 `VAPOR_AUTH_DIR` when set, otherwise `/etc/apt/auth.conf.d`. `VAPOR_PRO_USERNAME` and
 `VAPOR_PRO_PASSWORD` are also accepted; a password without a username is an error.
 
