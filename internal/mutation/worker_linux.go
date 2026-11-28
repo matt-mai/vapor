@@ -106,17 +106,38 @@ func bootstrapMemory() (int64, error) {
 // address-space bound near the intended heap size makes the runtime fail to start
 // at all. RLIMIT_DATA bounds the heap the script can actually reach.
 //
-// The CPU bound sets a hard limit one second above the soft one. At the soft limit
-// the kernel sends SIGXCPU, which watchCPULimit turns into workerCPUExitCode; the
-// extra second is the window for that handler to exit on its own. With no window the
-// kernel's SIGKILL wins and the parent sees an unattributable signal instead of the
-// CPU bound the worker reported.
+// The CPU bound sets a hard limit one second above the soft one when it can. At
+// the soft limit the kernel sends SIGXCPU, which watchCPULimit turns into
+// workerCPUExitCode; the extra second is the window for that handler to exit on
+// its own. With no window the kernel's SIGKILL wins and the parent sees an
+// unattributable signal instead of the CPU bound the worker reported.
 func applyWorkerLimits(limits *SandboxLimits) error {
-	cpu := seconds(limits.MaxCPUTime)
-	if err := syscall.Setrlimit(syscall.RLIMIT_CPU, &syscall.Rlimit{Cur: cpu, Max: cpu + 1}); err != nil {
-		return errors.New("worker could not set its CPU limit")
+	if err := setCPULimit(seconds(limits.MaxCPUTime)); err != nil {
+		return err
 	}
 	return setDataLimit(limits.MaxMemoryBytes)
+}
+
+// setCPULimit applies the CPU bound. The hard limit sits one second above the
+// soft one so watchCPULimit has a window to exit before the kernel's SIGKILL,
+// but an unprivileged process cannot raise a hard limit it inherited, so the
+// window is capped at the inherited hard limit: a parent that already imposed
+// exactly the requested bound must not make the setup fail.
+func setCPULimit(cpu uint64) error {
+	var inherited syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_CPU, &inherited); err != nil {
+		return errors.New("worker could not read its CPU limit")
+	}
+	// An infinite inherited hard limit is the maximum uint64, so the comparison
+	// leaves the headroom untouched in that case.
+	hard := min(inherited.Max, cpu+1)
+	if hard < cpu {
+		return errors.New("worker CPU bound exceeds the inherited hard limit")
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_CPU, &syscall.Rlimit{Cur: cpu, Max: hard}); err != nil {
+		return errors.New("worker could not set its CPU limit")
+	}
+	return nil
 }
 
 // setDataLimit applies the heap bound. It is called twice: once before decoding and
