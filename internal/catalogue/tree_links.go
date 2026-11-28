@@ -84,6 +84,12 @@ func (r *linkResolver) walkPart(stack []string, part string, rest []string, link
 		return stack[:len(stack)-1], nil
 	}
 	candidate := joinComponents(append(append([]string(nil), stack...), part))
+	// Capping the joined length keeps every memoized resolved stack and every
+	// per-step copy below MaxTreePathSize, so expansion memory stays
+	// proportional to the input tree instead of growing with the step count.
+	if len(candidate) > MaxTreePathSize {
+		return nil, fmt.Errorf("catalogue symlink %q expands past the maximum path size", link)
+	}
 	entry, exists := r.entries[candidate]
 	if exists && entry.Kind == KindSymlink {
 		return r.resolve(candidate)
