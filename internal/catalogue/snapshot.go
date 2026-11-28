@@ -10,7 +10,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -23,9 +25,13 @@ import (
 // maximum-size file content plus one maximum-length path and header per entry.
 const MaxArchiveDecompressedSize int64 = MaxTreeContentSize + MaxTreeEntries*(MaxTreePathSize+512)
 
-// MaxArchiveHeaders bounds every header processed from an archive, including
-// headers that do not become tree entries.
+// MaxArchiveHeaders bounds every header block processed from an archive,
+// including PAX and GNU metadata headers that do not become tree entries.
 const MaxArchiveHeaders = MaxTreeEntries + 1
+
+// directoryChunkSize bounds how many directory entries one read returns, so
+// the entry limit can stop the walk while only a chunk is past it.
+const directoryChunkSize = 64
 
 // BlobStore publishes verified content-addressed bytes.
 type BlobStore interface {
@@ -93,22 +99,79 @@ func snapshotArchiveWithHeaderLimit(data []byte, store BlobStore, maxHeaders int
 }
 
 func readDirectoryEntries(root *os.Root, store BlobStore) ([]Entry, error) {
-	entries := make([]Entry, 0, 64)
-	budget := MaxTreeContentSize
-	walkErr := fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return fmt.Errorf("read catalogue entry %q", name)
-		}
-		if name == "." {
+	walk := &directoryWalk{
+		root:       root,
+		store:      store,
+		maxEntries: MaxTreeEntries,
+		chunkSize:  directoryChunkSize,
+		entries:    make([]Entry, 0, directoryChunkSize),
+		budget:     MaxTreeContentSize,
+	}
+	if err := walk.run("."); err != nil {
+		return nil, err
+	}
+	return walk.entries, nil
+}
+
+// directoryWalk enumerates a catalogue directory in bounded chunks. fs.WalkDir
+// reads and sorts a whole directory before the first callback, so its entry
+// limit could only fire after the full enumeration; reading chunk by chunk
+// lets the limit stop the walk while at most one chunk is past it.
+type directoryWalk struct {
+	root       *os.Root
+	store      BlobStore
+	maxEntries int
+	chunkSize  int
+	entries    []Entry
+	budget     int64
+}
+
+func (w *directoryWalk) run(dir string) error {
+	file, err := w.root.Open(dir)
+	if err != nil {
+		return fmt.Errorf("read catalogue entry %q", dir)
+	}
+	defer func() { _ = file.Close() }()
+	for {
+		chunk, err := file.ReadDir(w.chunkSize)
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		entry, err := snapshotDirectoryEntry(root, name, &budget, store)
 		if err != nil {
+			return fmt.Errorf("read catalogue entry %q", dir)
+		}
+		if err := w.runChunk(dir, chunk); err != nil {
 			return err
 		}
-		return appendTreeEntry(&entries, &entry)
-	})
-	return entries, walkErr
+	}
+}
+
+func (w *directoryWalk) runChunk(dir string, chunk []fs.DirEntry) error {
+	if len(chunk) > 0 && len(w.entries) >= w.maxEntries {
+		return fmt.Errorf("catalogue tree has more than %d entries", w.maxEntries)
+	}
+	slices.SortFunc(chunk, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	for _, item := range chunk {
+		if err := w.runEntry(dir, item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *directoryWalk) runEntry(dir string, item fs.DirEntry) error {
+	name := path.Join(dir, item.Name())
+	entry, err := snapshotDirectoryEntry(w.root, name, &w.budget, w.store)
+	if err != nil {
+		return err
+	}
+	if err := appendTreeEntry(&w.entries, &entry, w.maxEntries); err != nil {
+		return err
+	}
+	if item.IsDir() {
+		return w.run(name)
+	}
+	return nil
 }
 
 func snapshotDirectoryEntry(root *os.Root, name string, budget *int64, store BlobStore) (Entry, error) {
@@ -149,10 +212,9 @@ func snapshotDirectoryFile(root *os.Root, name string, size int64, budget *int64
 func readArchiveEntries(reader *archiveBudgetReader, store BlobStore, maxHeaders int) ([]Entry, error) {
 	entries := make([]Entry, 0, 64)
 	budget := MaxTreeContentSize
-	archive := tar.NewReader(reader)
-	headers := 0
+	archive := tar.NewReader(&headerCountingReader{reader: reader, maxHeaders: maxHeaders})
 	for {
-		entry, skip, done, err := nextArchiveEntry(archive, &headers, &budget, store, maxHeaders)
+		entry, skip, done, err := nextArchiveEntry(archive, &budget, store)
 		if err != nil {
 			return nil, err
 		}
@@ -162,25 +224,22 @@ func readArchiveEntries(reader *archiveBudgetReader, store BlobStore, maxHeaders
 		if skip {
 			continue
 		}
-		if err := appendTreeEntry(&entries, &entry); err != nil {
+		if err := appendTreeEntry(&entries, &entry, MaxTreeEntries); err != nil {
 			return nil, err
 		}
 	}
 }
 
-func nextArchiveEntry(archive *tar.Reader, headers *int, budget *int64, store BlobStore,
-	maxHeaders int,
-) (Entry, bool, bool, error) {
+func nextArchiveEntry(archive *tar.Reader, budget *int64, store BlobStore) (Entry, bool, bool, error) {
 	header, err := archive.Next()
 	if errors.Is(err, io.EOF) {
 		return Entry{}, false, true, nil
 	}
+	if errors.Is(err, errTooManyArchiveHeaders) {
+		return Entry{}, false, false, err
+	}
 	if err != nil {
 		return Entry{}, false, false, errors.New("catalogue archive is not a valid tar archive")
-	}
-	*headers++
-	if *headers > maxHeaders {
-		return Entry{}, false, false, fmt.Errorf("catalogue archive has more than %d headers", maxHeaders)
 	}
 	entry, skip, err := snapshotArchiveEntry(archive, header, budget, store)
 	return entry, skip, false, err
@@ -252,6 +311,135 @@ func (r *archiveBudgetReader) finish() error {
 	return nil
 }
 
+// errTooManyArchiveHeaders is wrapped with the limit in use when an archive
+// exceeds its header bound.
+var errTooManyArchiveHeaders = errors.New("too many archive headers")
+
+const tarBlockSize = 512
+
+// headerCountingReader sits between the budget reader and the tar.Reader and
+// counts every 512-byte header block the tar.Reader processes. tar.Reader
+// consumes PAX and GNU long-name metadata headers internally and merges them
+// into the following entry, so counting only returned entries would miss
+// them; walking the blocks counts each metadata header as it is read. The
+// size field of each header says how many data blocks follow, which keeps the
+// block walk in step with the tar.Reader.
+type headerCountingReader struct {
+	reader     io.Reader
+	maxHeaders int
+	headers    int
+	// dataBlocksLeft counts 512-byte data blocks still to pass through before
+	// the next header block.
+	dataBlocksLeft int64
+	// endSeen marks the first all-zero end-of-archive block; nothing after it
+	// is processed as a header.
+	endSeen  bool
+	block    [tarBlockSize]byte
+	blockLen int
+	blockOff int
+	// pendingErr is delivered once the partial block in flight is served.
+	pendingErr error
+}
+
+func (r *headerCountingReader) Read(p []byte) (int, error) {
+	for r.blockOff >= r.blockLen {
+		if r.pendingErr != nil {
+			err := r.pendingErr
+			r.pendingErr = nil
+			return 0, err
+		}
+		n, err := io.ReadFull(r.reader, r.block[:])
+		if n == 0 {
+			return 0, err
+		}
+		r.blockLen, r.blockOff = n, 0
+		if err == nil {
+			if classifyErr := r.classifyBlock(); classifyErr != nil {
+				r.blockLen, r.blockOff = 0, 0
+				return 0, classifyErr
+			}
+		} else {
+			r.pendingErr = err
+		}
+	}
+	n := copy(p, r.block[r.blockOff:r.blockLen])
+	r.blockOff += n
+	return n, nil
+}
+
+// classifyBlock runs when a full block was read: either it is entry data the
+// tar.Reader is consuming, or the next header it will process.
+func (r *headerCountingReader) classifyBlock() error {
+	if r.dataBlocksLeft > 0 {
+		r.dataBlocksLeft--
+		return nil
+	}
+	if r.endSeen || isZeroBlock(r.block[:]) {
+		r.endSeen = true
+		return nil
+	}
+	r.headers++
+	if r.headers > r.maxHeaders {
+		return fmt.Errorf("catalogue archive has more than %d headers: %w", r.maxHeaders, errTooManyArchiveHeaders)
+	}
+	r.dataBlocksLeft = (tarEntrySize(r.block[124:136]) + tarBlockSize - 1) / tarBlockSize
+	return nil
+}
+
+func isZeroBlock(block []byte) bool {
+	for _, b := range block {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// tarEntrySize parses the size field of a header block, accepting both the
+// octal and the base-256 encoding archive/tar allows.
+func tarEntrySize(field []byte) int64 {
+	if len(field) == 0 {
+		return 0
+	}
+	if field[0]&0x80 != 0 {
+		return base256Size(field)
+	}
+	return octalSize(field)
+}
+
+// base256Size decodes the binary size encoding whose top bit marks the field.
+// A value too large to represent reads as huge so the decompressed-byte cap,
+// not this count, rejects it.
+func base256Size(field []byte) int64 {
+	size := int64(field[0] & 0x7f)
+	for _, b := range field[1:] {
+		size = size<<8 | int64(b)
+		if size < 0 {
+			return 1 << 40
+		}
+	}
+	return size
+}
+
+// octalSize decodes the NUL- or space-padded octal size field. A malformed
+// digit reads as huge for the same reason as base256Size.
+func octalSize(field []byte) int64 {
+	var size int64
+	for _, b := range field {
+		if b == 0 || b == ' ' {
+			continue
+		}
+		if b < '0' || b > '7' {
+			return 1 << 40
+		}
+		size = size*8 + int64(b-'0')
+		if size < 0 {
+			return 1 << 40
+		}
+	}
+	return size
+}
+
 func archiveReader(data []byte) (io.Reader, io.Closer, error) {
 	if len(data) < 2 || data[0] != 0x1f || data[1] != 0x8b {
 		return bytes.NewReader(data), nil, nil
@@ -276,9 +464,9 @@ func archiveEntryName(name string, directory bool) (string, bool) {
 	return name, false
 }
 
-func appendTreeEntry(entries *[]Entry, entry *Entry) error {
-	if len(*entries) >= MaxTreeEntries {
-		return fmt.Errorf("catalogue tree has more than %d entries", MaxTreeEntries)
+func appendTreeEntry(entries *[]Entry, entry *Entry, maxEntries int) error {
+	if len(*entries) >= maxEntries {
+		return fmt.Errorf("catalogue tree has more than %d entries", maxEntries)
 	}
 	*entries = append(*entries, *entry)
 	return nil

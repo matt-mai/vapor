@@ -124,6 +124,12 @@ every loop over it has a ceiling:
 These are not memory-safety proofs. They are the difference between failing with a
 message and dying with an allocation.
 
+The ceilings fire while the input is still being read, not after it has been fully
+enumerated or parsed. A directory is walked in small chunks, so the entry limit stops
+the walk before the rest of a huge directory is read. Archive headers are counted at
+the tar block level, including the PAX and GNU metadata headers that the tar parser
+consumes internally without returning them as entries.
+
 ## chisel.yaml
 
 The root file must declare `format: v3`. Everything else about it is narrow on
