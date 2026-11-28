@@ -4,6 +4,7 @@
 package conformance_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -16,8 +17,10 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -557,6 +560,16 @@ func TestCollectTestFilesSkipsBuildConstrainedFiles(t *testing.T) {
 // that is compiled with a non-default tag.
 const taggedRunEnv = "VAPOR_CONFORMANCE_TAGGED_RUN"
 
+// taggedRaceEnv tells the inner run that the outer run compiled it with -race, so
+// the expected file set comes from the invoking command line rather than from the
+// discovery code under test.
+const taggedRaceEnv = "VAPOR_CONFORMANCE_TAGGED_RACE"
+
+// taggedRunDeadline bounds the nested go test rerun independently of the outer
+// test's own deadline, so a hung rerun fails here instead of at the go test
+// timeout.
+const taggedRunDeadline = 5 * time.Minute
+
 // taggedRunTag is the non-default build tag the regression run compiles with.
 const taggedRunTag = "vaporconformance"
 
@@ -572,13 +585,20 @@ func TestCollectTestFilesFollowsInvokingBuildTags(t *testing.T) {
 			t.Skip("go tool not in PATH; run via go test to exercise the tagged rerun")
 		}
 		args := []string{"test", "-run", "^" + t.Name() + "$", "-tags=" + taggedRunTag}
+		env := append(os.Environ(), taggedRunEnv+"=1")
 		if raceBuildable(t) {
 			args = append(args, "-race")
+			env = append(env, taggedRaceEnv+"=1")
 		}
-		cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
-		cmd.Env = append(os.Environ(), taggedRunEnv+"=1")
+		ctx, cancel := context.WithTimeout(t.Context(), taggedRunDeadline)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
+		cmd.Env = env
 		out, err := cmd.CombinedOutput()
 		if err != nil {
+			if ctx.Err() == context.DeadlineExceeded {
+				t.Fatalf("tagged rerun exceeded its %s deadline:\n%s", taggedRunDeadline, out)
+			}
 			t.Fatalf("tagged rerun failed: %v\n%s", err, out)
 		}
 		return
@@ -598,16 +618,21 @@ func TestCollectTestFilesFollowsInvokingBuildTags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The race-gated file is compiled only when the rerun itself was built with
-	// -race, which needs cgo; a CGO-disabled rerun discovers the other two only.
-	want := 2
-	for _, tag := range discoveryContext().BuildTags {
-		if tag == "race" {
-			want = 3
-		}
+	// The expected file set is fixed by how the outer run invoked this rerun, not
+	// derived from discoveryContext: the plain and tag-gated files always, the
+	// race-gated one only when the rerun was built with -race.
+	want := []string{"plain_test.go", "tagged_test.go"}
+	if os.Getenv(taggedRaceEnv) == "1" {
+		want = append(want, "race_test.go")
 	}
-	if len(got) != want {
-		t.Fatalf("files = %v, want %d: the plain and tag-gated ones, plus the race-gated one under -race", got, want)
+	names := make([]string, len(got))
+	for i, file := range got {
+		names[i] = filepath.Base(file)
+	}
+	slices.Sort(names)
+	slices.Sort(want)
+	if !slices.Equal(names, want) {
+		t.Fatalf("files = %v, want exactly %v", names, want)
 	}
 }
 
