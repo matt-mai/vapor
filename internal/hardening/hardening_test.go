@@ -668,6 +668,62 @@ func TestApply_KeepsEveryLinkOnARetainedAliasChain(t *testing.T) {
 	}
 }
 
+// A package documentation directory can be an alias to a shared directory
+// outside /usr/share/doc. The copyright notice is physically stored at the
+// backing path, so the alias is the only package path to a readable notice and
+// must be kept even though the backing path is not under the documentation
+// prefix.
+func TestApply_KeepsADocumentationAliasToASharedDirectoryOutsideDoc(t *testing.T) {
+	tree := mergedTree(t)
+	if err := tree.Dir("/opt/shared/app", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	addFile(t, tree, "/opt/shared/app/copyright", 0o644, packageOrigin)
+	if err := tree.Symlink("/usr/share/doc/app", "/opt/shared/app", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Dir("/usr/share/doc/other", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	addFile(t, tree, "/usr/share/doc/other/README", 0o644, packageOrigin)
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, p := range []string{"/usr/share/doc/app", "/opt/shared/app", "/opt/shared/app/copyright"} {
+		if !exists(tree, p) {
+			t.Fatalf("%s was removed, so the notice is no longer reachable", p)
+		}
+	}
+	if exists(tree, "/usr/share/doc/other") {
+		t.Fatal("a package without a notice was kept")
+	}
+}
+
+// The shared directory outside the documentation prefix may itself be reached
+// through a link chain: resolution follows the whole chain, so the final backing
+// directory holding the notice is the one indexed, and every hop is kept.
+func TestApply_KeepsADocumentationAliasChainToASharedDirectoryOutsideDoc(t *testing.T) {
+	tree := mergedTree(t)
+	if err := tree.Dir("/opt/shared/app", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	addFile(t, tree, "/opt/shared/app/copyright", 0o644, packageOrigin)
+	if err := tree.Symlink("/opt/link", "/opt/shared/app", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/app", "/opt/link", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, p := range []string{"/usr/share/doc/app", "/opt/link", "/opt/shared/app", "/opt/shared/app/copyright"} {
+		if !exists(tree, p) {
+			t.Fatalf("%s was removed, so the notice is no longer reachable", p)
+		}
+	}
+}
+
 // Notice retention may not silently override another strip pass: a link that both
 // keeps a notice reachable and is removed by strip-shells is a conflict, reported
 // loudly with the tree left unchanged.

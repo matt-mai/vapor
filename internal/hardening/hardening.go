@@ -132,7 +132,10 @@ func collect(tree *vfs.Tree, hardening policy.Hardening) (map[string]string, err
 // well, even though it looks like any other documentation directory.
 func protectNoticeTargets(tree *vfs.Tree, candidates map[string]string) error {
 	entries := tree.Entries()
-	notices := noticeDirectories(entries)
+	notices, err := noticeDirectories(tree, entries)
+	if err != nil {
+		return err
+	}
 	for _, entry := range entries {
 		if entry.Kind != vfs.Symlink || !isCopyright(entry.Path) {
 			continue
@@ -202,17 +205,39 @@ func holdsNotice(tree *vfs.Tree, notices map[string]bool, link string) (bool, er
 
 // noticeDirectories indexes every directory holding a copyright notice at or
 // below it, so a resolved link target is checked without walking the entries.
-func noticeDirectories(entries []vfs.Entry) map[string]bool {
+// A package documentation directory can be an alias to a shared directory
+// elsewhere in the image; the notice is then readable through the alias while
+// its physical entry sits outside the documentation prefix, so the resolved
+// target of a documentation link is indexed when it holds a copyright child.
+func noticeDirectories(tree *vfs.Tree, entries []vfs.Entry) (map[string]bool, error) {
 	dirs := make(map[string]bool)
 	for _, entry := range entries {
-		if !isCopyright(entry.Path) {
-			continue
-		}
-		for dir := path.Dir(entry.Path); dir != "/"; dir = path.Dir(dir) {
-			dirs[dir] = true
+		if isCopyright(entry.Path) {
+			indexNoticeDirs(dirs, entry.Path)
 		}
 	}
-	return dirs
+	for _, entry := range entries {
+		if entry.Kind != vfs.Symlink || isCopyright(entry.Path) || !underDocumentation(entry.Path) {
+			continue
+		}
+		resolved, err := tree.Resolve(entry.Path)
+		if err != nil {
+			return nil, fmt.Errorf("hardening.%s: %s: %w", stripDocs, entry.Path, err)
+		}
+		backing := path.Join(resolved, "copyright")
+		if _, ok := tree.Lookup(backing); ok {
+			indexNoticeDirs(dirs, backing)
+		}
+	}
+	return dirs, nil
+}
+
+// indexNoticeDirs marks every directory at or above a notice file as holding
+// one, so a resolved link target is checked without walking the entries.
+func indexNoticeDirs(dirs map[string]bool, notice string) {
+	for dir := path.Dir(notice); dir != "/"; dir = path.Dir(dir) {
+		dirs[dir] = true
+	}
 }
 
 func protectChain(tree *vfs.Tree, candidates map[string]string, link, target string) error {
