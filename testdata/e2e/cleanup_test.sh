@@ -29,8 +29,12 @@ touch "$tmp/go.mod" "$tmp/go.sum"
 cp -r "$here/." "$tmp/testdata/e2e/"
 rm -rf "$tmp/testdata/e2e/.work"
 export ENGINE_LOG="$tmp/engine.log" EXPORT_TAR="$tmp/root.tar"
-mkdir -p "$tmp/root/app"
-tar -cf "$EXPORT_TAR" -C "$tmp/root" ./app
+mkdir -p "$tmp/root/app" "$tmp/root/etc/ssl/certs"
+# runtime-slices' mutation checks require a real-looking bundle in the exported
+# root and the mozilla directory gone.
+printf -- '-----BEGIN CERTIFICATE-----\nmock\n-----END CERTIFICATE-----\n' \
+    > "$tmp/root/etc/ssl/certs/ca-certificates.crt"
+tar -cf "$EXPORT_TAR" -C "$tmp/root" ./app ./etc
 
 # The build is not under test, so `go build -o PATH` writes a stub vaporize that answers
 # the subcommands the runner calls. Like the real command, it refuses a key it cannot
@@ -145,7 +149,8 @@ case "$1" in
     *) exit 1 ;;
 esac
 SH
-# The CA bundle download succeeds; the server itself never answers.
+# The CA bundle download succeeds; the server itself never answers unless HEALTHY
+# makes the mock answer, which is what reaches the healthy-server cleanup branch.
 cat > "$tmp/bin/curl" <<'SH'
 #!/bin/bash
 case " $* " in
@@ -157,6 +162,13 @@ case " $* " in
         exit 0
         ;;
 esac
+if [ "${HEALTHY:-0}" = 1 ]; then
+    case " $* " in
+        */health*) echo ok ;;
+        *) echo 'hello from vapor' ;;
+    esac
+    exit 0
+fi
 exit 22
 SH
 printf '#!/bin/bash\necho 1\n' > "$tmp/bin/seq"
@@ -373,6 +385,45 @@ if [ -z "$kept" ]; then
 fi
 grep -Fq 'foreground-container' "$kept"/run-1 || {
     echo 'the id of the container that could not be removed was lost' >&2
+    exit 1
+}
+rm -rf "$tmp/testdata/e2e/.work"
+
+# A healthy server answers, so the run reaches the healthy-server branch: its
+# container goes even under E2E_KEEP_CONTAINERS, which only keeps the containers
+# of a failed run for inspection. runtime-slices serves and is not reloaded from
+# its tarball, so with the mock answering the run passes end to end.
+: > "$ENGINE_LOG"
+status=0
+env HEALTHY=1 E2E_KEEP_CONTAINERS=1 bash "$tmp/testdata/e2e/run.sh" runtime-slices \
+    > "$tmp/output" 2>&1 || status=$?
+if [ "$status" != 0 ]; then
+    echo 'a healthy run that kept its failed containers failed anyway' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fxq 'rm -f serving-container' "$ENGINE_LOG" || {
+    echo 'the healthy server container was not removed although the run keeps failed ones' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}
+rm -rf "$tmp/testdata/e2e/.work"
+
+# The same healthy branch with a removal the engine refuses: the failure is
+# surfaced and the run cannot pass under E2E_KEEP_CONTAINERS with the server
+# container still in the engine.
+: > "$ENGINE_LOG"
+status=0
+env HEALTHY=1 RM_FAILS=1 E2E_KEEP_CONTAINERS=1 bash "$tmp/testdata/e2e/run.sh" runtime-slices \
+    > "$tmp/output" 2>&1 || status=$?
+if [ "$status" = 0 ]; then
+    echo 'a healthy run whose server container could not be removed still exited zero' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fq 'could not remove container serving-container' "$tmp/output" || {
+    echo 'the failed removal of the healthy server was not reported' >&2
+    cat "$tmp/output" >&2
     exit 1
 }
 rm -rf "$tmp/testdata/e2e/.work"

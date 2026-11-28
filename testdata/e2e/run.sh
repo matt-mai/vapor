@@ -601,10 +601,12 @@ check_image() {
                 *"hello from vapor"*)
                     echo "response: $page"
                     # A run that got this far has nothing to inspect, so the container
-                    # goes even when the run keeps failed ones. A failed removal is
-                    # reported by stop_container, its id file kept, and the run failed
-                    # by cleanup if the container is still there at exit.
-                    stop_container "$cidfile" || true
+                    # goes even when the run keeps failed ones. A removal that fails
+                    # here is reported by stop_container and fails the run at once:
+                    # under E2E_KEEP_CONTAINERS the exit handler leaves containers in
+                    # place on purpose, so it must not pass with this one still tracked.
+                    stop_container "$cidfile" ||
+                        fail "$name: could not remove the healthy server container"
                     ;;
                 *) fail "$name: unexpected response: $page" ;;
             esac
