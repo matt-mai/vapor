@@ -426,6 +426,33 @@ func TestFetchRemoteCommitAbortsOnStorageBound(t *testing.T) {
 	}
 }
 
+// A fetch that finishes above the bound without the watcher ever sampling must
+// still be rejected: the storage bound is enforced by a final measurement, not
+// only by the polling watch.
+func TestFetchRemoteCommitRejectsRepositoryAboveTheBoundAfterCompletion(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	runner := funcGit(func(_ context.Context, _ int64, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		switch {
+		case strings.Contains(command, " fetch "):
+			// The fetch completes immediately, long before the first poll.
+			pack := filepath.Join(args[1], "objects", "pack")
+			if err := os.MkdirAll(pack, 0o755); err != nil {
+				return nil, err
+			}
+			return nil, os.WriteFile(filepath.Join(pack, "big.pack"), make([]byte, 4096), 0o644)
+		case strings.Contains(command, " rev-parse "):
+			return []byte(commit + "\n"), nil
+		}
+		return nil, nil
+	})
+	limits := remoteLimits{timeout: 10 * time.Second, storage: 1 << 10, poll: time.Hour}
+	_, err := fetchRemoteArchiveWithLimits(context.Background(), runner, "https://example.com/catalogue", commit, limits)
+	if err == nil || err.Error() != "catalogue fetch exceeded the temporary storage limit" {
+		t.Fatalf("error = %v, want the storage bound", err)
+	}
+}
+
 func TestFetchRemoteCommitAcceptsRepositoryAtTheBound(t *testing.T) {
 	commit := strings.Repeat("a", 40)
 	runner := funcGit(func(_ context.Context, _ int64, args ...string) ([]byte, error) {

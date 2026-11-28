@@ -40,8 +40,8 @@ const (
 	// hold a lock until the process is interrupted.
 	remoteFetchTimeout = 10 * time.Minute
 	// remoteStoragePollInterval is how often the temporary repository is measured.
-	// The storage bound is soft by at most one interval, because bytes already
-	// written cannot be taken back.
+	// The watch only samples while the fetch runs; a final measurement after the
+	// fetch enforces the bound on the finished repository.
 	remoteStoragePollInterval = 250 * time.Millisecond
 )
 
@@ -269,7 +269,13 @@ func fetchRemoteCommit(ctx context.Context, git GitRunner, dir, url, commit stri
 	watch := startStorageWatch(dir, limits.storage, limits.poll, cancel)
 	_, err := git.Run(fetchCtx, maxGitResponseSize, "-C", dir, "fetch", "--quiet", "--depth=1", "--no-tags", url,
 		commit)
-	if watch.stopAndReport() {
+	full := watch.stopAndReport()
+	if !full && repositorySize(dir) > limits.storage {
+		// The watch only samples, so a fetch that outgrew the bound between
+		// polls is caught by measuring the finished repository.
+		full = true
+	}
+	if full {
 		return errors.New("catalogue fetch exceeded the temporary storage limit")
 	}
 	if err != nil {
