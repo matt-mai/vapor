@@ -641,6 +641,97 @@ func TestApply_RemovesADocumentationLinkToAFile(t *testing.T) {
 	}
 }
 
+// A retained directory alias keeps every link on its own chain, however deep, so
+// no hop between the alias and the notice is removed behind its back.
+func TestApply_KeepsEveryLinkOnARetainedAliasChain(t *testing.T) {
+	tree := mergedTree(t)
+	if err := tree.Dir("/usr/share/doc/upstream", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	addFile(t, tree, "/usr/share/doc/upstream/copyright", 0o644, packageOrigin)
+	for _, link := range []struct{ path, target string }{
+		{"/usr/share/doc/alias1", "upstream"},
+		{"/usr/share/doc/alias2", "alias1"},
+		{"/usr/share/doc/app", "alias2"},
+	} {
+		if err := tree.Symlink(link.path, link.target, vfs.Attrs{Origin: packageOrigin}); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, p := range []string{"/usr/share/doc/app", "/usr/share/doc/alias2", "/usr/share/doc/alias1", "/usr/share/doc/upstream/copyright"} {
+		if !exists(tree, p) {
+			t.Fatalf("%s was removed, so the notice is no longer reachable", p)
+		}
+	}
+}
+
+// Notice retention may not silently override another strip pass: a link that both
+// keeps a notice reachable and is removed by strip-shells is a conflict, reported
+// loudly with the tree left unchanged.
+func TestApply_NoticeRetentionConflictingWithAnotherStripPassFails(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(*testing.T, *vfs.Tree)
+		want  string
+	}{
+		{
+			name: "copyright link through a shell",
+			build: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.Dir("/usr/share/doc/app", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+					t.Fatalf("Dir: %v", err)
+				}
+				addFile(t, tree, "/usr/bin/dash", 0o755, packageOrigin)
+				if err := tree.Symlink("/usr/bin/sh", "dash", vfs.Attrs{Origin: packageOrigin}); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+				if err := tree.Symlink("/usr/share/doc/app/copyright", "/usr/bin/sh", vfs.Attrs{Origin: packageOrigin}); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+			},
+			want: "hardening.strip-docs: /usr/share/doc/app/copyright: /usr/bin/sh is on a copyright notice path but strip-shells removes it",
+		},
+		{
+			name: "directory alias through a shell",
+			build: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.Dir("/usr/share/doc/upstream", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+					t.Fatalf("Dir: %v", err)
+				}
+				addFile(t, tree, "/usr/share/doc/upstream/copyright", 0o644, packageOrigin)
+				if err := tree.Symlink("/usr/bin/ash", "/usr/share/doc/upstream", vfs.Attrs{Origin: packageOrigin}); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+				if err := tree.Symlink("/usr/share/doc/app", "/usr/bin/ash", vfs.Attrs{Origin: packageOrigin}); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+			},
+			want: "hardening.strip-docs: /usr/share/doc/app: /usr/bin/ash is on a copyright notice path but strip-shells removes it",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := mergedTree(t)
+			tc.build(t, tree)
+			before := tree.Entries()
+			err := hardening.Apply(tree, enabled())
+			if err == nil {
+				t.Fatal("expected a conflict")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want %q", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), "disable strip-shells") {
+				t.Fatalf("error lacks guidance: %q", err)
+			}
+			if after := tree.Entries(); len(after) != len(before) {
+				t.Fatalf("failed apply changed the tree: %d -> %d entries", len(before), len(after))
+			}
+		})
+	}
+}
+
 // A documentation link that leads nowhere protected is still removed, so the pass
 // keeps notices rather than every directory link in the image.
 func TestApply_RemovesADocumentationDirectoryLinkWithoutANotice(t *testing.T) {

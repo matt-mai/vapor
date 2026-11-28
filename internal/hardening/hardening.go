@@ -155,14 +155,28 @@ func protectDirectoryLinks(tree *vfs.Tree, entries []vfs.Entry, notices map[stri
 		if _, held := candidates[entry.Path]; !held {
 			continue
 		}
-		keeps, err := holdsNotice(tree, notices, entry.Path)
-		if err != nil {
+		if err := keepAlias(tree, candidates, notices, entry.Path, entry.Target); err != nil {
 			return err
 		}
-		if keeps {
-			delete(candidates, entry.Path)
-		}
 	}
+	return nil
+}
+
+// keepAlias retains a documentation link that resolves to a directory holding a
+// notice, together with every link on its own chain: an intermediate link that is
+// removed would leave the retained alias dangling.
+func keepAlias(tree *vfs.Tree, candidates map[string]string, notices map[string]bool, link, target string) error {
+	keeps, err := holdsNotice(tree, notices, link)
+	if err != nil {
+		return err
+	}
+	if !keeps {
+		return nil
+	}
+	if err := protectChain(tree, candidates, link, target); err != nil {
+		return err
+	}
+	delete(candidates, link)
 	return nil
 }
 
@@ -215,13 +229,28 @@ func protectChain(tree *vfs.Tree, candidates map[string]string, link, target str
 		if !exists {
 			return nil
 		}
-		delete(candidates, resolved)
+		if err := retain(candidates, resolved); err != nil {
+			return fmt.Errorf("hardening.%s: %s: %w", stripDocs, link, err)
+		}
 		if entry.Kind != vfs.Symlink {
 			return nil
 		}
 		link, target = resolved, entry.Target
 	}
 	return fmt.Errorf("hardening.%s: %s links to too many targets", stripDocs, link)
+}
+
+// retain keeps a path that a protected notice or directory alias needs, so the
+// deletion passes cannot cut the path to it. Only the documentation pass may be
+// overridden: a path another strip pass removes is a conflict, reported loudly
+// instead of silently kept.
+func retain(candidates map[string]string, p string) error {
+	pass, held := candidates[p]
+	if !held || pass == stripDocs {
+		delete(candidates, p)
+		return nil
+	}
+	return fmt.Errorf("%s is on a copyright notice path but %s removes it; disable %s or repoint the notice", p, pass, pass)
 }
 
 // addDocumentation records every explicit entry under a documentation prefix,
@@ -308,7 +337,9 @@ func (w *linkWalk) follow(link, target string) error {
 	if w.budget < 0 {
 		return fmt.Errorf("path traverses too many links at %q", link)
 	}
-	delete(w.candidates, link)
+	if err := retain(w.candidates, link); err != nil {
+		return err
+	}
 	if path.IsAbs(target) {
 		w.current = "/"
 	}
