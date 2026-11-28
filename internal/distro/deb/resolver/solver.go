@@ -168,14 +168,14 @@ func (solver *solver) tryRelation(relation *deb.Relation, root string,
 	providerMatched, found := solver.tryList(providers, relation, false, attempted, depth, savedNext, savedLen)
 	return matched || providerMatched, found
 }
-func (solver *solver) tryList(list []Candidate, relation *deb.Relation, direct bool,
+func (solver *solver) tryList(list []*Candidate, relation *deb.Relation, direct bool,
 	attempted map[candidateKey]struct{}, depth, savedNext, savedLen int) (bool, bool) {
 	matched := false
 	for j := range list {
 		if !solver.spendWork() {
 			return matched, false
 		}
-		candidateMatched, found, ok := solver.tryCandidate(&list[j], relation, direct,
+		candidateMatched, found, ok := solver.tryCandidate(list[j], relation, direct,
 			attempted, depth, savedNext, savedLen)
 		matched = matched || candidateMatched
 		if !ok {

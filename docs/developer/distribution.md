@@ -446,7 +446,9 @@ takeover is unambiguous.
 
 The search is bounded: 100,000 attempts, 10,000,000 candidate inspections and 100,000
 pending requirements. Backtracking with no ceiling is a denial of service waiting for
-a hostile index.
+a hostile index. The catalog is bounded separately, at 1,000,000 candidates and
+1,000,000 virtual provider edges, because building the solver's input is itself work:
+the limits on the search say nothing about the size of what it searches.
 
 ## Pro archives
 

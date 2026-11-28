@@ -243,10 +243,11 @@ It takes the lock's evidence and the cache, and reproduces the chain:
    components must bind.
 4. Read the package index from its canonical path
    `<component>/binary-<arch>/Packages[.xz|.gz]`, check it against the signed SHA-256
-   and size, decompress within the bound, and parse candidates.
+   and size, decompress within the bound, and decode candidates as each stanza ends.
 5. Match each selection on repository, name, version, architecture, path, SHA-256 and
-   size. Discard the candidates before reading the next index. Replay still checks every
-   index, even after all selections have matched.
+   size. Only the identities the lock asked for are retained, so replay costs the
+   selection rather than the index. Discard the candidates before reading the next
+   index. Replay still checks every index, even after all selections have matched.
 
 Steps 3 to 5 are the same checks acquisition performed at lock time. That repetition is
 the design: the lock records evidence so the build can reach the same conclusion from

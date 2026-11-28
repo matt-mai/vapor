@@ -29,6 +29,11 @@ const MaxPackageStanzaSize = 1 << 20
 // constraining real packages.
 const MaxPackageFields = 256
 
+// MaxPackageStanzas bounds the records one index may decode into. The largest index
+// Vapor targets holds about 80,000 stanzas, so a million leaves an order of magnitude
+// of headroom while keeping the decoded records bounded independently of the bytes.
+const MaxPackageStanzas = 1000000
+
 // PackageOrigin is the repository source of a candidate.
 type PackageOrigin struct {
 	Suite     string
@@ -69,24 +74,32 @@ type Package struct {
 
 // ParsePackages decodes a verified Packages index in file order. It does not
 // sort candidates; callers preserve suite/component and stanza order for ties.
+// A stanza is decoded and appended as soon as it ends, so a malformed record fails
+// before the rest of the index is decoded rather than after it is retained.
 func ParsePackages(data []byte, index *Index, suite string) ([]Package, error) {
+	return parsePackages(data, index, suite, MaxPackageStanzas)
+}
+
+// parsePackages is ParsePackages with an explicit stanza bound, so the bound can be
+// reached without building a million-record index.
+func parsePackages(data []byte, index *Index, suite string, maxStanzas int) ([]Package, error) {
 	if suite == "" || index.Component == "" || index.Architecture == "" {
 		return nil, errors.New("package index origin is incomplete")
 	}
-	stanzas, err := readPackageStanzas(data)
-	if err != nil {
-		return nil, err
-	}
-	if len(stanzas) == 0 {
-		return nil, nil
-	}
-	packages := make([]Package, 0, len(stanzas))
-	for _, fields := range stanzas {
+	var packages []Package
+	err := scanPackageStanzas(data, func(fields map[string]string) error {
+		if len(packages) >= maxStanzas {
+			return fmt.Errorf("package index exceeds %d stanzas", maxStanzas)
+		}
 		pkg, err := packageFromFields(fields, index, suite)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		packages = append(packages, pkg)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return packages, nil
 }

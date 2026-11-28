@@ -26,20 +26,24 @@ type packageSelection struct {
 	kind     string
 }
 
-// selections tracks locked selections still unaccounted for, and every payload
-// the authenticated indexes did offer.
+// selections tracks locked selections still unaccounted for, and which of their
+// payloads the authenticated indexes offered. It records only what the lock asked
+// for, so replaying a large index costs the selections rather than the index.
 type selections struct {
 	remaining map[packageIdentity]struct{}
+	wanted    map[packageIdentity]struct{}
 	indexed   map[packageIdentity]struct{}
 }
 
 func newSelections(items []packageSelection) *selections {
 	tracked := &selections{
 		remaining: make(map[packageIdentity]struct{}, len(items)),
-		indexed:   make(map[packageIdentity]struct{}),
+		wanted:    make(map[packageIdentity]struct{}, len(items)),
+		indexed:   make(map[packageIdentity]struct{}, len(items)),
 	}
 	for i := range items {
 		tracked.remaining[items[i].identity] = struct{}{}
+		tracked.wanted[items[i].identity.payload()] = struct{}{}
 	}
 	return tracked
 }
@@ -72,7 +76,9 @@ func (s *selections) match(repository string, candidates []deb.Package) {
 			architecture: pkg.Architecture, source: pkg.Source,
 			content: lock.Content{Path: pkg.Filename, SHA256: pkg.SHA256, Size: pkg.Size},
 		}
-		s.indexed[identity.payload()] = struct{}{}
+		if _, wanted := s.wanted[identity.payload()]; wanted {
+			s.indexed[identity.payload()] = struct{}{}
+		}
 		delete(s.remaining, identity)
 	}
 }

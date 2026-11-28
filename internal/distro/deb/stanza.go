@@ -9,33 +9,33 @@ import (
 	"unicode/utf8"
 )
 
-func readPackageStanzas(data []byte) ([]map[string]string, error) {
+// scanPackageStanzas validates the index and hands each stanza's retained fields to
+// each func the moment the stanza ends. Decoding streams, so a large index costs one
+// stanza rather than a second copy of every stanza before decoding starts.
+func scanPackageStanzas(data []byte, each func(map[string]string) error) error {
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return nil, errors.New("package index is malformed")
+		return errors.New("package index is malformed")
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 64*1024), MaxPackageLineSize)
-	var stanzas []map[string]string
-	var err error
 	stanza := newPackageStanza()
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
-			stanzas, err = appendStanza(stanzas, stanza)
-			if err != nil {
-				return nil, err
+			if err := emitStanza(stanza, each); err != nil {
+				return err
 			}
 			stanza = newPackageStanza()
 			continue
 		}
 		if err := stanza.readLine(line); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := packageScannerError(scanner); err != nil {
-		return nil, err
+		return err
 	}
-	return appendStanza(stanzas, stanza)
+	return emitStanza(stanza, each)
 }
 
 func packageScannerError(scanner *bufio.Scanner) error {
@@ -49,14 +49,14 @@ func packageScannerError(scanner *bufio.Scanner) error {
 	return errors.New("package index is malformed")
 }
 
-func appendStanza(stanzas []map[string]string, stanza *packageStanza) ([]map[string]string, error) {
+func emitStanza(stanza *packageStanza, each func(map[string]string) error) error {
 	if err := stanza.finish(); err != nil {
-		return nil, err
+		return err
 	}
-	if stanza.hasFields() {
-		stanzas = append(stanzas, stanza.fields)
+	if !stanza.hasFields() {
+		return nil
 	}
-	return stanzas, nil
+	return each(stanza.fields)
 }
 
 type packageStanza struct {

@@ -14,6 +14,25 @@ import (
 
 const architectureAll = "all"
 
+const (
+	// maxCatalogCandidates bounds the candidate records one catalog retains. The
+	// largest index Vapor targets, Ubuntu 26.04 amd64 universe, holds about 80,000
+	// stanzas, so this leaves an order of magnitude of headroom while keeping a
+	// hostile index from turning one bounded decode into unbounded candidates.
+	maxCatalogCandidates = 1000000
+	// maxCatalogProviders bounds the provider edges added to the virtual-name index,
+	// one per distinct provide of a candidate. A real index holds a few thousand.
+	maxCatalogProviders = 1000000
+)
+
+// catalogLimits carries the catalog's retention bounds so a test can reach them
+// without building a million-record index.
+type catalogLimits struct {
+	candidates, providers int
+}
+
+var catalogBounds = catalogLimits{candidates: maxCatalogCandidates, providers: maxCatalogProviders}
+
 // Index is one authenticated, decoded package index for a target platform.
 // Priority is the configured source priority; higher values win.
 type Index struct {
@@ -45,8 +64,8 @@ type Candidate struct {
 type Catalog struct {
 	platform     string
 	architecture string
-	packages     map[string][]Candidate
-	providers    map[string][]Candidate
+	packages     map[string][]*Candidate
+	providers    map[string][]*Candidate
 }
 
 // NewCatalog ranks every package in the indexes and applies the user's version
@@ -54,29 +73,51 @@ type Catalog struct {
 // for a real package name. Candidates for one name stay ranked so the solver can
 // backtrack; only one version may be selected in a final result.
 func NewCatalog(indexes []Index, pins map[string]string) (*Catalog, error) {
+	return newCatalog(indexes, pins, catalogBounds)
+}
+
+func newCatalog(indexes []Index, pins map[string]string, limits catalogLimits) (*Catalog, error) {
 	platform, architecture, err := catalogHeader(indexes)
 	if err != nil {
 		return nil, err
 	}
-	packages := make(map[string][]Candidate)
-	for i := range indexes {
-		if err := addIndex(packages, &indexes[i], platform, architecture); err != nil {
-			return nil, err
-		}
-	}
-	for name := range packages {
-		slices.SortFunc(packages[name], func(a, b Candidate) int { return compareCandidates(&a, &b) })
-	}
-	if err := applyPins(packages, pins); err != nil {
+	packages, err := retainIndexes(indexes, platform, architecture, limits.candidates)
+	if err != nil {
 		return nil, err
 	}
-	providers := buildProviders(packages)
+	for name := range packages {
+		slices.SortFunc(packages[name], compareCandidates)
+	}
+	err = applyPins(packages, pins)
+	if err != nil {
+		return nil, err
+	}
+	providers, err := buildProviders(packages, limits.providers)
+	if err != nil {
+		return nil, err
+	}
 	return &Catalog{
 		platform:     platform,
 		architecture: architecture,
 		packages:     packages,
 		providers:    providers,
 	}, nil
+}
+
+func retainIndexes(indexes []Index, platform, architecture string, limit int) (map[string][]*Candidate, error) {
+	packages := make(map[string][]*Candidate)
+	retained := 0
+	for i := range indexes {
+		added, err := addIndex(packages, &indexes[i], platform, architecture)
+		if err != nil {
+			return nil, err
+		}
+		retained += added
+		if retained > limit {
+			return nil, fmt.Errorf("package indexes exceed %d candidates", limit)
+		}
+	}
+	return packages, nil
 }
 
 func catalogHeader(indexes []Index) (string, string, error) {
@@ -90,13 +131,14 @@ func catalogHeader(indexes []Index) (string, string, error) {
 	return platform, architecture, nil
 }
 
-func addIndex(packages map[string][]Candidate, index *Index, platform, architecture string) error {
+func addIndex(packages map[string][]*Candidate, index *Index, platform, architecture string) (int, error) {
 	if index.Repository == "" {
-		return errors.New("candidate index has no repository name")
+		return 0, errors.New("candidate index has no repository name")
 	}
 	if index.Platform != platform || index.Architecture != architecture {
-		return errors.New("candidate indexes must share one platform and native architecture")
+		return 0, errors.New("candidate indexes must share one platform and native architecture")
 	}
+	added := 0
 	for i := range index.Packages {
 		pkg := &index.Packages[i]
 		if !inScope(index.Scope, pkg.Name) {
@@ -104,11 +146,12 @@ func addIndex(packages map[string][]Candidate, index *Index, platform, architect
 		}
 		candidate, err := newCandidate(pkg, index.Repository, index.Priority, architecture)
 		if err != nil {
-			return fmt.Errorf("repository %q: %w", index.Repository, err)
+			return 0, fmt.Errorf("repository %q: %w", index.Repository, err)
 		}
-		packages[pkg.Name] = append(packages[pkg.Name], candidate)
+		packages[pkg.Name] = append(packages[pkg.Name], &candidate)
+		added++
 	}
-	return nil
+	return added, nil
 }
 
 // inScope reports whether an index may supply the name. An empty scope admits every
@@ -117,25 +160,38 @@ func inScope(scope []string, name string) bool {
 	return len(scope) == 0 || slices.Contains(scope, name)
 }
 
-func buildProviders(packages map[string][]Candidate) map[string][]Candidate {
-	providers := make(map[string][]Candidate)
+func buildProviders(packages map[string][]*Candidate, limit int) (map[string][]*Candidate, error) {
+	providers := make(map[string][]*Candidate)
+	edges := 0
 	for _, candidates := range packages {
-		for i := range candidates {
-			candidate := &candidates[i]
-			seen := make(map[string]bool, len(candidate.Provides))
-			for _, provide := range candidate.Provides {
-				if seen[provide.Name] {
-					continue
-				}
-				seen[provide.Name] = true
-				providers[provide.Name] = append(providers[provide.Name], *candidate)
+		for _, candidate := range candidates {
+			if err := addProvides(providers, candidate, &edges, limit); err != nil {
+				return nil, err
 			}
 		}
 	}
 	for name := range providers {
-		slices.SortFunc(providers[name], func(a, b Candidate) int { return compareCandidates(&a, &b) })
+		slices.SortFunc(providers[name], compareCandidates)
 	}
-	return providers
+	return providers, nil
+}
+
+// addProvides records one edge per distinct provide name, so the provider index
+// cannot grow past the bound through repeats.
+func addProvides(providers map[string][]*Candidate, candidate *Candidate, edges *int, limit int) error {
+	seen := make(map[string]bool, len(candidate.Provides))
+	for _, provide := range candidate.Provides {
+		if seen[provide.Name] {
+			continue
+		}
+		seen[provide.Name] = true
+		*edges++
+		if *edges > limit {
+			return fmt.Errorf("package indexes exceed %d virtual providers", limit)
+		}
+		providers[provide.Name] = append(providers[provide.Name], candidate)
+	}
+	return nil
 }
 
 func newCandidate(pkg *deb.Package, repository string, priority int, native string) (Candidate, error) {
@@ -211,7 +267,7 @@ func parseRelations(values []string, native string,
 	return relations, nil
 }
 
-func applyPins(packages map[string][]Candidate, pins map[string]string) error {
+func applyPins(packages map[string][]*Candidate, pins map[string]string) error {
 	names := make([]string, 0, len(pins))
 	for name := range pins {
 		names = append(names, name)
@@ -223,10 +279,10 @@ func applyPins(packages map[string][]Candidate, pins map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("version constraint for %q: %w", name, err)
 		}
-		var matched []Candidate
-		for i := range packages[name] {
-			if constraint.Allows(packages[name][i].ParsedVersion) {
-				matched = append(matched, packages[name][i])
+		var matched []*Candidate
+		for _, candidate := range packages[name] {
+			if constraint.Allows(candidate.ParsedVersion) {
+				matched = append(matched, candidate)
 			}
 		}
 		if len(matched) == 0 {
@@ -269,7 +325,18 @@ func compareCandidates(a, b *Candidate) int {
 }
 
 // Candidates returns real package candidates ranked best first.
-func (c *Catalog) Candidates(name string) []Candidate { return slices.Clone(c.packages[name]) }
+func (c *Catalog) Candidates(name string) []Candidate { return cloneCandidates(c.packages[name]) }
 
 // Providers returns packages providing a virtual name, ranked best first.
-func (c *Catalog) Providers(name string) []Candidate { return slices.Clone(c.providers[name]) }
+func (c *Catalog) Providers(name string) []Candidate { return cloneCandidates(c.providers[name]) }
+
+func cloneCandidates(candidates []*Candidate) []Candidate {
+	if len(candidates) == 0 {
+		return nil
+	}
+	cloned := make([]Candidate, len(candidates))
+	for i, candidate := range candidates {
+		cloned[i] = *candidate
+	}
+	return cloned
+}
