@@ -109,8 +109,10 @@ joined by URL alone.
 One image is also built twice with a throwaway Ed25519 key. The script requires the
 attachment descriptors to name a DSSE envelope, verifies the signature with `openssl`
 over the pre-authentication encoding, and unwraps the statement the checks above already
-describe. A signed rebuild has to produce byte-identical files, and a key the loader
-refuses has to fail the build without writing a layout.
+describe. A signed rebuild has to produce a byte-identical `index.json`, which names
+every attachment by the digest of the manifest that carries its envelope, and the
+second layout is verified on its own; a key the loader refuses has to fail the build
+without writing a layout.
 
 `builder-go` compiles Vapor from the source artifact, then runs the new binary and
 checks the spec it writes. `GOTOOLCHAIN=local` prevents Go from downloading a

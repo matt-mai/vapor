@@ -323,15 +323,25 @@ uv run --quiet "$here/attestations.py" --layout "$work/$name/signed" \
     --lock "$work/$name/image.lock.yaml" \
     --expect "${statements[$name]}" --claims "${claims[$name]:-}" --signed "$work/signing.pub.pem"
 
-# A signature is deterministic, so a signed rebuild is byte-identical.
+# A signature is deterministic, so a signed rebuild is byte-identical. The documents in
+# the statements directory carry no envelope, so they cannot show whether a signature
+# changed; the layouts can. index.json names every attachment by the digest of the
+# artifact manifest, which commits to the envelope blob and through it to the payload,
+# so equal indexes mean the second build signed the same bytes.
 log "$name: sign again from the same lock"
 "$vaporize" build --spec "$work/$name/image.yaml" \
     --lock "$work/$name/image.lock.yaml" --cache-dir "$work/cache" \
     --oci-dir "$work/$name/signed-again" \
     --attestations-dir "$work/$name/signed-again-statements" \
     --sign-key "$work/signing.pem" >/dev/null
-diff -r "$work/$name/signed-statements" "$work/$name/signed-again-statements" >/dev/null \
-    || fail "$name: a signed rebuild changed the attached statements"
+cmp -s "$work/$name/signed/index.json" "$work/$name/signed-again/index.json" \
+    || fail "$name: a signed rebuild changed index.json, and with it the signed attachments"
+# The rebuild is verified on its own too, so a signature that verifies only because the
+# first layout is the one being read cannot pass this step.
+uv run --quiet "$here/attestations.py" --layout "$work/$name/signed-again" \
+    --statements "$work/$name/signed-again-statements" \
+    --lock "$work/$name/image.lock.yaml" \
+    --expect "${statements[$name]}" --claims "${claims[$name]:-}" --signed "$work/signing.pub.pem"
 
 # A key the loader refuses stops the build instead of writing an unsigned statement.
 log "$name: a broken key fails the build"
