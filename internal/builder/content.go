@@ -298,7 +298,9 @@ func (i *Input) placeArtifact(record *lock.Artifact, data []byte, architecture s
 //
 // Ownership is recorded under the artifact's declared name, because that is the record
 // the document reads the contributor back from; the package the payload describes is
-// its own identity, which the SPDX element states as the package's name.
+// its own identity, which the SPDX element states as the package's name. The state
+// therefore names its contributor too, so the dpkg file lists and status records read
+// the files the payload carried instead of looking for a package the lock never names.
 func (i *Input) localPackage(record *lock.Artifact, data []byte, architecture string, content *Content) error {
 	origin := vfs.Origin{Package: record.Name, Path: record.Source()}
 	extracted, err := deb.ExtractWithin(data, origin, content.budget.limits())
@@ -314,7 +316,7 @@ func (i *Input) localPackage(record *lock.Artifact, data []byte, architecture st
 	control, _ := extracted.Control.Member("control")
 	content.Packages = append(content.Packages, synthesis.PackageState{
 		Name: record.SBOM.Name, Version: record.SBOM.Version, Architecture: architecture,
-		Status: synthesis.StatusInstalled, Control: control,
+		Status: synthesis.StatusInstalled, Control: control, Contributor: record.Name,
 	})
 	return nil
 }

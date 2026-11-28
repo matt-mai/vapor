@@ -486,6 +486,56 @@ filesystem:`, 1)
 	}
 }
 
+// The files of an aliased package artifact are recorded under the package the payload
+// describes, not under the artifact's declared name: dpkg reads its file list and its
+// status record by the package name, so a record keyed by the declaration claims a
+// package and then lists no files for it.
+func TestContent_RecordsAnAliasedPackageArtifactUnderItsPackageName(t *testing.T) {
+	declared := strings.Replace(contentSpec, "\nfilesystem:", `
+  artifacts:
+    - name: myapp
+      unpack: package
+      sbom:
+        name: myapp-binary
+        version: "1.0"
+      sources:
+        - platforms: [linux/amd64]
+          path: files/myapp.deb
+          sha256: DIGEST
+
+filesystem:`, 1)
+	inputs := packageArtifactFixtureNamed(t, declared, "myapp",
+		schemacontents.ArtifactIdentity{Name: "myapp-binary", Version: "1.0"},
+		debBytes(t, "myapp-binary", "1.0",
+			tarMember{name: "./usr/bin/myapp", body: []byte("tool"), mode: 0o755}))
+	input, err := builder.Open(t.Context(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := input.Content(t.Context(), "linux/amd64")
+	if err != nil {
+		t.Fatalf("Content: %v", err)
+	}
+	tree, err := input.Assemble(t.Context(), content, "linux/amd64")
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	status, err := tree.Read(synthesis.StatusPath)
+	if err != nil {
+		t.Fatalf("reading the status database: %v", err)
+	}
+	if !strings.Contains(string(status), "Package: myapp-binary\n") {
+		t.Fatalf("status database does not record the package the payload describes:\n%s", status)
+	}
+	list, err := tree.Read(synthesis.InfoDir + "/myapp-binary.list")
+	if err != nil {
+		t.Fatalf("reading the file list: %v", err)
+	}
+	if string(list) != "/usr/bin/myapp\n" {
+		t.Fatalf("file list = %q, want the file the payload carried", list)
+	}
+}
+
 // A package artifact must describe the package it claims, so a lock whose identity
 // disagrees with the payload fails rather than recording the wrong version.
 func TestContent_RefusesAPackageArtifactWithoutControl(t *testing.T) {

@@ -72,10 +72,12 @@ func FileLists(tree *vfs.Tree, packages []PackageState) error {
 		if err != nil {
 			return err
 		}
-		if !files[pkg.Name] {
+		contributor := pkg.contributor()
+		if !files[contributor] {
 			continue
 		}
-		if err := writeFile(tree, InfoDir+"/"+name+".list", encodeFileList(owned[pkg.Name]), PackageDatabaseOrigin); err != nil {
+		if err := writeFile(tree, InfoDir+"/"+name+".list",
+			encodeFileList(owned[contributor]), PackageDatabaseOrigin); err != nil {
 			return err
 		}
 	}
@@ -92,6 +94,20 @@ type PackageState struct {
 	Architecture string
 	Status       PackageStatus
 	Control      []byte
+	// Contributor is the tree contributor whose payload carried the files. A local
+	// package is locked under the name its artifact was declared with, which the
+	// specification may choose differently from the package inside it, so the
+	// package's identity and its contributor are not the same name. Empty means the
+	// package name.
+	Contributor string
+}
+
+// contributor is the name the tree records the package's files under.
+func (pkg *PackageState) contributor() string {
+	if pkg.Contributor != "" {
+		return pkg.Contributor
+	}
+	return pkg.Name
 }
 
 // PackageDatabase writes dpkg status records for the packages in the image. It
@@ -123,7 +139,7 @@ func PackageDatabase(tree *vfs.Tree, packages []PackageState) error {
 	if err != nil {
 		return err
 	}
-	records = recordsWithFiles(records, files)
+	records = recordsWithFiles(records, filesByPackage(packages, files))
 	existing, err := existingStanzas(tree)
 	if err != nil {
 		return err
@@ -146,6 +162,18 @@ func recordsWithFiles(records []statusRecord, files map[string]bool) []statusRec
 		}
 	}
 	return kept
+}
+
+// filesByPackage reports which packages own a regular file, reading each package's
+// files from the contributor that carried them.
+func filesByPackage(packages []PackageState, files map[string]bool) map[string]bool {
+	owned := make(map[string]bool, len(packages))
+	for index := range packages {
+		if files[packages[index].contributor()] {
+			owned[packages[index].Name] = true
+		}
+	}
+	return owned
 }
 
 // ownedPaths groups the image entries by the package whose payload carried them,

@@ -167,7 +167,9 @@ destination. Declared ownership applies to the placed content, and directories g
 **A package** (`unpack: package`) is decoded rather than placed, by the builder rather
 than by `artifact.Place`. `internal/distro/deb` extracts both members of the archive,
 the control stanza becomes a `synthesis.PackageState` with status `installed`, and the
-data tree joins the image like a fetched package's tree. The stanza decides where its
+data tree joins the image like a fetched package's tree. The state names both the
+package the payload describes and the artifact record that carried it, because an
+artifact may be declared under a different name. The stanza decides where its
 files belong and records its dependencies, so `dest`, `uid`, `gid` and `mode` are
 refused.
 
