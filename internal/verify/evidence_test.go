@@ -682,6 +682,57 @@ func (b failingBlob) Close() error {
 	return b.closeErr
 }
 
+// Acquisition checks a decoded index against the plain record the signed release
+// names for the same index; replay has to apply the same check, so a decode that
+// acquisition would refuse is refused here too.
+func TestVerifyRepositoriesChecksDecodedIndexAgainstSignedPlainRecord(t *testing.T) {
+	first, _ := keys(t)
+	replayWithPlainEntry := func(t *testing.T, plainSHA256 string, plainSize int64) error {
+		t.Helper()
+		signed := newFixture(t, fixtureOptions{signer: first})
+		repository := &signed.lock.Repositories[0]
+		index := repository.Indexes[0]
+		payload := releasePayload(index.SHA256, index.Size, oldValidUntil, index.Path, repository.Suite, repository.Suite)
+		payload = fmt.Appendf(payload, " %s %d main/binary-amd64/Packages\n", plainSHA256, plainSize)
+		release, _, _ := signedRelease(t, repository.Release.Format, first, payload, nil)
+		repository.Release.SHA256, repository.Release.Size = storeBlob(t, signed.cache, release), int64(len(release))
+		return verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil)
+	}
+	t.Run("matching plain record", func(t *testing.T) {
+		signed := newFixture(t, fixtureOptions{signer: first})
+		index := signed.lock.Repositories[0].Indexes[0]
+		plain := gunzipBlob(t, signed.cache, index.SHA256, index.Size)
+		if err := replayWithPlainEntry(t, digest(plain), int64(len(plain))); err != nil {
+			t.Fatalf("replay rejected an index that reproduces the signed plain record: %v", err)
+		}
+	})
+	t.Run("disagreeing plain record", func(t *testing.T) {
+		other := []byte("Package: demo\nVersion: 9.9-9\n")
+		err := replayWithPlainEntry(t, digest(other), int64(len(other)))
+		if err == nil || !strings.Contains(err.Error(), "signed plain index") {
+			t.Fatalf("replay accepted a decode the signed plain record disagrees with: %v", err)
+		}
+	})
+}
+
+func gunzipBlob(t *testing.T, blobs *cache.Cache, digest string, size int64) []byte {
+	t.Helper()
+	reader, err := blobs.Open(digest, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	gz, err := gzip.NewReader(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 func TestVerifyRepositoriesEmptyLock(t *testing.T) {
 	blobs, err := cache.New(t.TempDir())
 	if err != nil {

@@ -214,6 +214,13 @@ func verifyIndexEntry(locked *lock.Repository, release *deb.Release, blobs BlobS
 		SHA256:       entry.SHA256,
 		Size:         entry.Size,
 	}
+	// Acquisition checks a decoded index against the plain record the signed release
+	// gives the same index, so replay has to check it too: a decode acquisition would
+	// refuse must not pass here.
+	plainPath := path.Join(entry.Component, "binary-"+locked.Architecture, "Packages")
+	if plain, ok := release.Files[plainPath]; ok {
+		index.PlainSHA256, index.PlainSize = plain.SHA256, plain.Size
+	}
 	decompressed, err := deb.VerifyIndex(&index, data)
 	if err != nil {
 		return nil, fmt.Errorf("index %q: %w", entry.Path, err)
