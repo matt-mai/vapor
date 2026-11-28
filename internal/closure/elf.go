@@ -67,14 +67,25 @@ func checkDynamic(tree *vfs.Tree, t target, p string, file *elf.File, from inher
 		return append(failures, err)
 	}
 	for _, name := range needed {
-		resolved, ok := resolveNeeded(tree, name, dirs)
-		if !ok {
+		resolved, found, loadErr := dependency(tree, t, name, dirs)
+		if !found {
 			failures = append(failures, fmt.Errorf("needs %s, which is not in the image", name))
-		} else if loadErr := checkLoadable(tree, t, resolved, false); loadErr != nil {
+		} else if loadErr != nil {
 			failures = append(failures, fmt.Errorf("needs %s (%s): %w", name, resolved, loadErr))
 		}
 	}
 	return failures
+}
+
+// dependency resolves one DT_NEEDED name through a search path and reports whether
+// the object it names can be loaded. Every chain judges a dependency this way, so a
+// file that merely exists is not accepted where the loader would refuse it.
+func dependency(tree *vfs.Tree, t target, name string, dirs []string) (string, bool, error) {
+	resolved, ok := resolveNeeded(tree, name, dirs)
+	if !ok {
+		return "", false, nil
+	}
+	return resolved, true, checkLoadable(tree, t, resolved, false)
 }
 
 // hasDynamicSection reports whether an object's dynamic segment can be read. A

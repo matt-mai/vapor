@@ -82,16 +82,18 @@ func (r *resolver) walk(stack, parts []string, origin string) ([]string, error) 
 	return stack, nil
 }
 
-// step consumes one component, expanding it when it names a symlink.
+// step consumes one component, expanding it when it names a symlink. The walk has to
+// be in a directory before it uses a component, and that includes "..", which the
+// kernel refuses to take from a regular file.
 func (r *resolver) step(stack []string, part, origin string) ([]string, error) {
+	if err := r.requireDirectory(stack, origin); err != nil {
+		return nil, err
+	}
 	if part == ".." {
 		if len(stack) == 0 {
 			return nil, fmt.Errorf("vfs path %q escapes the image root", origin)
 		}
 		return stack[:len(stack)-1], nil
-	}
-	if err := r.requireDirectory(stack, origin); err != nil {
-		return nil, err
 	}
 	next := append(append([]string{}, stack...), part)
 	candidate := joinPath(next)

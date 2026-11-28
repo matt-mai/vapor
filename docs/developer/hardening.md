@@ -153,9 +153,10 @@ What it deliberately does not do:
 - It does not follow computed `dlopen` paths, so a target built from concatenated
   strings is invisible.
 - It does not treat every file with an ELF header as an object. Only files the loader
-  can reach, for the target platform, are checked. Distribution packages ship ELF test
-  fixtures for other machines and deliberately malformed objects, and reporting those
-  as image defects would make the check useless.
+  can reach, for the target platform, are checked, and a chain starts only at a file
+  the loader can execute. Distribution packages ship ELF test fixtures for other
+  machines and deliberately malformed objects, and reporting those as image defects
+  would make the check useless.
 - It does not trust a section's stated size. A compressed section is expanded to the
   size in its own header, so a few kilobytes can ask the parser for gigabytes. The
   section name table, the dynamic section and its string table are refused when they

@@ -159,6 +159,25 @@ func TestResolve_EscapesAndCycles(t *testing.T) {
 	}
 }
 
+func TestResolveUnclean_RefusesDotDotThroughARegularFile(t *testing.T) {
+	tree := mustTree(t, func(tree *Tree) error {
+		if err := tree.File("/f", nil, attrs(0o644)); err != nil {
+			return err
+		}
+		return tree.Dir("/real", attrs(0o755))
+	})
+	// The kernel refuses to take ".." from a regular file, so the loader's
+	// search directory is unresolvable rather than something else.
+	if _, err := tree.ResolveUnclean("/f/../real"); err == nil ||
+		!strings.Contains(err.Error(), "passes through non-directory") {
+		t.Fatalf("error = %v, want a non-directory refusal", err)
+	}
+	// A real directory may still be left by "..".
+	if _, err := tree.ResolveUnclean("/real/../real"); err != nil {
+		t.Fatalf("ResolveUnclean: %v", err)
+	}
+}
+
 func TestResolve_ExpansionIsBounded(t *testing.T) {
 	tree := New()
 	deep := "/" + strings.TrimSuffix(strings.Repeat("deep/", 200), "/")

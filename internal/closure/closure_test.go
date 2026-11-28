@@ -663,6 +663,67 @@ func TestCheck_StillChecksALibraryTheLoaderMaps(t *testing.T) {
 	}
 }
 
+// A non-executable file that looks like a program is a package fixture, not a
+// loader root: the loader never runs it, so the chain it would start must not be
+// walked and its dependencies must not be reported as image defects.
+func TestCheck_NonExecutableFixtureIsNotALoaderRoot(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	addLibrary(t, tree, "/opt/app/lib/libshared.so.1", build(t, elfSpec{needed: []string{"libprivate.so.2"}}))
+	if err := tree.File("/usr/share/go/src/fixture", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libshared.so.1"},
+		rpath:       "/opt/app/lib",
+	}), vfs.Attrs{Mode: 0o644, Origin: origin}); err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	if err := closure.Check(tree, "linux/amd64"); err != nil {
+		t.Fatalf("a fixture seeded traversal: %v", err)
+	}
+}
+
+// The same fixture becomes reachable once an executable asks for it by name, and
+// then its dependencies are judged like any other object's.
+func TestCheck_FixtureReachedAsADependencyIsChecked(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	addLibrary(t, tree, "/opt/app/lib/libshared.so.1", build(t, elfSpec{needed: []string{"libprivate.so.2"}}))
+	add(t, tree, "/optapp/bin/app", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libshared.so.1"},
+		rpath:       "/opt/app/lib",
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "needs libprivate.so.2") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+// The chain check judges a dependency the way the object's own check does: a file
+// that exists but cannot be loaded is not a dependency the loader can use.
+func TestCheck_ChainRejectsUnloadableDependency(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	add(t, tree, "/opt/app/lib/libx.so.1", build(t, elfSpec{needed: []string{"liby.so.2"}}))
+	add(t, tree, "/custom/liby.so.2", build(t, elfSpec{machine: machineARM64}))
+	add(t, tree, "/opt/app/bin/app", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libx.so.1"},
+		// Two roots reach libx through different chains, so the second chain is
+		// checked rather than expanded.
+		rpath: "/opt/app/lib",
+	}))
+	add(t, tree, "/opt/app/bin/other", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libx.so.1"},
+		rpath:       "/opt/app/lib:/custom",
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "/opt/app/lib/libx.so.1: needs liby.so.2 (/custom/liby.so.2)") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 // Two executables can load the same library, and each brings its own RPATH. The
 // library's dependency is reachable through one of them only, so a single chain
 // recorded for the library across the whole image would accept the other loader's
