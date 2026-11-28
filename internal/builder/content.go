@@ -64,6 +64,16 @@ func (b *extractionBudget) charge(tree *vfs.Tree) error {
 	return nil
 }
 
+// limits returns the import bounds the remaining budget allows. A single archive
+// is otherwise bounded only by its own limits, so every package of a large image
+// could admit a full archive's worth before the budget ever notices.
+func (b *extractionBudget) limits() vfs.Limits {
+	limits := vfs.DefaultLimits()
+	limits.MaxEntries = max(b.entries, 1)
+	limits.MaxTotalSize = max(b.bytes, 1)
+	return limits
+}
+
 // Content assembles one platform's filesystem from the verified cache: whole
 // packages, sliced package content and artifacts, merged in that order. Every byte
 // comes from a blob the lock names, so this stage cannot reach the network.
@@ -136,7 +146,7 @@ func (i *Input) wholePackages(ctx context.Context, platform string, content *Con
 			return fmt.Errorf("package %q: %w", record.Name, err)
 		}
 		origin := vfs.Origin{Package: record.Name, Path: record.Content.Path}
-		extracted, err := deb.Extract(data, origin)
+		extracted, err := deb.ExtractWithin(data, origin, content.budget.limits())
 		if err != nil {
 			return fmt.Errorf("package %q: %w", record.Name, err)
 		}
@@ -228,7 +238,7 @@ func (i *Input) sliceSource(ctx context.Context, source sliceReplaySource, sourc
 		return fmt.Errorf("slice package %q: %w", record.Package, err)
 	}
 	origin := vfs.Origin{Package: record.Package, Path: record.Content.Path}
-	extracted, err := deb.Extract(data, origin)
+	extracted, err := deb.ExtractWithin(data, origin, content.budget.limits())
 	if err != nil {
 		return fmt.Errorf("slice package %q: %w", record.Package, err)
 	}
@@ -269,7 +279,7 @@ func (i *Input) placeArtifact(record *lock.Artifact, data []byte, architecture s
 	if record.Unpack != nil && *record.Unpack == contents.ArtifactUnpackPackage {
 		return i.localPackage(record, data, architecture, content)
 	}
-	tree, err := artifact.Place(record, data)
+	tree, err := artifact.PlaceWithin(record, data, content.budget.limits())
 	if err != nil {
 		return err
 	}
@@ -291,7 +301,7 @@ func (i *Input) placeArtifact(record *lock.Artifact, data []byte, architecture s
 // its own identity, which the SPDX element states as the package's name.
 func (i *Input) localPackage(record *lock.Artifact, data []byte, architecture string, content *Content) error {
 	origin := vfs.Origin{Package: record.Name, Path: record.Source()}
-	extracted, err := deb.Extract(data, origin)
+	extracted, err := deb.ExtractWithin(data, origin, content.budget.limits())
 	if err != nil {
 		return fmt.Errorf("artifact %q: %w", record.Name, err)
 	}

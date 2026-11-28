@@ -34,6 +34,12 @@ const DefaultDirMode fs.FileMode = 0o755
 // An artifact's links must resolve inside its own destination, so a payload
 // cannot reach into the rest of the image.
 func Place(record *lock.Artifact, data []byte) (*vfs.Tree, error) {
+	return PlaceWithin(record, data, vfs.DefaultLimits())
+}
+
+// PlaceWithin places an artifact with the caller's import bounds, so an image built
+// from many payloads can bound what it holds in total rather than only per archive.
+func PlaceWithin(record *lock.Artifact, data []byte, limits vfs.Limits) (*vfs.Tree, error) {
 	if record == nil {
 		return nil, errors.New("artifact placement requires a record")
 	}
@@ -55,7 +61,7 @@ func Place(record *lock.Artifact, data []byte) (*vfs.Tree, error) {
 	case contents.ArtifactUnpackStandalone:
 		return standalone(record, data, uid, gid, origin)
 	case contents.ArtifactUnpackArchive:
-		return unpacked(record, data, uid, gid, origin)
+		return unpacked(record, data, uid, gid, origin, limits)
 	default:
 		return nil, fmt.Errorf("artifact %q: placement %s is not a file placement", record.Name, *record.Unpack)
 	}
@@ -81,11 +87,13 @@ func standalone(record *lock.Artifact, data []byte, uid, gid uint32, origin vfs.
 
 // unpacked extracts the payload and re-roots it under the destination. Archive
 // modes are preserved, so a declared mode would be a silent override.
-func unpacked(record *lock.Artifact, data []byte, uid, gid uint32, origin vfs.Origin) (*vfs.Tree, error) {
+func unpacked(record *lock.Artifact, data []byte, uid, gid uint32, origin vfs.Origin,
+	limits vfs.Limits,
+) (*vfs.Tree, error) {
 	if record.Mode != nil {
 		return nil, fmt.Errorf("artifact %q: unpacked artifacts preserve archive modes", record.Name)
 	}
-	payload, err := vfs.ImportArchive(data, origin, vfs.DefaultLimits())
+	payload, err := vfs.ImportArchive(data, origin, limits)
 	if err != nil {
 		return nil, fmt.Errorf("artifact %q: %w", record.Name, err)
 	}

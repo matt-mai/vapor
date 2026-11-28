@@ -289,6 +289,40 @@ func TestImportTar_EnforcesLimits(t *testing.T) {
 	}
 }
 
+// TestImportTar_CountsImplicitParents covers what a header really inserts. One
+// member can create a whole directory chain, so counting headers alone lets a
+// small archive yield an unbounded number of entries.
+func TestImportTar_CountsImplicitParents(t *testing.T) {
+	data := buildTar(t, []tarEntry{
+		{name: "./a/b/c", typeflag: tar.TypeReg, mode: 0o644, content: "x"},
+	})
+	limits := Limits{MaxEntries: 2, MaxFileSize: 100, MaxTotalSize: 100, MaxPathSize: 100,
+		MaxStreamSize: 1 << 20}
+	if _, err := ImportTar(bytes.NewReader(data), Origin{Package: "demo"}, limits); err == nil ||
+		!strings.Contains(err.Error(), "exceeds 2 entries") {
+		t.Fatalf("error = %v, want the entry bound to count the two implicit parents", err)
+	}
+	// The same archive fits when the bound covers the file and both parents.
+	limits.MaxEntries = 3
+	tree, err := ImportTar(bytes.NewReader(data), Origin{Package: "demo"}, limits)
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if len(tree.Entries()) != 3 {
+		t.Fatalf("entries = %+v", tree.Entries())
+	}
+	// A second member under the same parents adds one entry, not three: the
+	// parents it would create already exist.
+	data = buildTar(t, []tarEntry{
+		{name: "./a/b/c", typeflag: tar.TypeReg, mode: 0o644, content: "x"},
+		{name: "./a/b/d", typeflag: tar.TypeReg, mode: 0o644, content: "y"},
+	})
+	limits.MaxEntries = 4
+	if _, err := ImportTar(bytes.NewReader(data), Origin{Package: "demo"}, limits); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+}
+
 // TestImportTar_RejectsNegativeIdentities covers the ownership domain. A negative
 // uid or gid is outside the 32-bit range and must fail rather than read as zero,
 // which would hand an unprivileged member root ownership.
