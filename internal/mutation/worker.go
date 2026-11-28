@@ -31,24 +31,30 @@ func runScript(ctx context.Context, request *ScriptRequest, limits *SandboxLimit
 	if int64(len(request.Script)) > limits.MaxScriptBytes {
 		return nil, &ScriptError{Kind: FailureScriptSize, Message: "script exceeds the source bound"}
 	}
-	if err := indexDigests(ctx, request, limits.MaxWriteBytes, open); err != nil {
-		return nil, err
-	}
+	// Cheap rejections come before any hashing: a request the message bound
+	// refuses must not make the parent read and hash files it will never send.
 	if err := checkMessageBound(request, limits.MaxMessageBytes); err != nil {
 		return nil, err
 	}
 	if request.MaxSteps <= 0 {
 		return nil, errors.New("mutation script requires a positive step budget")
 	}
+	// The wall clock starts before preparation, so hashing and encoding the
+	// request count against the same bound as the worker itself.
+	runCtx, cancel := context.WithTimeout(ctx, limits.MaxWallTime)
+	defer cancel()
+	if err := indexDigests(ctx, runCtx, request, limits.MaxWriteBytes, open); err != nil {
+		return nil, err
+	}
 	payload, err := json.Marshal(workerPayload{Request: *request, Limits: encodeLimits(*limits)})
 	if err != nil {
 		return nil, errors.New("mutation request could not be encoded")
 	}
-	return runWorker(ctx, payload, request, limits, open)
+	return runWorker(ctx, runCtx, payload, request, limits, open)
 }
 
 func runWorker(
-	ctx context.Context, payload []byte, request *ScriptRequest, limits *SandboxLimits, open openImageFile,
+	ctx, runCtx context.Context, payload []byte, request *ScriptRequest, limits *SandboxLimits, open openImageFile,
 ) (*ScriptResult, error) {
 	bound, err := replyBound(limits.MaxScriptWrites, request.Mutable)
 	if err != nil {
@@ -68,8 +74,6 @@ func runWorker(
 		_ = os.RemoveAll(root)
 	}()
 
-	runCtx, cancel := context.WithTimeout(ctx, limits.MaxWallTime)
-	defer cancel()
 	// The executable is this process's own binary, so the path is not attacker
 	// controlled: the worker is the same code re-executed in a confined process.
 	command := exec.CommandContext(runCtx, executable) //nolint:gosec // own binary
@@ -214,8 +218,8 @@ func (b *boundedBuffer) Write(data []byte) (int, error) {
 	return written, nil
 }
 
-// stopReason reports why the worker was stopped, distinguishing the caller giving
-// up from the wall clock expiring: both kill the process, but only one is the
+// stopReason reports why the run was stopped, distinguishing the caller giving
+// up from the wall clock expiring: both kill the worker, but only one is the
 // script's fault.
 
 func stopReason(ctx, runCtx context.Context) error {

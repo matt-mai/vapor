@@ -152,18 +152,20 @@ func receiveBody(ids io.Writer, bodies io.Reader, id uint32, size int64) ([]byte
 }
 
 // Only files that can be rewritten at their current size need a digest.
-func indexDigests(ctx context.Context, request *ScriptRequest, maxWrite int64, open openImageFile) error {
+func indexDigests(ctx, runCtx context.Context, request *ScriptRequest, maxWrite int64, open openImageFile) error {
 	if len(request.Mutable) == 0 {
 		return nil
 	}
 	mutable := writablePaths(request)
 	for i := range request.FileIndex {
+		// Checked on every entry, not only the eligible ones: a scan that only
+		// looked between hashes could run to completion after cancellation.
+		if err := stopReason(ctx, runCtx); err != nil {
+			return err
+		}
 		file := &request.FileIndex[i]
 		if !mutable[file.Name] || file.Size > maxWrite {
 			continue
-		}
-		if err := canceled(ctx); err != nil {
-			return err
 		}
 		original, err := openBody(open, *file)
 		if err != nil {

@@ -2,9 +2,11 @@ package mutation
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"strconv"
 	"testing"
+	"time"
 )
 
 func TestServeReadsChecksIDAndBudgetBeforeOpening(t *testing.T) {
@@ -123,6 +125,101 @@ func TestRunScriptTransfersOnlyRequestedBodies(t *testing.T) {
 				t.Fatalf("opened %d files, result = %+v, error = %v", opens, result, err)
 			}
 		})
+	}
+}
+
+// A request the message bound refuses must be rejected before the parent hashes
+// anything: no staged file is opened for a request that will never be sent.
+func TestRunScriptRejectsOversizedMessageBeforeHashing(t *testing.T) {
+	if err := SandboxSupported(); err != nil {
+		t.Skipf("sandbox unavailable: %v", err)
+	}
+	limits := DefaultSandboxLimits()
+	limits.MaxMessageBytes = 1
+	request := &ScriptRequest{
+		Script:    []byte("pass"),
+		MaxSteps:  10,
+		FileIndex: []fileMetadata{{Name: "/data", Size: 3}},
+		Mutable:   []string{"/data"},
+	}
+	opens := 0
+	_, err := runScript(t.Context(), request, &limits, func(string) (*bytes.Reader, error) {
+		opens++
+		return bytes.NewReader([]byte("abc")), nil
+	})
+	requireReadError(t, err, FailureMessage)
+	if opens != 0 {
+		t.Fatalf("hashed %d files for a request refused by the message bound", opens)
+	}
+}
+
+// Preparation runs under the wall timer: with the clock already expired, the
+// parent must refuse the script without hashing a single file.
+func TestRunScriptWallClockCoversPreparation(t *testing.T) {
+	if err := SandboxSupported(); err != nil {
+		t.Skipf("sandbox unavailable: %v", err)
+	}
+	limits := DefaultSandboxLimits()
+	limits.MaxWallTime = time.Nanosecond
+	limits.MaxCPUTime = time.Second
+	request := &ScriptRequest{
+		Script:    []byte("pass"),
+		MaxSteps:  10,
+		FileIndex: []fileMetadata{{Name: "/data", Size: 3}},
+		Mutable:   []string{"/data"},
+	}
+	opens := 0
+	_, err := runScript(t.Context(), request, &limits, func(string) (*bytes.Reader, error) {
+		opens++
+		return bytes.NewReader([]byte("abc")), nil
+	})
+	requireReadError(t, err, FailureWallTime)
+	if opens != 0 {
+		t.Fatalf("hashed %d files with an expired wall clock", opens)
+	}
+}
+
+// The digest scan checks the context on every index entry, including files it
+// would skip: a canceled scan must not run to completion over ineligible files.
+func TestIndexDigestsChecksContextBetweenSkippedFiles(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	request := &ScriptRequest{
+		// /big is over the write bound, /ro is not mutable: neither is eligible.
+		FileIndex: []fileMetadata{{Name: "/big", Size: 1 << 20}, {Name: "/ro", Size: 3}},
+		Mutable:   []string{"/big"},
+	}
+	opens := 0
+	err := indexDigests(ctx, runCtx, request, 1<<10, func(string) (*bytes.Reader, error) {
+		opens++
+		return bytes.NewReader([]byte("abc")), nil
+	})
+	requireReadError(t, err, FailureCancelled)
+	if opens != 0 {
+		t.Fatalf("opened %d files after cancellation", opens)
+	}
+}
+
+// An expired wall clock during the scan is the script's wall time, not a
+// cancellation by the caller.
+func TestIndexDigestsReportsWallTimeWhenTimerExpires(t *testing.T) {
+	runCtx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
+	defer cancel()
+	time.Sleep(time.Millisecond)
+	request := &ScriptRequest{
+		FileIndex: []fileMetadata{{Name: "/data", Size: 3}},
+		Mutable:   []string{"/data"},
+	}
+	opens := 0
+	err := indexDigests(t.Context(), runCtx, request, 1<<10, func(string) (*bytes.Reader, error) {
+		opens++
+		return bytes.NewReader([]byte("abc")), nil
+	})
+	requireReadError(t, err, FailureWallTime)
+	if opens != 0 {
+		t.Fatalf("opened %d files after the wall clock expired", opens)
 	}
 }
 
