@@ -34,6 +34,10 @@ var errDynamicStringsLimit = errors.New("copied dynamic strings exceed the size 
 // for the end of its dynamic strings would scan more than maxStringScanWork bytes.
 var errDynamicScanLimit = errors.New("dynamic string scan exceeds the work limit")
 
+// errSearchPathLimit is the reason an object is refused when the search path
+// expanded from its RPATH/RUNPATH would exceed the size limit.
+var errSearchPathLimit = errors.New("expanded ELF search path exceeds the size limit")
+
 // errSectionNamesLimit is the reason an object is refused when the section names the
 // parser would copy out of its name table would together exceed the size limit.
 var errSectionNamesLimit = errors.New("copied section names exceed the size limit")

@@ -832,6 +832,60 @@ func TestCheck_EachExecutableSearchesItsOwnChain(t *testing.T) {
 	}
 }
 
+// A search path of repeated $ORIGIN tokens would materialize the object
+// directory once per token, so the expanded total is capped at the metadata
+// size limit before substitution: the object is refused, not expanded.
+func TestCheck_RejectsSearchPathExpansionBeyondLimit(t *testing.T) {
+	// A long object directory keeps the raw path small while the expanded
+	// total crosses the limit: 8300 "$ORIGIN" tokens under a ~1 KiB directory
+	// expand past 8 MiB from a raw path of about 58 KiB.
+	dir := "/" + strings.Repeat("d", 1023)
+	app := dir + "/app"
+	tree := vfs.New()
+	add(t, tree, app, build(t, elfSpec{
+		needed:  []string{"libc.so.6"},
+		runpath: strings.Repeat("$ORIGIN", 8300),
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "expanded ELF search path exceeds the size limit") {
+		t.Fatalf("error = %v, want the expanded search path limit", err)
+	}
+
+	// The same shape whose expansion stays within the limit is not refused
+	// for this reason; it still fails on the library it names.
+	tree = vfs.New()
+	add(t, tree, app, build(t, elfSpec{
+		needed:  []string{"libc.so.6"},
+		runpath: strings.Repeat("$ORIGIN", 100),
+	}))
+	err = closure.Check(tree, "linux/amd64")
+	if err != nil && strings.Contains(err.Error(), "expanded ELF search path exceeds the size limit") {
+		t.Fatalf("error = %v, want no expanded-search-path limit", err)
+	}
+}
+
+// The inherited chain is carried as a persistent list, so a long chain costs
+// one allocation per directory instead of a copy of the whole chain per step,
+// and the executable's RPATH still reaches the end of it.
+func TestCheck_InheritsRpathThroughALongChain(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	const depth = 64
+	addLibrary(t, tree, "/custom/lib0.so.1", build(t, elfSpec{}))
+	for i := 1; i <= depth; i++ {
+		addLibrary(t, tree, "/custom/lib"+strconv.Itoa(i)+".so.1",
+			build(t, elfSpec{needed: []string{"lib" + strconv.Itoa(i-1) + ".so.1"}}))
+	}
+	add(t, tree, "/opt/app/bin/app", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"lib" + strconv.Itoa(depth) + ".so.1"},
+		rpath:       "/custom",
+	}))
+	if err := closure.Check(tree, "linux/amd64"); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+}
+
 // A compressed section states its own uncompressed size, so a small file can ask the
 // parser for gigabytes. Refusing the claim keeps that an error in the image, where
 // letting debug/elf believe it would end the process instead.

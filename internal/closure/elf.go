@@ -12,14 +12,55 @@ import (
 	"github.com/matt-mai/vapor/internal/vfs"
 )
 
-// inherited is the RPATH chain an object inherits from the objects that loaded it.
+// inherited is the RPATH chain an object inherits from the objects that loaded
+// it, as a persistent list: extending a chain is one allocation per directory,
+// so a chain of any length is carried without copying the directories it
+// already holds. The head is the directory added last, so walking the list
+// yields the search path back to front and chainDirs reverses it.
+//
 // glibc consults a loader's DT_RPATH for that loader's own dependencies and for
 // everything they pull in, so a library is allowed to find its sibling through the
 // executable's RPATH. DT_RUNPATH is deliberately not inherited: it applies only to
 // the object that carries it.
-type inherited []string
+type inherited struct {
+	dir  string
+	next *inherited
+}
 
-func checkObject(tree *vfs.Tree, t target, p string, data io.ReaderAt, from inherited) []error {
+// extendChain returns from extended with own. Each directory of own is
+// prepended, so walking the result yields the new chain back to front.
+func extendChain(from *inherited, own []string) *inherited {
+	next := from
+	for _, dir := range own {
+		next = &inherited{dir: dir, next: next}
+	}
+	return next
+}
+
+// chainDirs returns the directories of a chain in search order: the root's
+// directories first, the object's own last.
+func chainDirs(from *inherited) []string {
+	var dirs []string
+	for c := from; c != nil; c = c.next {
+		dirs = append(dirs, c.dir)
+	}
+	slices.Reverse(dirs)
+	return dirs
+}
+
+// equalChains reports whether two chains hold the same directories in the same
+// order.
+func equalChains(a, b *inherited) bool {
+	for a != nil && b != nil {
+		if a.dir != b.dir {
+			return false
+		}
+		a, b = a.next, b.next
+	}
+	return a == nil && b == nil
+}
+
+func checkObject(tree *vfs.Tree, t target, p string, data io.ReaderAt, from *inherited) []error {
 	file, err := parse(data)
 	if err != nil {
 		return []error{fmt.Errorf("%s: %w", p, err)}
@@ -41,7 +82,7 @@ func checkObject(tree *vfs.Tree, t target, p string, data io.ReaderAt, from inhe
 // checkDynamic verifies the interpreter and every DT_NEEDED entry of an object
 // that already matched the platform. A problem that ends the check still returns
 // the problems found before it.
-func checkDynamic(tree *vfs.Tree, t target, p string, file *elf.File, from inherited) []error {
+func checkDynamic(tree *vfs.Tree, t target, p string, file *elf.File, from *inherited) []error {
 	interpreter, err := interpreterOf(file)
 	if err != nil {
 		return []error{err}
@@ -179,29 +220,53 @@ func interpreterOf(file *elf.File) (string, error) {
 // lexically, so "/opt/link/../lib" would become "/opt/lib" even when "/opt/link"
 // is a symlink and the loader would reach somewhere else entirely. Resolution
 // happens against the tree, where symlinks are known.
-func searchDirs(file *elf.File, t target, objectDir string, inherited []string) ([]string, error) {
+func searchDirs(file *elf.File, t target, objectDir string, from *inherited) ([]string, error) {
 	runpath, present, err := dynamicPaths(file, elf.DT_RUNPATH)
 	if err != nil {
 		return nil, err
 	}
-	dirs := runpath
-	if !present {
-		rpath, _, err := dynamicPaths(file, elf.DT_RPATH)
-		if err != nil {
-			return nil, err
+	var dirs []string
+	if present {
+		dirs = runpath
+	} else {
+		rpath, _, rpathErr := dynamicPaths(file, elf.DT_RPATH)
+		if rpathErr != nil {
+			return nil, rpathErr
 		}
-		dirs = slices.Concat(inherited, rpath)
+		dirs = append(chainDirs(from), rpath...)
 	}
-	expanded := expandDirs(dirs, objectDir)
-	expanded = append(expanded, []string{"/lib/" + t.triplet, "/usr/lib/" + t.triplet, "/lib", "/usr/lib"}...)
-	return expanded, nil
+	expanded, err := expandDirs(dirs, objectDir)
+	if err != nil {
+		return nil, err
+	}
+	return append(expanded, "/lib/"+t.triplet, "/usr/lib/"+t.triplet, "/lib", "/usr/lib"), nil
 }
 
 // expandDirs substitutes $ORIGIN and drops a directory that still holds a token,
-// because $LIB and $PLATFORM are not resolved.
-func expandDirs(dirs []string, objectDir string) []string {
+// because $LIB and $PLATFORM are not resolved. The expanded length of all
+// directories together is capped at the metadata size limit, and the cap is
+// applied before substituting: a path of repeated $ORIGIN tokens would
+// otherwise materialize the object directory once per token before any limit
+// could be checked.
+func expandDirs(dirs []string, objectDir string) ([]string, error) {
 	expanded := make([]string, 0, len(dirs))
+	total := 0
 	for _, dir := range dirs {
+		tokens := strings.Count(dir, "${ORIGIN}") + strings.Count(dir, "$ORIGIN")
+		growth := tokens * len(objectDir)
+		if tokens > 0 && strings.Contains(objectDir, "$") {
+			// An object directory that itself holds "$" leaves one in every
+			// directory substituted with it, so those are dropped below whatever
+			// they expand to; they are dropped without the copy.
+			growth = 0
+		}
+		total += len(dir) + growth
+		if total > maxMetadataSize {
+			return nil, errSearchPathLimit
+		}
+		if growth == 0 && tokens > 0 {
+			continue
+		}
 		dir = strings.ReplaceAll(dir, "${ORIGIN}", objectDir)
 		dir = strings.ReplaceAll(dir, "$ORIGIN", objectDir)
 		if strings.Contains(dir, "$") {
@@ -209,7 +274,7 @@ func expandDirs(dirs []string, objectDir string) []string {
 		}
 		expanded = append(expanded, dir)
 	}
-	return expanded
+	return expanded, nil
 }
 
 // dynamicPaths returns the entries of one dynamic tag and whether the tag is

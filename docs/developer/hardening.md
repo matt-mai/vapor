@@ -169,7 +169,10 @@ What it deliberately does not do:
 
 `$ORIGIN` and `RPATH`/`RUNPATH` are expanded with the filesystem's resolution rules,
 not by string joining, so an unusual layout is either resolved correctly or reported
-as unresolvable. The check reads immutable file data directly. Hard links share the
+as unresolvable. The expanded search path is bounded by the same 8 MiB limit as the
+metadata, counted before substitution, so a path of repeated `$ORIGIN` tokens is
+refused instead of materializing the object directory once per token. The check
+reads immutable file data directly. Hard links share the
 same bytes, but each path keeps its own `$ORIGIN`.
 
 An unresolved library usually means the slice set is missing something, or a package

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 
 	"github.com/matt-mai/vapor/internal/vfs"
 )
@@ -17,7 +16,7 @@ import (
 // own.
 type chain struct {
 	root string
-	dirs inherited
+	dirs *inherited
 }
 
 // inheritRpaths reports, for each object the loader can reach, the RPATH directories
@@ -85,14 +84,14 @@ func walkRoot(tree *vfs.Tree, t target, root string, objects map[string]*bytes.R
 // step is one object to expand with the RPATH chain its root gives it.
 type step struct {
 	path string
-	from inherited
+	from *inherited
 }
 
 // reachObject records the chain that reaches an object from this root, or checks it
 // when this root already reached the object by another chain. It reports whether the
 // object still has to be expanded by this root, which is exactly when the chain is the
 // first this root produced for it.
-func reachObject(tree *vfs.Tree, t target, root, from, resolved string, next inherited,
+func reachObject(tree *vfs.Tree, t target, root, from, resolved string, next *inherited,
 	reachable map[string]chain, objects map[string]*bytes.Reader,
 ) (bool, error) {
 	recorded, reached := reachable[resolved]
@@ -101,7 +100,7 @@ func reachObject(tree *vfs.Tree, t target, root, from, resolved string, next inh
 		return true, nil
 	}
 	if recorded.root == root {
-		if slices.Equal(recorded.dirs, next) {
+		if equalChains(recorded.dirs, next) {
 			return false, nil
 		}
 		return false, checkChain(tree, t, from, resolved, next, objects)
@@ -111,7 +110,7 @@ func reachObject(tree *vfs.Tree, t target, root, from, resolved string, next inh
 
 // checkChain reports whether an object can load its dependencies from the chain that
 // reached it from root.
-func checkChain(tree *vfs.Tree, t target, from, p string, dirs inherited,
+func checkChain(tree *vfs.Tree, t target, from, p string, dirs *inherited,
 	objects map[string]*bytes.Reader) error {
 	file, err := parse(objects[p])
 	if err != nil {
@@ -164,9 +163,9 @@ func loaderRoots(tree *vfs.Tree, objects map[string]*bytes.Reader) []string {
 // A dependency that exists but cannot be loaded is not followed: the loader would
 // refuse to map it, so nothing behind it is reached, and the object that needs it
 // reports the refusal in its own check.
-func loadedObjects(tree *vfs.Tree, t target, p string, from inherited,
+func loadedObjects(tree *vfs.Tree, t target, p string, from *inherited,
 	objects map[string]*bytes.Reader,
-) ([]string, inherited) {
+) ([]string, *inherited) {
 	file, err := parse(objects[p])
 	if err != nil {
 		return nil, from
@@ -179,7 +178,7 @@ func loadedObjects(tree *vfs.Tree, t target, p string, from inherited,
 	if err != nil {
 		return nil, from
 	}
-	next := append(append(inherited(nil), from...), own...)
+	next := extendChain(from, own)
 	needed, err := importedLibraries(file)
 	if err != nil {
 		return nil, next
@@ -205,5 +204,5 @@ func rpathDirs(file *elf.File, objectDir string) ([]string, error) {
 	if _, present, err := dynamicPaths(file, elf.DT_RUNPATH); err != nil || present {
 		return nil, err
 	}
-	return expandDirs(rpath, objectDir), nil
+	return expandDirs(rpath, objectDir)
 }
