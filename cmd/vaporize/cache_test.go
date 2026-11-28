@@ -426,6 +426,35 @@ func TestRun_CacheBundleRefusesAnInvalidDigest(t *testing.T) {
 	}
 }
 
+// A blob that changed on disk fails its digest check when the reader reaches the end of
+// the file. The bundle must fail then, and the failure must leave no published archive:
+// neither the output file nor the temporary file the exporter writes before renaming.
+func TestRun_CacheBundlePublishesNothingWhenACachedBlobFailsVerification(t *testing.T) {
+	t.Parallel()
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	damaged := filepath.Join(workspace.cacheDir, "sha256", workspace.digest[:2], workspace.digest)
+	if err := os.WriteFile(damaged, []byte("tampered content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(workspace.dir, "inputs.tar")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"cache", "bundle", workspace.lockPath, "--cache-dir", workspace.cacheDir,
+		"--output", bundlePath}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "failed SHA256 verification") {
+		t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+	}
+	if _, err := os.Lstat(bundlePath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("bundle published: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(workspace.dir, ".vapor-bundle-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("temporary bundle files left behind: %v", leftovers)
+	}
+}
+
 // A cache file at the right path is not the right content. Unbundling onto a damaged
 // blob used to count it as present and leave the build unable to replay its lock.
 func TestRun_CacheUnbundleRepairsADamagedBlob(t *testing.T) {
