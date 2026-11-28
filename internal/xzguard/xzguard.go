@@ -11,6 +11,12 @@
 // block header. A payload whose blocks ask for more than the caller allows is
 // rejected before a decoder exists, so the allocation never happens. Nothing is
 // decompressed.
+//
+// Blocks are located the way the decoder locates them, by walking each block's
+// LZMA2 chunk headers, not by trusting the index. Otherwise a payload could hide
+// an over-limit block header inside another block's data and make the index
+// point past it, so that Check validated one header and the decoder allocated
+// from another. A stream whose index disagrees with the walk is rejected.
 package xzguard
 
 import (
@@ -105,19 +111,37 @@ func checkStream(data []byte, limit int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	offset := start + streamHeaderLen
-	for i, size := range blocks {
-		if err := checkBlock(data[offset:], limit, i); err != nil {
-			return 0, err
-		}
-		// Alignment is proven by the next block's header checksum: a wrong
-		// unpadded size lands on bytes that are not a valid header.
-		offset += size + blockPadding(size)
+	checks, err := checkLength(flags)
+	if err != nil {
+		return 0, err
 	}
-	if offset != indexStart {
-		return 0, fmt.Errorf("%w: blocks end at offset %d, index starts at %d", errCorrupt, offset, indexStart)
+	if err := checkBlocks(data, start, indexStart, limit, checks, blocks); err != nil {
+		return 0, err
 	}
 	return start, nil
+}
+
+// checkBlocks walks every block in order and holds its real extent against the
+// index record.
+func checkBlocks(data []byte, start, indexStart, limit, checks int, blocks []int) error {
+	offset := start + streamHeaderLen
+	for i := range blocks {
+		if offset > indexStart {
+			return fmt.Errorf("%w: block %d runs past the index", errCorrupt, i)
+		}
+		size, err := checkBlock(data, offset, indexStart, limit, checks, i)
+		if err != nil {
+			return err
+		}
+		if size != blocks[i] {
+			return fmt.Errorf("%w: block %d occupies %d bytes, index says %d",
+				errCorrupt, i, size, blocks[i])
+		}
+		offset += size + blockPadding(size)
+	}
+	// Matching every record leaves nothing between the last block and the index:
+	// streamStart placed the stream using the same sizes.
+	return nil
 }
 
 // streamIndex validates the footer and returns where the index starts and which
@@ -222,21 +246,91 @@ func readUnpaddedSize(reader *byteReader, span int) (int, error) {
 	return int(value), nil //nolint:gosec // bounded by span just above.
 }
 
-// checkBlock validates one block header and enforces its dictionary size.
-func checkBlock(data []byte, limit, index int) error {
-	header, flags, err := blockHeader(data, index)
+// checkBlock validates one block and enforces its dictionary size. It returns
+// the unpadded size the block really occupies, so the caller can hold it against
+// the index.
+func checkBlock(data []byte, offset, end, limit, checks, index int) (int, error) {
+	header, flags, err := blockHeader(data[offset:end], index)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	dictionary, err := filterDictionary(header[2:len(header)-blockCRCLen], flags, index)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if dictionary > int64(limit) {
-		return fmt.Errorf("xz: block %d declares a %d MiB dictionary, over the %d MiB limit",
+		return 0, fmt.Errorf("xz: block %d declares a %d MiB dictionary, over the %d MiB limit",
 			index, dictionary>>20, int64(limit)>>20)
 	}
-	return nil
+	compressed, err := lzma2Size(data[offset+len(header) : end])
+	if err != nil {
+		return 0, fmt.Errorf("block %d: %w", index, err)
+	}
+	return len(header) + compressed + checks, nil
+}
+
+// lzma2Size returns how many bytes the LZMA2 chunk stream at the start of data
+// occupies, including its end-of-stream chunk. The decoder finds the end of a
+// block from the same chunk headers, so this is the only extent both sides agree
+// on.
+func lzma2Size(data []byte) (int, error) {
+	pos := 0
+	for {
+		if pos >= len(data) {
+			return 0, errTruncated
+		}
+		head, length, last, err := chunkExtent(data[pos:])
+		if err != nil {
+			return 0, err
+		}
+		if length > len(data)-pos-head {
+			return 0, errTruncated
+		}
+		pos += head + length
+		if last {
+			return pos, nil
+		}
+	}
+}
+
+// chunkExtent reads one LZMA2 chunk header and returns its header length, the
+// bytes of data that follow it, and whether it ends the stream.
+func chunkExtent(data []byte) (head, length int, last bool, err error) {
+	switch b := data[0]; {
+	case b == 0:
+		return 1, 0, true, nil
+	case b < 3: // A stored chunk carries a 16-bit length after its type.
+		if len(data) < 3 {
+			return 0, 0, false, errTruncated
+		}
+		return 3, int(binary.BigEndian.Uint16(data[1:])) + 1, false, nil
+	case b >= 0x80: // A compressed chunk carries its compressed length.
+		head = 5
+		if b&0x40 != 0 { // The type also resets the properties, adding a byte.
+			head = 6
+		}
+		if len(data) < head {
+			return 0, 0, false, errTruncated
+		}
+		return head, int(binary.BigEndian.Uint16(data[3:])) + 1, false, nil
+	default:
+		return 0, 0, false, fmt.Errorf("%w: LZMA2 chunk type %#x", errCorrupt, b)
+	}
+}
+
+// checkLength returns how many bytes a block's check occupies.
+func checkLength(flags byte) (int, error) {
+	switch flags {
+	case 0x00:
+		return 0, nil
+	case 0x01:
+		return 4, nil
+	case 0x04:
+		return 8, nil
+	case 0x0a:
+		return 32, nil
+	}
+	return 0, fmt.Errorf("%w: unsupported stream check %#x", errCorrupt, flags)
 }
 
 // blockHeader validates one block header and returns it with its flags.
