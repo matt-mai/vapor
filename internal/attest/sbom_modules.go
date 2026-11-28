@@ -34,8 +34,10 @@ type moduleEcosystem struct {
 	// directory. Empty when they sit beside the manifest.
 	root string
 	// files overrides root when a manifest holds several modules whose content sits at
-	// a path each of them names.
-	files func(tree *vfs.Tree, manifest string, stated moduleName, entries []vfs.Entry) []string
+	// a path each of them names. all is every module the same manifest states, so one
+	// module can leave another's files to it.
+	files func(tree *vfs.Tree, manifest string, stated moduleName, all []moduleName,
+		entries []vfs.Entry) []string
 }
 
 // moduleName is the identity one manifest states.
@@ -203,7 +205,7 @@ func recordManifests(tree *vfs.Tree, entry *vfs.Entry, entries []vfs.Entry,
 		for _, current := range stated {
 			found := &module{kind: ecosystem.kind, namespace: current.namespace,
 				name: current.name, version: current.version}
-			files := rootOf(tree, entry.Path, ecosystem, current, entries)
+			files := rootOf(tree, entry.Path, ecosystem, current, stated, entries)
 			if existing, taken := seen[found.key()]; taken {
 				// The same module installed at two paths is one package; both file sets
 				// belong to it, because both are in the image.
@@ -220,10 +222,10 @@ func recordManifests(tree *vfs.Tree, entry *vfs.Entry, entries []vfs.Entry,
 // rootOf lists the files of one module: the entries under the directory its manifest
 // declares, or the manifest itself when the ecosystem keeps nothing else.
 func rootOf(tree *vfs.Tree, manifest string, ecosystem *moduleEcosystem, stated moduleName,
-	entries []vfs.Entry,
+	all []moduleName, entries []vfs.Entry,
 ) []string {
 	if ecosystem.files != nil {
-		return ecosystem.files(tree, manifest, stated, entries)
+		return ecosystem.files(tree, manifest, stated, all, entries)
 	}
 	root := path.Dir(manifest)
 	if ecosystem.root != "" {
@@ -549,28 +551,37 @@ func parseGoModulesTxt(data []byte) ([]moduleName, error) {
 	return stated, nil
 }
 
+// goVersionShape matches the version a module replacement states, which is always a
+// semantic version tag. A local replacement path may hold spaces, so of the words after
+// the arrow only a trailing one shaped like a version is the version; the rest of the
+// line is the path.
+var goVersionShape = regexp.MustCompile(`^v\d+\.\d+\.\d+`)
+
 // goHeader reads one module header. The module named is the one whose bytes are in the
 // tree: a replacement with a version is the module that was actually vendored, so it is
 // named under its own path and version, which is what an advisory is filed against. A
 // filesystem replacement has no published version to name, so it keeps the original path
 // and states no version rather than repeating the requirement the build replaced.
 func goHeader(header string) moduleName {
-	words := strings.Fields(header)
+	// The arrow splits the required module from its replacement before any field
+	// splitting, because a local replacement path may itself hold spaces.
+	required, replacement, replaced := strings.Cut(header, "=>")
+	words := strings.Fields(required)
 	if len(words) == 0 {
 		return moduleName{}
 	}
 	modulePath, version := words[0], ""
-	words = words[1:]
-	if len(words) > 0 && words[0] != "=>" {
-		version = words[0]
-		words = words[1:]
+	if len(words) > 1 {
+		version = words[1]
 	}
-	replacement, replacementVersion := "", ""
-	if len(words) >= 2 && words[0] == "=>" {
-		replacement = words[1]
-		if len(words) > 2 {
-			replacementVersion = words[2]
-		}
+	if !replaced {
+		return goName(modulePath, version)
+	}
+	replacement, replacementVersion := strings.TrimSpace(replacement), ""
+	if fields := strings.Fields(replacement); len(fields) > 1 &&
+		goVersionShape.MatchString(fields[len(fields)-1]) {
+		replacementVersion = fields[len(fields)-1]
+		replacement = strings.TrimSpace(strings.TrimSuffix(replacement, replacementVersion))
 	}
 	if replacement != "" && replacementVersion != "" {
 		named := goName(replacement, replacementVersion)
@@ -600,7 +611,7 @@ func goName(modulePath, version string) moduleName {
 // belong to it: two distributions sharing a site-packages directory otherwise claim each
 // other, and the interpreter's own tree as well. Without a RECORD, only the metadata
 // directory is known to be the distribution's, so nothing else is claimed.
-func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, entries []vfs.Entry) []string {
+func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, _ []moduleName, entries []vfs.Entry) []string {
 	metadata := path.Dir(manifest)
 	recorded := pythonRecord(tree, metadata)
 	prefix := metadata + "/"
@@ -669,22 +680,53 @@ func unrecordPath(name string) string {
 
 // golangFiles lists the files of one vendored Go module, which sit in a directory named by
 // the module path rather than beside the vendor list. A replaced module keeps the directory
-// of the path it replaced.
-func golangFiles(_ *vfs.Tree, manifest string, stated moduleName, entries []vfs.Entry) []string {
-	modulePath := stated.vendorPath
-	if modulePath == "" {
-		modulePath = path.Join(stated.namespace, stated.name)
-	}
-	root := path.Join(path.Dir(manifest), modulePath)
-	prefix := root + "/"
+// of the path it replaced. A nested module's directory sits below another module's, and
+// the deeper module claims its own files, so they are not listed for both.
+func golangFiles(_ *vfs.Tree, manifest string, stated moduleName, all []moduleName,
+	entries []vfs.Entry,
+) []string {
+	vendorDir := path.Dir(manifest)
+	prefix := path.Join(vendorDir, goVendorPath(stated)) + "/"
+	nested := nestedModules(vendorDir, prefix, all)
 	found := make([]string, 0)
 	for position := range entries {
-		if entries[position].Kind != vfs.File {
-			continue
-		}
-		if strings.HasPrefix(entries[position].Path, prefix) {
-			found = append(found, entries[position].Path)
+		current := entries[position].Path
+		if entries[position].Kind == vfs.File && strings.HasPrefix(current, prefix) &&
+			!withinAny(current, nested) {
+			found = append(found, current)
 		}
 	}
 	return found
+}
+
+// nestedModules lists the directories of the stated modules that sit below prefix, so the
+// files under them belong to those deeper modules rather than to the one at prefix.
+func nestedModules(vendorDir, prefix string, all []moduleName) []string {
+	nested := make([]string, 0)
+	for _, other := range all {
+		otherRoot := path.Join(vendorDir, goVendorPath(other))
+		if otherRoot+"/" != prefix && strings.HasPrefix(otherRoot, prefix) {
+			nested = append(nested, otherRoot+"/")
+		}
+	}
+	return nested
+}
+
+// withinAny reports whether a path sits under one of the directories.
+func withinAny(file string, dirs []string) bool {
+	for _, dir := range dirs {
+		if strings.HasPrefix(file, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// goVendorPath is the module path whose directory holds a module's files: a replaced
+// module keeps the directory of the path it replaced.
+func goVendorPath(stated moduleName) string {
+	if stated.vendorPath != "" {
+		return stated.vendorPath
+	}
+	return path.Join(stated.namespace, stated.name)
 }

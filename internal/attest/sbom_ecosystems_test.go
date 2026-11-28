@@ -212,6 +212,83 @@ github.com/pkg/errors
 	}
 }
 
+// TestSBOMReadsAGoLocalReplacementPathWithSpaces pins that a filesystem replacement whose
+// path holds spaces is read as one path, not cut into a replacement and a version.
+func TestSBOMReadsAGoLocalReplacementPathWithSpaces(t *testing.T) {
+	const vendorList = `# example.com/local v1.2.0 => /home/builder/my projects/local
+## explicit; go 1.22
+example.com/local
+`
+	tree := vfs.New()
+	files := map[string]string{
+		"/app/vendor/modules.txt":                vendorList,
+		"/app/vendor/example.com/local/local.go": "package local\n",
+	}
+	for file, content := range files {
+		if err := tree.File(file, []byte(content), vfs.Attrs{Mode: 0o644,
+			Origin: vfs.Origin{Path: "filesystem.paths"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	document := documents(t, &attest.SBOMInput{
+		Name: "vendor-image", Platform: "linux/amd64",
+		Subject: "sha256:" + strings.Repeat("ab", 32), Tree: tree,
+	})
+	stated := packagesNamed(t, document, "local")
+	if len(stated) != 1 {
+		t.Fatalf("document states %d local packages, want 1", len(stated))
+	}
+	if got := locatorOf(t, stated[0]); got != "pkg:golang/example.com/local" {
+		t.Errorf("purl = %q, want %q", got, "pkg:golang/example.com/local")
+	}
+	if got, _ := stated[0]["versionInfo"].(string); got != "" {
+		t.Errorf("versionInfo = %q, want none", got)
+	}
+	owned := filesOf(t, document, "local")
+	if !owned["SPDXRef-File--app-vendor-example.com-local-local.go"] {
+		t.Errorf("local does not contain its own file; it contains %v", keysOf(owned))
+	}
+}
+
+// TestSBOMGivesANestedGoModuleItsOwnFiles pins that when one vendored module's path sits
+// below another's, the deeper module claims its files and the outer one does not.
+func TestSBOMGivesANestedGoModuleItsOwnFiles(t *testing.T) {
+	const vendorList = `# example.com/mod v1.0.0
+## explicit; go 1.22
+example.com/mod
+# example.com/mod/sub v0.3.0
+## explicit; go 1.22
+example.com/mod/sub
+`
+	tree := vfs.New()
+	files := map[string]string{
+		"/app/vendor/modules.txt":                vendorList,
+		"/app/vendor/example.com/mod/mod.go":     "package mod\n",
+		"/app/vendor/example.com/mod/sub/sub.go": "package sub\n",
+	}
+	for file, content := range files {
+		if err := tree.File(file, []byte(content), vfs.Attrs{Mode: 0o644,
+			Origin: vfs.Origin{Path: "filesystem.paths"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	document := documents(t, &attest.SBOMInput{
+		Name: "vendor-image", Platform: "linux/amd64",
+		Subject: "sha256:" + strings.Repeat("ab", 32), Tree: tree,
+	})
+	modFiles := filesOf(t, document, "mod")
+	if !modFiles["SPDXRef-File--app-vendor-example.com-mod-mod.go"] {
+		t.Errorf("mod does not contain its own file; it contains %v", keysOf(modFiles))
+	}
+	if modFiles["SPDXRef-File--app-vendor-example.com-mod-sub-sub.go"] {
+		t.Errorf("mod also contains the nested module's file; it contains %v", keysOf(modFiles))
+	}
+	subFiles := filesOf(t, document, "sub")
+	if !subFiles["SPDXRef-File--app-vendor-example.com-mod-sub-sub.go"] {
+		t.Errorf("sub does not contain its own file; it contains %v", keysOf(subFiles))
+	}
+}
+
 // TestSBOMIgnoresAManifestThatIsTooLarge refuses to read an oversized file as metadata.
 func TestSBOMIgnoresAManifestThatIsTooLarge(t *testing.T) {
 	tree := vfs.New()
