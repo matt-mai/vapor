@@ -31,7 +31,7 @@ const MaxArchiveDecompressedSize int64 = MaxTreeContentSize + MaxTreeEntries*(Ma
 const MaxArchiveHeaders = MaxTreeEntries + 1
 
 // directoryChunkSize bounds how many directory entries one read returns, so
-// the entry limit can stop the walk while only a chunk is past it.
+// the walk holds only one chunk of names in memory at a time.
 const directoryChunkSize = 64
 
 // BlobStore publishes verified content-addressed bytes while ctx is live.
@@ -128,8 +128,9 @@ func readDirectoryEntries(root *os.Root, store BlobStore) ([]Entry, error) {
 
 // directoryWalk enumerates a catalogue directory in bounded chunks. fs.WalkDir
 // reads and sorts a whole directory before the first callback, so its entry
-// limit could only fire after the full enumeration; reading chunk by chunk
-// lets the limit stop the walk while at most one chunk is past it.
+// limit could only fire after the full enumeration; charging the limit before
+// each entry is processed stops the walk before an over-limit entry is read
+// or cached.
 type directoryWalk struct {
 	root       *os.Root
 	store      BlobStore
@@ -160,9 +161,6 @@ func (w *directoryWalk) run(dir string) error {
 }
 
 func (w *directoryWalk) runChunk(dir string, chunk []fs.DirEntry) error {
-	if len(chunk) > 0 && len(w.entries) >= w.maxEntries {
-		return fmt.Errorf("catalogue tree has more than %d entries", w.maxEntries)
-	}
 	slices.SortFunc(chunk, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	for _, item := range chunk {
 		if err := w.runEntry(dir, item); err != nil {
@@ -173,6 +171,11 @@ func (w *directoryWalk) runChunk(dir string, chunk []fs.DirEntry) error {
 }
 
 func (w *directoryWalk) runEntry(dir string, item fs.DirEntry) error {
+	// Charge the entry before doing its work: a file past the limit must be
+	// rejected without being read or cached.
+	if len(w.entries) >= w.maxEntries {
+		return fmt.Errorf("catalogue tree has more than %d entries", w.maxEntries)
+	}
 	name := path.Join(dir, item.Name())
 	entry, err := snapshotDirectoryEntry(w.root, name, &w.budget, w.store)
 	if err != nil {
@@ -351,7 +354,9 @@ const tarBlockSize = 512
 // into the following entry, so counting only returned entries would miss
 // them; walking the blocks counts each metadata header as it is read. The
 // size field of each header says how many data blocks follow, which keeps the
-// block walk in step with the tar.Reader.
+// block walk in step with the tar.Reader — except that a size record in a PAX
+// extended header replaces the next entry's own size field, which the walk
+// honors.
 type headerCountingReader struct {
 	reader     io.Reader
 	maxHeaders int
@@ -359,6 +364,14 @@ type headerCountingReader struct {
 	// dataBlocksLeft counts 512-byte data blocks still to pass through before
 	// the next header block.
 	dataBlocksLeft int64
+	// pax scans the data blocks of a PAX extended header for a size record;
+	// paxScanLeft counts those blocks still to pass through.
+	pax         paxSizeScanner
+	paxScanLeft int64
+	// paxSize and hasPaxSize carry the scanned size record to the next entry
+	// header, like the tar.Reader's merge of PAX records.
+	paxSize    int64
+	hasPaxSize bool
 	// endSeen marks the first all-zero end-of-archive block; nothing after it
 	// is processed as a header.
 	endSeen  bool
@@ -400,6 +413,13 @@ func (r *headerCountingReader) Read(p []byte) (int, error) {
 func (r *headerCountingReader) classifyBlock() error {
 	if r.dataBlocksLeft > 0 {
 		r.dataBlocksLeft--
+		if r.paxScanLeft > 0 {
+			r.paxScanLeft--
+			r.pax.feed(r.block[:])
+			if r.paxScanLeft == 0 && r.pax.found {
+				r.paxSize, r.hasPaxSize = r.pax.size, true
+			}
+		}
 		return nil
 	}
 	if r.endSeen || isZeroBlock(r.block[:]) {
@@ -410,8 +430,130 @@ func (r *headerCountingReader) classifyBlock() error {
 	if r.headers > r.maxHeaders {
 		return fmt.Errorf("catalogue archive has more than %d headers: %w", r.maxHeaders, errTooManyArchiveHeaders)
 	}
-	r.dataBlocksLeft = (tarEntrySize(r.block[124:136]) + tarBlockSize - 1) / tarBlockSize
+	size := tarEntrySize(r.block[124:136])
+	switch {
+	case r.block[156] == tar.TypeXHeader:
+		// The data blocks of this PAX header carry its records; scan them for
+		// a size record that the tar.Reader applies to the next entry.
+		r.pax = paxSizeScanner{}
+		r.paxScanLeft = (size + tarBlockSize - 1) / tarBlockSize
+	case r.hasPaxSize && !isMetaTypeFlag(r.block[156]):
+		// The tar.Reader merges the PAX records into this entry, so the
+		// scanned size, not this header's own size field, says how many data
+		// blocks follow it.
+		size = r.paxSize
+	}
+	r.hasPaxSize = false
+	r.dataBlocksLeft = (size + tarBlockSize - 1) / tarBlockSize
 	return nil
+}
+
+// isMetaTypeFlag reports whether a typeflag belongs to a metadata header whose
+// data blocks are sized by its own size field, matching the tar.Reader's
+// header-only types.
+func isMetaTypeFlag(flag byte) bool {
+	switch flag {
+	case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink, tar.TypeGNUSparse:
+		return true
+	}
+	return false
+}
+
+// paxSizeKey is the PAX record that overrides an entry's size.
+const paxSizeKey = "size"
+
+// paxSizeScanner reads a stream of PAX metadata blocks and keeps the value of
+// the last "size" record. Records are "<length> <key>=<value>\n" with the
+// length counting the whole record, so the scanner works byte by byte without
+// buffering: a hostile length field cannot make it allocate.
+type paxSizeScanner struct {
+	// state 0 reads a record's length prefix, state 1 reads its body.
+	state      int
+	broken     bool
+	length     int64
+	digits     int
+	recordLeft int64
+	keyPos     int
+	keyIsSize  bool
+	inValue    bool
+	value      int64
+	found      bool
+	size       int64
+}
+
+func (s *paxSizeScanner) feed(block []byte) {
+	for _, b := range block {
+		if s.broken {
+			return
+		}
+		if s.state == 0 {
+			s.feedLength(b)
+		} else {
+			s.feedBody(b)
+		}
+	}
+}
+
+func (s *paxSizeScanner) feedLength(b byte) {
+	switch {
+	case b >= '0' && b <= '9':
+		s.digits++
+		s.length = s.length*10 + int64(b-'0')
+		if s.length < 0 {
+			s.length = 1 << 40
+		}
+	case b == ' ' && s.length > int64(s.digits)+1:
+		s.recordLeft = s.length - int64(s.digits) - 1
+		s.keyPos, s.keyIsSize, s.inValue, s.value = 0, true, false, 0
+		s.state = 1
+	default:
+		// Malformed stream; the tar.Reader rejects the archive anyway.
+		s.broken = true
+	}
+}
+
+func (s *paxSizeScanner) feedBody(b byte) {
+	s.recordLeft--
+	if s.recordLeft < 0 {
+		s.broken = true
+		return
+	}
+	if !s.inValue {
+		s.feedKey(b)
+	} else {
+		s.feedValue(b)
+	}
+	if s.recordLeft == 0 {
+		s.endRecord()
+	}
+}
+
+func (s *paxSizeScanner) feedKey(b byte) {
+	switch {
+	case b == '=':
+		s.inValue = true
+	case s.keyPos < len(paxSizeKey) && b == paxSizeKey[s.keyPos]:
+		s.keyPos++
+	default:
+		s.keyIsSize = false
+	}
+}
+
+func (s *paxSizeScanner) feedValue(b byte) {
+	if s.keyIsSize && s.keyPos == len(paxSizeKey) && b >= '0' && b <= '9' {
+		s.value = s.value*10 + int64(b-'0')
+		if s.value < 0 {
+			s.value = 1 << 40
+		}
+	}
+}
+
+func (s *paxSizeScanner) endRecord() {
+	if s.inValue && s.keyIsSize && s.keyPos == len(paxSizeKey) {
+		s.found = true
+		s.size = s.value
+	}
+	s.state, s.length, s.digits = 0, 0, 0
 }
 
 func isZeroBlock(block []byte) bool {

@@ -154,3 +154,152 @@ func TestDirectoryWalkStopsAtEntryLimit(t *testing.T) {
 		t.Fatalf("directory at the entry limit rejected: %v", err)
 	}
 }
+
+// The entry limit must be charged before an entry's work: with a chunk size
+// of three and a limit of four, the limit is crossed mid-chunk, and the fifth
+// file must be rejected without being read or cached — not cached first and
+// rejected afterwards.
+func TestDirectoryWalkChargesEntryBeforeWork(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for i := range 10 {
+		name := filepath.Join(dir, fmt.Sprintf("file-%02d", i))
+		if err := os.WriteFile(name, []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	store := &countingStore{}
+	walk := &directoryWalk{
+		root:       root,
+		store:      store,
+		maxEntries: 4,
+		chunkSize:  3,
+		entries:    make([]Entry, 0, 3),
+		budget:     MaxTreeContentSize,
+	}
+	walkErr := walk.run(".")
+	if walkErr == nil || !strings.Contains(walkErr.Error(), "more than 4 entries") {
+		t.Fatalf("error = %v, want the entry bound", walkErr)
+	}
+	if store.stored != 4 {
+		t.Fatalf("cached %d files, want the over-limit file charged before its work and 4 cached", store.stored)
+	}
+}
+
+// tarHeaderBlock builds one raw 512-byte tar header block with a valid
+// checksum, for archives the archive/tar writer cannot produce itself.
+func tarHeaderBlock(name string, typeflag byte, size int64) [tarBlockSize]byte {
+	var block [tarBlockSize]byte
+	copy(block[0:100], name)
+	copy(block[100:108], "0000644\x00")
+	copy(block[108:116], "0000000\x00")
+	copy(block[116:124], "0000000\x00")
+	copy(block[124:136], fmt.Sprintf("%011o\x00", size))
+	copy(block[136:148], "00000000000\x00")
+	block[156] = typeflag
+	copy(block[257:263], "ustar\x00")
+	copy(block[263:265], "00")
+	for i := 148; i < 156; i++ {
+		block[i] = ' '
+	}
+	var sum int64
+	for _, b := range block[:] {
+		sum += int64(b)
+	}
+	copy(block[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	return block
+}
+
+// paxRecords builds PAX extended-header data holding the given records in
+// "<length> <key>=<value>\n" form. The header's size field must count only
+// these bytes; block padding on disk is added separately.
+func paxRecords(records ...string) []byte {
+	var data []byte
+	for _, record := range records {
+		body := record + "\n"
+		length := len(body) + 1
+		for {
+			full := fmt.Sprintf("%d %s", length, body)
+			if len(full) == length {
+				data = append(data, full...)
+				break
+			}
+			length = len(full)
+		}
+	}
+	return data
+}
+
+// appendPadded writes data followed by zero padding up to a block boundary.
+func appendPadded(buffer *bytes.Buffer, data []byte) {
+	buffer.Write(data)
+	for buffer.Len()%tarBlockSize != 0 {
+		buffer.WriteByte(0)
+	}
+}
+
+// The tar.Reader merges a PAX extended header's records into the next entry,
+// so a "size" record replaces that entry's own size field when its data length
+// is decided. The header bound must walk the blocks with the parser's size:
+// with the override larger than the header's size field, the entry's data
+// blocks must pass as data, not be counted as headers.
+func TestSnapshotArchiveHeaderLimitHonorsPAXSizeOverride(t *testing.T) {
+	t.Parallel()
+	store, err := cache.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The PAX size record says 600 while the entry's own size field says 0;
+	// the entry's 600 bytes of data occupy two blocks.
+	var larger bytes.Buffer
+	pax := paxRecords("size=600")
+	block := tarHeaderBlock("pax", tar.TypeXHeader, int64(len(pax)))
+	larger.Write(block[:])
+	appendPadded(&larger, pax)
+	block = tarHeaderBlock("a", tar.TypeReg, 0)
+	larger.Write(block[:])
+	appendPadded(&larger, bytes.Repeat([]byte("x"), 600))
+	block = tarHeaderBlock("b", tar.TypeReg, 1)
+	larger.Write(block[:])
+	appendPadded(&larger, []byte("y"))
+	larger.Write(make([]byte, 2*tarBlockSize))
+	// The override keeps the real header count at three: pax, a, b.
+	tree, err := snapshotArchiveWithHeaderLimit(context.Background(), larger.Bytes(), store, 3)
+	if err != nil {
+		t.Fatalf("archive at the header limit rejected: %v", err)
+	}
+	entries := tree.Entries()
+	if len(entries) != 2 || entries[0].Path != "a" || entries[0].Size != 600 ||
+		entries[1].Path != "b" || entries[1].Size != 1 {
+		t.Fatalf("entries = %#v, want a (600 bytes) and b (1 byte)", entries)
+	}
+
+	// The override says 10 while the entry's own size field says 2048 (four
+	// blocks), but only one data block follows on disk. The directory headers
+	// after it must still be counted: at a limit of four this archive has
+	// seven headers and must be rejected.
+	var smaller bytes.Buffer
+	pax = paxRecords("size=10")
+	block = tarHeaderBlock("pax", tar.TypeXHeader, int64(len(pax)))
+	smaller.Write(block[:])
+	appendPadded(&smaller, pax)
+	block = tarHeaderBlock("a", tar.TypeReg, 2048)
+	smaller.Write(block[:])
+	appendPadded(&smaller, bytes.Repeat([]byte("x"), 10))
+	for i := range 5 {
+		block = tarHeaderBlock(fmt.Sprintf("d%d", i), tar.TypeDir, 0)
+		smaller.Write(block[:])
+	}
+	smaller.Write(make([]byte, 2*tarBlockSize))
+	_, limitErr := snapshotArchiveWithHeaderLimit(context.Background(), smaller.Bytes(), store, 4)
+	if limitErr == nil || !strings.Contains(limitErr.Error(), "headers") {
+		t.Fatalf("error = %v, want the header bound", limitErr)
+	}
+}
