@@ -128,9 +128,12 @@ case "$1" in
             [ "${RUN_FAILS:-0}" = 1 ] && exit 125
             if [ -n "${HANG_RUN:-}" ]; then
                 # A wedged engine can ignore TERM; only the kill grace stops it.
-                # Log the branch so the test can prove it was actually reached.
-                echo 'run: wedged, ignoring TERM' >> "$ENGINE_LOG"
+                # Ignore TERM first (SIG_IGN survives the exec below), then log
+                # the branch and record the pid, so the test can prove the
+                # wedged process itself was killed once the grace had passed.
                 trap '' TERM
+                echo 'run: wedged, ignoring TERM' >> "$ENGINE_LOG"
+                echo $$ > "$HANG_PID_FILE"
                 exec sleep 30
             fi
             printf 'serving-container\n' > "$cidfile"
@@ -192,6 +195,34 @@ run_engine() {
     }
 }
 
+# Every engine call must go through the wrapper with exactly the arguments the
+# runner derives from the environment: the kill grace and one of the two bounds.
+# The mock timeout logs the bound it was given and then execs the call, so every
+# engine line must also be exactly the arguments of one timeout line: a call that
+# bypassed the wrapper has no matching timeout line.
+assert_wrapped() {
+    local grace=${E2E_KILL_GRACE:-10} run_bound=${E2E_RUN_TIMEOUT:-120} image_bound=${E2E_IMAGE_TIMEOUT:-600}
+    if grep '^timeout ' "$ENGINE_LOG" |
+        grep -qvE -- "^timeout -k $grace ($run_bound|$image_bound) "; then
+        echo "an engine call was not wrapped as 'timeout -k $grace <bound> ...'" >&2
+        cat "$ENGINE_LOG" >&2
+        exit 1
+    fi
+    local engine_calls wrapped
+    engine_calls=$(grep -v '^timeout ' "$ENGINE_LOG" | LC_ALL=C sort)
+    if [ -z "$engine_calls" ]; then
+        echo 'no engine call was logged at all' >&2
+        cat "$ENGINE_LOG" >&2
+        exit 1
+    fi
+    wrapped=$(sed -n 's/^timeout -k [^ ]* [^ ]* [^ ]* //p' "$ENGINE_LOG" | LC_ALL=C sort)
+    if [ "$wrapped" != "$engine_calls" ]; then
+        echo 'an engine call bypassed the timeout wrapper' >&2
+        cat "$ENGINE_LOG" >&2
+        exit 1
+    fi
+}
+
 # A failed run removes the containers it started, detached and foreground alike, by
 # the ids the engine reported, and leaves no staging directory behind.
 run_engine
@@ -205,27 +236,9 @@ grep -Fxq 'rm -f foreground-container' "$ENGINE_LOG" || {
     cat "$ENGINE_LOG" >&2
     exit 1
 }
-# Every engine call went through timeout with a kill grace, so a call that ignores
-# TERM still dies instead of hanging the run. The mock timeout logs the wrapped
-# command and then execs it, so every engine line must be exactly the arguments of
-# one timeout line: a call that bypassed the wrapper has no matching timeout line.
-if grep '^timeout ' "$ENGINE_LOG" | grep -qv -- '-k '; then
-    echo 'an engine call was bounded without a kill grace' >&2
-    cat "$ENGINE_LOG" >&2
-    exit 1
-fi
-engine_calls=$(grep -v '^timeout ' "$ENGINE_LOG" | LC_ALL=C sort)
-if [ -z "$engine_calls" ]; then
-    echo 'no engine call was logged at all' >&2
-    cat "$ENGINE_LOG" >&2
-    exit 1
-fi
-wrapped=$(sed -n 's/^timeout -k [^ ]* [^ ]* [^ ]* //p' "$ENGINE_LOG" | LC_ALL=C sort)
-if [ "$wrapped" != "$engine_calls" ]; then
-    echo 'an engine call bypassed the timeout wrapper' >&2
-    cat "$ENGINE_LOG" >&2
-    exit 1
-fi
+# Every engine call went through the timeout wrapper with a kill grace, so a call
+# that ignores TERM still dies instead of hanging the run.
+assert_wrapped
 if grep -Fq 'vapor-e2e-' "$ENGINE_LOG" || [ -n "$(ls -d "$tmp/testdata/e2e/.work/containers."* 2>/dev/null)" ]; then
     echo 'cleanup removed a fixed container name or left the id directory behind' >&2
     cat "$ENGINE_LOG" >&2
@@ -254,6 +267,7 @@ if grep -F 'rm -f' "$ENGINE_LOG" | grep -Fqv -e 'created-container' -e 'foregrou
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+assert_wrapped
 
 # E2E_KEEP_CONTAINERS leaves the containers for inspection, through the same path.
 run_engine env E2E_KEEP_CONTAINERS=1
@@ -263,6 +277,7 @@ if grep -Fq 'rm -f serving-container' "$ENGINE_LOG" ||
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+assert_wrapped
 rm -rf "$tmp/testdata/e2e/.work"
 
 # A removal that fails is reported and the id files are kept, so the ids survive for
@@ -304,6 +319,7 @@ grep -Fq 'serving-container' "$kept"/runtime-artifact-* || {
     echo 'the detached container id was lost with the failed removal' >&2
     exit 1
 }
+assert_wrapped
 rm -rf "$tmp/testdata/e2e/.work"
 
 # An image with several foreground checks starts several containers: each gets its own
@@ -331,6 +347,7 @@ if [ "$(grep -Fxc 'rm -f foreground-container' "$ENGINE_LOG")" != 3 ]; then
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+assert_wrapped
 
 # An engine call that ignores TERM is still bounded: the kill grace stops it, so a
 # wedged start fails the run instead of hanging it. This run uses the real timeout
@@ -340,6 +357,7 @@ fi
 : > "$ENGINE_LOG"
 started=$SECONDS
 if env PATH="$tmp/realbin:$PATH" E2E_RUN_TIMEOUT=1 E2E_KILL_GRACE=1 HANG_RUN=1 \
+    HANG_PID_FILE="$tmp/hang.pid" \
     bash "$tmp/testdata/e2e/run.sh" runtime-artifact > "$tmp/output" 2>&1; then
     echo 'the runner passed although the engine never answered' >&2
     cat "$tmp/output" >&2
@@ -360,6 +378,21 @@ grep -Fq 'run: wedged, ignoring TERM' "$ENGINE_LOG" || {
     cat "$ENGINE_LOG" >&2
     exit 1
 }
+# The wedged call ignored TERM, so only the kill grace can have stopped it. Prove
+# the hung process itself is gone: a run that failed for any other reason would
+# have left the wedged call running until its own sleep expired.
+[ -s "$tmp/hang.pid" ] || {
+    echo 'the wedged engine call never recorded its pid' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}
+wedged=$(cat "$tmp/hang.pid")
+if kill -0 "$wedged" 2>/dev/null; then
+    echo "the TERM-ignoring engine call (pid $wedged) survived the run: the kill grace never fired" >&2
+    kill -9 "$wedged" 2>/dev/null || true
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
 
 # A run that succeeds end to end must still fail when cleanup cannot remove the
 # container it started: containers left behind cannot let the run pass. The build
@@ -387,6 +420,7 @@ grep -Fq 'foreground-container' "$kept"/run-1 || {
     echo 'the id of the container that could not be removed was lost' >&2
     exit 1
 }
+assert_wrapped
 rm -rf "$tmp/testdata/e2e/.work"
 
 # A healthy server answers, so the run reaches the healthy-server branch: its
