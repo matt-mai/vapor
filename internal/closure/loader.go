@@ -161,6 +161,9 @@ func loaderRoots(tree *vfs.Tree, objects map[string]*bytes.Reader) []string {
 }
 
 // loadedObjects returns the objects p loads and the RPATH chain it passes to them.
+// A dependency that exists but cannot be loaded is not followed: the loader would
+// refuse to map it, so nothing behind it is reached, and the object that needs it
+// reports the refusal in its own check.
 func loadedObjects(tree *vfs.Tree, t target, p string, from inherited,
 	objects map[string]*bytes.Reader,
 ) ([]string, inherited) {
@@ -184,7 +187,7 @@ func loadedObjects(tree *vfs.Tree, t target, p string, from inherited,
 	search := dirs
 	var loaded []string
 	for _, name := range needed {
-		if resolved, ok := resolveNeeded(tree, name, search); ok {
+		if resolved, found, loadErr := dependency(tree, t, name, search); found && loadErr == nil {
 			loaded = append(loaded, resolved)
 		}
 	}

@@ -725,6 +725,33 @@ func TestCheck_ChainRejectsUnloadableDependency(t *testing.T) {
 	}
 }
 
+// Reachability follows only files the loader can map: a dependency that exists but
+// cannot be loaded is reported where it is needed, and the walk neither expands it
+// nor judges it as a reached object, so nothing behind it is reported either.
+func TestCheck_ReachabilityDoesNotFollowAnUnloadableFile(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	// Named by the executable and present as a file, but a foreign machine, so
+	// the loader refuses to map it; its own missing dependency must not surface.
+	addLibrary(t, tree, "/opt/app/lib/libx.so.1", build(t, elfSpec{
+		machine: machineARM64,
+		needed:  []string{"liby.so.2"},
+	}))
+	add(t, tree, "/usr/bin/app", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libx.so.1"},
+		rpath:       "/opt/app/lib",
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "/usr/bin/app: needs libx.so.1 (/opt/app/lib/libx.so.1)") {
+		t.Fatalf("error = %v, want the unloadable dependency reported at the executable", err)
+	}
+	if strings.Contains(err.Error(), "liby.so.2") ||
+		strings.Contains(err.Error(), "/opt/app/lib/libx.so.1:") {
+		t.Fatalf("reachability followed a file that cannot be loaded: %v", err)
+	}
+}
+
 // Two executables can load the same library, and each brings its own RPATH. The
 // library's dependency is reachable through one of them only, so a single chain
 // recorded for the library across the whole image would accept the other loader's

@@ -178,6 +178,34 @@ func TestResolveUnclean_RefusesDotDotThroughARegularFile(t *testing.T) {
 	}
 }
 
+func TestResolveUnclean_RefusesDotAndTrailingSeparatorThroughARegularFile(t *testing.T) {
+	tree := mustTree(t, func(tree *Tree) error {
+		if err := tree.File("/f", nil, attrs(0o644)); err != nil {
+			return err
+		}
+		if err := tree.Dir("/real", attrs(0o755)); err != nil {
+			return err
+		}
+		return tree.Symlink("/link", "/f", attrs(0o777))
+	})
+	// The kernel refuses "." and a trailing separator after a regular file
+	// (ENOTDIR), whether the file is named directly or reached through a link.
+	for _, p := range []string{"/f/.", "/f/", "/f/./", "/f//", "/link/.", "/link/"} {
+		if _, err := tree.ResolveUnclean(p); err == nil ||
+			!strings.Contains(err.Error(), "passes through non-directory") {
+			t.Fatalf("ResolveUnclean(%q) error = %v, want a non-directory refusal", p, err)
+		}
+	}
+	// A directory accepts both forms, and a collapsed separator mid-path is
+	// still just a separator.
+	for _, p := range []string{"/real/.", "/real/", "/real//", "/real/./"} {
+		got, err := tree.ResolveUnclean(p)
+		if err != nil || got != "/real" {
+			t.Fatalf("ResolveUnclean(%q) = %q, %v; want /real, nil", p, got, err)
+		}
+	}
+}
+
 func TestResolve_ExpansionIsBounded(t *testing.T) {
 	tree := New()
 	deep := "/" + strings.TrimSuffix(strings.Repeat("deep/", 200), "/")

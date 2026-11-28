@@ -65,8 +65,11 @@ type resolver struct {
 }
 
 func (r *resolver) walk(stack, parts []string, origin string) ([]string, error) {
-	for _, part := range parts {
+	for i, part := range parts {
 		if part == "" || part == "." {
+			if err := r.checkDot(stack, part, i == len(parts)-1, origin); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		r.budget--
@@ -80,6 +83,17 @@ func (r *resolver) walk(stack, parts []string, origin string) ([]string, error) 
 		stack = next
 	}
 	return stack, nil
+}
+
+// checkDot applies the kernel's rule for "." and a trailing separator: both resolve
+// against the path so far and are refused after a regular file (ENOTDIR). A collapsed
+// separator mid-path needs no check of its own, because the step that consumes the
+// next component already requires the directory.
+func (r *resolver) checkDot(stack []string, part string, last bool, origin string) error {
+	if part == "." || last {
+		return r.requireDirectory(stack, origin)
+	}
+	return nil
 }
 
 // step consumes one component, expanding it when it names a symlink. The walk has to
