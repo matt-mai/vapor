@@ -1146,6 +1146,40 @@ func TestCheck_InheritsRpathThroughALongChain(t *testing.T) {
 	}
 }
 
+// The inherited chain is charged as it is walked, and a chain that crosses the
+// search path budget is reported for the executable that carries it. Two
+// executables reach libA.so here: the second one's own expansion stays within
+// the limit (repeated $ORIGIN under a ~1 KiB directory), so its chain is
+// carried, and the chain combined with libA's own RPATH crosses the limit when
+// it reaches libA from that executable. The raw paths stay small; only the
+// inherited total is large.
+func TestCheck_ReportsInheritedChainBeyondLimit(t *testing.T) {
+	deep1 := "/" + strings.Repeat("d", 1023)
+	deep2 := "/" + strings.Repeat("e", 1023)
+	tree := vfs.New()
+	add(t, tree, "/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	add(t, tree, "/usr/lib/x86_64-linux-gnu/libc.so.6", build(t, elfSpec{}))
+	add(t, tree, deep1+"/app1", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libA.so"},
+		rpath:       "$ORIGIN",
+	}))
+	add(t, tree, deep2+"/app2", build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libA.so"},
+		rpath:       strings.Repeat("$ORIGIN", 7000),
+	}))
+	addLibrary(t, tree, "/lib/libA.so", build(t, elfSpec{
+		needed: []string{"shared.so"},
+		rpath:  strings.Repeat("d", 4<<20),
+	}))
+	addLibrary(t, tree, "/lib/shared.so", build(t, elfSpec{needed: []string{"libc.so.6"}}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "expanded ELF search path exceeds the size limit") {
+		t.Fatalf("error = %v, want the expanded search path limit", err)
+	}
+}
+
 // A compressed section states its own uncompressed size, so a small file can ask the
 // parser for gigabytes. Refusing the claim keeps that an error in the image, where
 // letting debug/elf believe it would end the process instead.

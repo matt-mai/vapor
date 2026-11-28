@@ -4,6 +4,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"iter"
 	"path"
 	"slices"
 	"strings"
@@ -16,7 +17,7 @@ import (
 // so a chain of any length is carried without copying the directories it
 // already holds. The head is the nearest loader's directory, so walking the
 // list from the head yields the search path from the nearest loader toward the
-// oldest ancestor, which is the order chainDirs returns.
+// oldest ancestor, which is the order the search walks it.
 //
 // glibc consults a loader's DT_RPATH for that loader's own dependencies and for
 // everything they pull in, so a library is allowed to find its sibling through the
@@ -37,16 +38,6 @@ func extendChain(from *inherited, own []string) *inherited {
 		next = &inherited{dir: o, next: next}
 	}
 	return next
-}
-
-// chainDirs returns the directories of a chain in search order: the nearest
-// loader's directories first, walking toward the oldest ancestor.
-func chainDirs(from *inherited) []string {
-	var dirs []string
-	for c := from; c != nil; c = c.next {
-		dirs = append(dirs, c.dir)
-	}
-	return dirs
 }
 
 // equalChains reports whether two chains hold the same directories in the same
@@ -280,21 +271,43 @@ func searchDirs(file *elf.File, t target, objectDir string, from *inherited) ([]
 	if err != nil {
 		return nil, err
 	}
-	var dirs []string
+	dirs := runpath
 	if present {
-		dirs = runpath
+		// A RUNPATH stops the object from inheriting a loader's RPATH, so the
+		// chain is not searched at all.
+		from = nil
 	} else {
 		rpath, _, rpathErr := dynamicPaths(file, elf.DT_RPATH)
 		if rpathErr != nil {
 			return nil, rpathErr
 		}
-		dirs = slices.Concat(rpath, chainDirs(from))
+		dirs = rpath
 	}
-	expanded, err := expandDirs(dirs, objectDir)
+	// The inherited chain is handed over unflattened: expandDirs charges each
+	// directory as it walks the chain, so a chain too long for the budget is
+	// refused before its tail is copied into the search path.
+	expanded, err := expandDirs(dirs, from, objectDir)
 	if err != nil {
 		return nil, err
 	}
 	return append(expanded, "/lib/"+t.triplet, "/usr/lib/"+t.triplet, "/lib", "/usr/lib"), nil
+}
+
+// allDirs yields an object's own directories followed by the inherited chain
+// in search order, so one loop can charge both as they are reached.
+func allDirs(dirs []string, from *inherited) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, dir := range dirs {
+			if !yield(dir) {
+				return
+			}
+		}
+		for c := from; c != nil; c = c.next {
+			if !yield(c.dir) {
+				return
+			}
+		}
+	}
 }
 
 // expandDirs substitutes $ORIGIN and drops a directory that still holds a token,
@@ -302,11 +315,13 @@ func searchDirs(file *elf.File, t target, objectDir string, from *inherited) ([]
 // directories together is capped at the metadata size limit, and the cap is
 // applied before substituting: a path of repeated $ORIGIN tokens would
 // otherwise materialize the object directory once per token before any limit
-// could be checked.
-func expandDirs(dirs []string, objectDir string) ([]string, error) {
-	expanded := make([]string, 0, len(dirs))
+// could be checked. Each directory is charged as it is reached and output is
+// grown only for directories that passed the charge, so neither the inherited
+// chain nor the result is allocated ahead of the budget.
+func expandDirs(dirs []string, from *inherited, objectDir string) ([]string, error) {
+	var expanded []string
 	total := 0
-	for _, dir := range dirs {
+	for dir := range allDirs(dirs, from) {
 		tokens := strings.Count(dir, "${ORIGIN}") + strings.Count(dir, "$ORIGIN")
 		growth := tokens * len(objectDir)
 		if tokens > 0 && strings.Contains(objectDir, "$") {

@@ -118,7 +118,10 @@ func checkChain(tree *vfs.Tree, t target, from, p string, dirs *inherited,
 	}
 	search, err := searchDirs(file, t, path.Dir(p), dirs)
 	if err != nil {
-		return nil
+		// The chain that reaches the object here is over the search path
+		// budget, which is a defect of this chain even though another one
+		// reached the object within it.
+		return fmt.Errorf("%s: %w", p, err)
 	}
 	needed, err := importedLibraries(file)
 	if err != nil {
@@ -206,5 +209,5 @@ func rpathDirs(file *elf.File, objectDir string) ([]string, error) {
 	if _, present, err := dynamicPaths(file, elf.DT_RUNPATH); err != nil || present {
 		return nil, err
 	}
-	return expandDirs(rpath, objectDir)
+	return expandDirs(rpath, nil, objectDir)
 }
