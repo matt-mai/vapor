@@ -160,6 +160,24 @@ func TestResolve_EscapesAndCycles(t *testing.T) {
 	}
 }
 
+func TestResolveUncleanAndExisting_RefuseDotDotAboveTheRoot(t *testing.T) {
+	tree := mustTree(t, func(tree *Tree) error {
+		return tree.Dir("/usr", attrs(0o755))
+	})
+	// ".." at the root is refused rather than clamped, in the unclean and
+	// existing-path modes alike: /../usr is an error, not /usr.
+	for _, p := range []string{"/..", "/../usr", "/../../usr"} {
+		if _, err := tree.ResolveUnclean(p); err == nil ||
+			!strings.Contains(err.Error(), "escapes the image root") {
+			t.Fatalf("ResolveUnclean(%q) error = %v, want an above-root refusal", p, err)
+		}
+		if _, err := tree.ResolveExisting(p); err == nil ||
+			!strings.Contains(err.Error(), "escapes the image root") {
+			t.Fatalf("ResolveExisting(%q) error = %v, want an above-root refusal", p, err)
+		}
+	}
+}
+
 func TestResolveUnclean_RefusesDotDotThroughARegularFile(t *testing.T) {
 	tree := mustTree(t, func(tree *Tree) error {
 		if err := tree.File("/f", nil, attrs(0o644)); err != nil {
