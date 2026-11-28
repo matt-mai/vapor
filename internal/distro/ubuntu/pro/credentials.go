@@ -24,8 +24,8 @@ const (
 	EnvPassword = "VAPOR_PRO_PASSWORD" //nolint:gosec // Environment variable name, not a secret.
 )
 
-// MaxAuthFileSize bounds one APT auth configuration file.
-const MaxAuthFileSize int64 = 1 << 20
+// MaxAuthDirSize bounds the credential files read from one auth directory.
+const MaxAuthDirSize int64 = 1 << 20
 
 const httpsScheme = "https"
 
@@ -90,11 +90,12 @@ func LoadCredentials(archiveURL, authDir string) (Credentials, error) {
 		}
 		return Credentials{}, errors.New("cannot read pro credentials directory")
 	}
+	budget := MaxAuthDirSize
 	for _, entry := range entries {
 		if !authFileCandidate(entry) {
 			continue
 		}
-		credentials, matched, err := credentialsFromFile(filepath.Join(authDir, entry.Name()), query)
+		credentials, matched, err := credentialsFromFile(filepath.Join(authDir, entry.Name()), query, &budget)
 		if err != nil {
 			return Credentials{}, err
 		}
@@ -114,22 +115,23 @@ func authFileCandidate(entry fs.DirEntry) bool {
 	return ext == "" || ext == ".conf"
 }
 
-func credentialsFromFile(path string, query credentialsQuery) (Credentials, bool, error) {
+func credentialsFromFile(path string, query credentialsQuery, budget *int64) (Credentials, bool, error) {
 	//nolint:gosec // path is a directory entry name from ReadDir, not caller text.
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return Credentials{}, false, nil
 	}
-	if info.Size() > MaxAuthFileSize {
-		return Credentials{}, false, errors.New("pro credentials file is too large")
+	if info.Size() > *budget {
+		return Credentials{}, false, errors.New("pro credentials directory is too large")
 	}
+	*budget -= info.Size()
 	//nolint:gosec // path is a directory entry name from ReadDir, not caller text.
 	file, err := os.Open(path)
 	if err != nil {
 		return Credentials{}, false, errors.New("cannot read pro credentials file")
 	}
 	defer func() { _ = file.Close() }()
-	return parseAuthFile(io.LimitReader(file, MaxAuthFileSize+1), query)
+	return parseAuthFile(io.LimitReader(file, info.Size()+1), query)
 }
 
 func parseAuthFile(reader io.Reader, query credentialsQuery) (Credentials, bool, error) {
@@ -232,25 +234,24 @@ func (p *authParse) readMachine(tokens *authTokens, query credentialsQuery) erro
 	return nil
 }
 
+// readCredential consumes a field's value even when the stanza does not match,
+// so a value spelled like a keyword cannot be read as the next stanza.
 func (p *authParse) readCredential(tokens *authTokens, token string) error {
-	if !p.matched {
+	if token != "login" && token != "password" {
 		return nil
 	}
-	switch token {
-	case "login":
-		return readAuthValue(tokens, &p.login)
-	case "password":
-		return readAuthValue(tokens, &p.password)
-	}
-	return nil
-}
-
-func readAuthValue(tokens *authTokens, target *string) error {
 	value, ok := tokens.next()
 	if !ok {
 		return errors.New("pro credentials file is malformed")
 	}
-	*target = value
+	if !p.matched {
+		return nil
+	}
+	if token == "login" {
+		p.login = value
+	} else {
+		p.password = value
+	}
 	return nil
 }
 
