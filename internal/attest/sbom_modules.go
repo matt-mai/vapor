@@ -681,9 +681,11 @@ func pythonRecord(tree *vfs.Tree, metadata string) (map[string]bool, error) {
 	return recorded, nil
 }
 
-// recordPaths reads RECORD's rows into the tree paths they name. A malformed row is
-// reported rather than silently ending the parse, which would leave the distribution
-// owning only part of what its RECORD names.
+// recordPaths reads RECORD's rows into the tree paths they name. pip records the path
+// literally — CSV quoting, not percent-escaping, carries a comma — so the field is the
+// name as installed, and a "%2C" in it is part of the file name, not an encoded comma.
+// A malformed row is reported rather than silently ending the parse, which would leave
+// the distribution owning only part of what its RECORD names.
 func recordPaths(data []byte, installed string) (map[string]bool, error) {
 	recorded := map[string]bool{}
 	csvReader := csv.NewReader(bytes.NewReader(data))
@@ -699,50 +701,9 @@ func recordPaths(data []byte, installed string) (map[string]bool, error) {
 		if len(fields) == 0 || fields[0] == "" {
 			continue
 		}
-		recorded[path.Join(installed, unrecordPath(fields[0]))] = true
+		recorded[path.Join(installed, fields[0])] = true
 	}
 	return recorded, nil
-}
-
-// unrecordPath undoes RECORD's escaping. The writer keeps the path's "/" separators
-// literal and percent-encodes only the characters that would break the CSV field, so
-// only those escapes are decoded: a "%2F" in the field is a literal part of a file name,
-// not an encoded separator, and decoding it would change the name.
-func unrecordPath(name string) string {
-	if !strings.Contains(name, "%") {
-		return name
-	}
-	var decoded strings.Builder
-	decoded.Grow(len(name))
-	for index := 0; index < len(name); {
-		if name[index] == '%' && index+2 < len(name) &&
-			isHexDigit(name[index+1]) && isHexDigit(name[index+2]) &&
-			!strings.EqualFold(name[index+1:index+3], "2f") {
-			decoded.WriteByte(hexValue(name[index+1])<<4 | hexValue(name[index+2]))
-			index += 3
-			continue
-		}
-		decoded.WriteByte(name[index])
-		index++
-	}
-	return decoded.String()
-}
-
-// isHexDigit reports whether ch is a hexadecimal digit.
-func isHexDigit(ch byte) bool {
-	return ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F'
-}
-
-// hexValue returns the value of a hexadecimal digit.
-func hexValue(ch byte) byte {
-	switch {
-	case ch >= '0' && ch <= '9':
-		return ch - '0'
-	case ch >= 'a' && ch <= 'f':
-		return ch - 'a' + 10
-	default:
-		return ch - 'A' + 10
-	}
 }
 
 // golangFiles lists the files of one vendored Go module, which sit in a directory named by

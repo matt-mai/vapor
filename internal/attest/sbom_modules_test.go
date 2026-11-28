@@ -259,11 +259,13 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 			"../../../bin/pip,sha256=z,12\npip-26.3.dist-info/METADATA,,\n"),
 		vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/__init__.py", []byte("pip"), vfs.Attrs{Mode: 0o644}))
-	must(tree.File(site+"/pip/_internal/comma,name.py", []byte("x"), vfs.Attrs{Mode: 0o644}))
+	// A file whose name really holds "%2C": pip records the name literally, so the
+	// sequence is part of the name and must not be decoded into a comma.
+	must(tree.File(site+"/pip/_internal/comma%2Cname.py", []byte("x"), vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/pip/_internal/comma,name.py", []byte("decoy"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/_internal/quoted,name.py", []byte("q"), vfs.Attrs{Mode: 0o644}))
-	// A file whose name really holds "%2F": the writer encoded only the characters
-	// that break the CSV field, so the sequence stays literal and must not turn into
-	// a separator.
+	// A file whose name really holds "%2F": the sequence stays literal and must not
+	// turn into a separator.
 	must(tree.File(site+"/pip/_internal/literal%2Fname.py", []byte("w"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/_internal/literal/name.py", []byte("decoy"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File("/usr/bin/pip", []byte("#!/usr/bin/python3"), vfs.Attrs{Mode: 0o755}))
@@ -284,7 +286,7 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 	pip := filesOf(t, document, "pip")
 	for _, want := range []string{
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip---init--.py",
-		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-comma-name.py",
+		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-comma-2Cname.py",
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-quoted-name.py",
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-literal-2Fname.py",
 		"SPDXRef-File--usr-bin-pip",
@@ -297,6 +299,11 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 	// separator of a different file.
 	if pip["SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-literal-name.py"] {
 		t.Errorf("pip claims the file a decoded %%2F separator would name")
+	}
+	// The "%2C" in the recorded name is literal, so it must not be read as a
+	// comma naming a different file.
+	if pip["SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-comma-name.py"] {
+		t.Errorf("pip claims the file a decoded %%2C comma would name")
 	}
 	const requestsFile = "SPDXRef-File--usr-lib-python3.13-site-packages-requests---init--.py"
 	if pip[requestsFile] {
