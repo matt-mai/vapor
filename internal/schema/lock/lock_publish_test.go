@@ -119,7 +119,7 @@ func TestPublishLockfile_FailurePreservesOldLock(t *testing.T) {
 		{
 			name: "rename",
 			fail: func(ops *lockPublishOps) {
-				ops.rename = func(string, string) error { return injected }
+				ops.rename = func(*os.Root, string, string) error { return injected }
 			},
 			check: func(err error) bool { return errors.Is(err, injected) },
 		},
@@ -131,10 +131,15 @@ func TestPublishLockfile_FailurePreservesOldLock(t *testing.T) {
 			if err := os.WriteFile(path, []byte(oldLock), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			root, err := PinLockDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = root.Close() }()
 			ops := defaultLockPublishOps
 			tt.fail(&ops)
 
-			err := publishLockfile(path, []byte("new lock\n"), ops)
+			err = publishLockfileIn(root, "image.lock.yaml", []byte("new lock\n"), ops)
 			if err == nil || !tt.check(err) {
 				t.Fatalf("want injected error, got %v", err)
 			}
@@ -163,6 +168,72 @@ func TestPublishLockfile_InvalidLockWritesNothing(t *testing.T) {
 		t.Fatalf("destination created after encode error: %v", err)
 	}
 	assertOnlyLockFile(t, dir, "")
+}
+
+// A directory swapped after the pin must not redirect the publication: the lock
+// lands in the pinned directory and nothing leaks into the replacement.
+func TestPublishLockfileIn_PinnedRootSurvivesParentSwap(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	original := filepath.Join(parent, "original")
+	moved := filepath.Join(parent, "moved")
+	target := filepath.Join(parent, "target")
+	if err := os.Mkdir(original, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := PinLockDir(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	// Concurrent change: move the validated directory away and re-point its path
+	// at a different directory.
+	if err = os.Rename(original, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(target, original); err != nil {
+		t.Fatal(err)
+	}
+
+	pinned, err := PinnedTo(root, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned {
+		t.Fatal("swapped parent directory still reported as pinned")
+	}
+
+	lock := canonicalVectorLock()
+	if err = PublishLockfileIn(root, "image.lock.yaml", lock); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(moved, "image.lock.yaml"))
+	if err != nil {
+		t.Fatalf("lock not published into the pinned directory: %v", err)
+	}
+	if !bytes.Equal(got, mustCanonicalYAML(t, lock)) {
+		t.Fatal("published bytes changed")
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("publication leaked into the swapped-in directory: %v", entries)
+	}
+	assertOnlyLockFile(t, moved, "image.lock.yaml")
+}
+
+func TestPinLockDir_MissingDirectoryFails(t *testing.T) {
+	t.Parallel()
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, err := PinLockDir(missing); err == nil {
+		t.Fatal("pinning a missing directory succeeded")
+	}
 }
 
 func assertOnlyLockFile(t *testing.T, dir, name string) {

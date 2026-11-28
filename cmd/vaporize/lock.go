@@ -131,7 +131,7 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 		return err
 	}
 	// Resolve the output once: the preflight guard and the final rename must act
-	// on the same path, so a symlinked component cannot make them diverge.
+	// on the same directory, so a symlinked component cannot make them diverge.
 	options.output = resolvePath(options.output)
 	loaded, err := spec.LoadSpec(options.specPath)
 	if err != nil {
@@ -140,6 +140,13 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	if aliasErr := options.refuseInputOutput(loaded); aliasErr != nil {
 		return aliasErr
 	}
+	// Pin the validated parent directory and publish through the same pin, so a
+	// directory swapped during the run cannot redirect the lock elsewhere.
+	lockRoot, err := options.pinOutputDir()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lockRoot.Close() }()
 	provider, err := distro.Select(loaded.Distro, loaded.Release)
 	if err != nil {
 		return err
@@ -171,7 +178,27 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	if err := options.auditEvidence(cmd, reporter, assembled, store, policy); err != nil {
 		return err
 	}
-	return options.finish(cmd, reporter, assembled)
+	return options.finish(cmd, reporter, assembled, lockRoot)
+}
+
+// pinOutputDir opens the resolved output's parent directory as a pinned root and
+// refuses when that path no longer names the pinned directory, so validation and
+// publication cannot be split across two different locations.
+func (options *lockOptions) pinOutputDir() (*os.Root, error) {
+	lockRoot, err := lock.PinLockDir(filepath.Dir(options.output))
+	if err != nil {
+		return nil, err
+	}
+	pinned, err := lock.PinnedTo(lockRoot, filepath.Dir(options.output))
+	if err != nil {
+		_ = lockRoot.Close()
+		return nil, err
+	}
+	if !pinned {
+		_ = lockRoot.Close()
+		return nil, fmt.Errorf("output directory %q changed while pinning; refusing to lock", filepath.Dir(options.output))
+	}
+	return lockRoot, nil
 }
 
 func (options *lockOptions) collectEvidence(cmd *cobra.Command, reporter *ui.Reporter, loaded *spec.Spec,
@@ -208,7 +235,9 @@ func (options *lockOptions) auditEvidence(cmd *cobra.Command, reporter *ui.Repor
 	return reporter.CompletePhase()
 }
 
-func (options *lockOptions) finish(cmd *cobra.Command, reporter *ui.Reporter, assembled *lock.Lockfile) error {
+func (options *lockOptions) finish(cmd *cobra.Command, reporter *ui.Reporter, assembled *lock.Lockfile,
+	lockRoot *os.Root,
+) error {
 	if options.check || options.diff {
 		if err := reportPhase(reporter, 3, "compare", ""); err != nil {
 			return err
@@ -221,7 +250,7 @@ func (options *lockOptions) finish(cmd *cobra.Command, reporter *ui.Reporter, as
 	if err := reportPhase(reporter, 3, "write lock", options.output); err != nil {
 		return err
 	}
-	if err := lock.PublishLockfile(options.output, assembled); err != nil {
+	if err := lock.PublishLockfileIn(lockRoot, filepath.Base(options.output), assembled); err != nil {
 		return err
 	}
 	return reporter.CompletePhase()
@@ -291,7 +320,9 @@ func streamAcquired(reporter *ui.Reporter) func(acquire.Acquired, int64) {
 // lock snapshots, so no declared input is exempt — not even a catalogue rooted at the
 // specification directory itself.
 func (options *lockOptions) refuseInputOutput(specification *spec.Spec) error {
-	output := resolvePath(options.output)
+	// options.output was already resolved once in execute and its parent is pinned;
+	// resolving again here could validate a different location than the one published.
+	output := options.output
 	specDir := resolvePath(filepath.Dir(options.specPath))
 	for _, declared := range snapshot.LocalPaths(specification) {
 		input := resolvePath(filepath.Join(specDir, filepath.FromSlash(declared)))
