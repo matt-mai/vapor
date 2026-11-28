@@ -101,7 +101,7 @@ type countingStore struct {
 	stored int
 }
 
-func (s *countingStore) Store(_ io.Reader, _ string, _ int64) error {
+func (s *countingStore) StoreContext(_ context.Context, _ io.Reader, _ string, _ int64) error {
 	s.stored++
 	return nil
 }

@@ -654,7 +654,7 @@ type blockingStore struct {
 	sawCancellation bool
 }
 
-func (s *blockingStore) Store(reader io.Reader, _ string, _ int64) error {
+func (s *blockingStore) StoreContext(_ context.Context, reader io.Reader, _ string, _ int64) error {
 	buffer := make([]byte, 512)
 	for {
 		_, err := reader.Read(buffer)

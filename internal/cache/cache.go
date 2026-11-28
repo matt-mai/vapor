@@ -39,7 +39,20 @@ func New(dir string) (*Cache, error) {
 // The reader is read through at most size+1 bytes. A blob is published only
 // after its length and digest match; failures leave any previous blob in place
 // and remove the temporary file.
+//
+// Store is StoreContext without a deadline.
 func (c *Cache) Store(r io.Reader, digest string, size int64) error {
+	return c.StoreContext(context.Background(), r, digest, size)
+}
+
+// StoreContext is Store bound to a deadline. The blob is published only while
+// ctx is live: the context is checked again after the last read and before the
+// blob is synced and renamed into place, so a canceled acquisition cannot
+// publish past its deadline.
+func (c *Cache) StoreContext(ctx context.Context, r io.Reader, digest string, size int64) error {
+	if ctx == nil {
+		return errors.New("store context must not be nil")
+	}
 	if c == nil || c.dir == "" {
 		return errors.New("cache is not initialized")
 	}
@@ -52,7 +65,7 @@ func (c *Cache) Store(r io.Reader, digest string, size int64) error {
 	if size < 0 {
 		return fmt.Errorf("invalid blob size %d", size)
 	}
-	return c.store(r, digest, size, defaultStoreOps)
+	return c.store(ctx, r, digest, size, defaultStoreOps)
 }
 
 type storeOps struct {
@@ -71,7 +84,7 @@ var defaultStoreOps = storeOps{
 	remove:     os.Remove,
 }
 
-func (c *Cache) store(r io.Reader, digest string, size int64, ops storeOps) (err error) {
+func (c *Cache) store(ctx context.Context, r io.Reader, digest string, size int64, ops storeOps) (err error) {
 	dest := c.blobPath(digest)
 	if mkdirErr := os.MkdirAll(filepath.Dir(dest), 0o700); mkdirErr != nil {
 		return fmt.Errorf("create cache blob directory: %w", mkdirErr)
@@ -94,16 +107,33 @@ func (c *Cache) store(r io.Reader, digest string, size int64, ops storeOps) (err
 	if writeErr := writeBlob(file, r, digest, size); writeErr != nil {
 		return errors.Join(writeErr, closeBlob(ops, file))
 	}
+	if err := publishBlob(ctx, ops, file, tempPath, dest); err != nil {
+		return err
+	}
+	published = true
+	return nil
+}
+
+// publishBlob syncs, closes and renames a fully written blob into place. The
+// reads that fed the write are the last context-checked ones, so publication
+// checks the deadline again before it syncs and once more before it renames:
+// a canceled acquisition must not publish past its deadline.
+func publishBlob(ctx context.Context, ops storeOps, file *os.File, tempPath, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, closeBlob(ops, file))
+	}
 	if syncErr := ops.sync(file); syncErr != nil {
 		return errors.Join(fmt.Errorf("sync cache blob: %w", syncErr), closeBlob(ops, file))
 	}
 	if closeErr := ops.close(file); closeErr != nil {
 		return fmt.Errorf("close cache blob: %w", closeErr)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if renameErr := ops.rename(tempPath, dest); renameErr != nil {
 		return fmt.Errorf("publish cache blob: %w", renameErr)
 	}
-	published = true
 	return nil
 }
 

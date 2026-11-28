@@ -34,9 +34,9 @@ const MaxArchiveHeaders = MaxTreeEntries + 1
 // the entry limit can stop the walk while only a chunk is past it.
 const directoryChunkSize = 64
 
-// BlobStore publishes verified content-addressed bytes.
+// BlobStore publishes verified content-addressed bytes while ctx is live.
 type BlobStore interface {
-	Store(reader io.Reader, digest string, size int64) error
+	StoreContext(ctx context.Context, reader io.Reader, digest string, size int64) error
 }
 
 // SnapshotDirectory resolves declaredPath against specDir, validates its tree
@@ -65,9 +65,10 @@ func SnapshotDirectory(specDir, declaredPath string, store BlobStore) (Tree, err
 }
 
 // SnapshotArchive validates and caches a verified tar or tar.gz catalogue
-// archive, then returns its canonical tree. The walk and every cache write
-// stop as soon as ctx is done, so a canceled acquisition does not keep
-// writing past its deadline.
+// archive, then returns its canonical tree. The walk, every cache write, the
+// final tree validation and the archive publication all stop as soon as ctx
+// is done, so a canceled acquisition does not keep publishing past its
+// deadline.
 func SnapshotArchive(ctx context.Context, data []byte, store BlobStore) (Tree, error) {
 	if ctx == nil {
 		return Tree{}, errors.New("snapshot context must not be nil")
@@ -96,6 +97,9 @@ func snapshotArchiveWithHeaderLimit(ctx context.Context, data []byte, store Blob
 	entries, err := readArchiveEntries(ctx, decompressed, store, maxHeaders)
 	if err != nil {
 		return Tree{}, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return Tree{}, ctxErr
 	}
 	tree, err := NewTree(entries)
 	if err != nil {
@@ -540,7 +544,7 @@ func cachedFileEntry(ctx context.Context, name string, executable bool, data []b
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
 	reader := &contextReader{ctx: ctx, reader: bytes.NewReader(data)}
-	if err := store.Store(reader, digest, int64(len(data))); err != nil {
+	if err := store.StoreContext(ctx, reader, digest, int64(len(data))); err != nil {
 		if ctx.Err() != nil {
 			return Entry{}, ctx.Err()
 		}
@@ -561,7 +565,7 @@ func cacheArchive(ctx context.Context, data []byte, store BlobStore) error {
 	}
 	sum := sha256.Sum256(data)
 	reader := &contextReader{ctx: ctx, reader: bytes.NewReader(data)}
-	if err := store.Store(reader, hex.EncodeToString(sum[:]), int64(len(data))); err != nil {
+	if err := store.StoreContext(ctx, reader, hex.EncodeToString(sum[:]), int64(len(data))); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

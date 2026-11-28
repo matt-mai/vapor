@@ -3,6 +3,7 @@ package snapshot
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -36,7 +37,7 @@ const MaxLocalInputSize int64 = 64 << 20
 
 // Store publishes verified content-addressed bytes.
 type Store interface {
-	Store(reader io.Reader, digest string, size int64) error
+	StoreContext(ctx context.Context, reader io.Reader, digest string, size int64) error
 }
 
 // Catalogue records a local catalogue declaration and its canonical snapshot.
@@ -168,7 +169,8 @@ func snapshotInputs(specDir string, declarations []declaration, store Store) ([]
 		}
 		sum := sha256.Sum256(data)
 		digest := hex.EncodeToString(sum[:])
-		if err := store.Store(bytes.NewReader(data), digest, int64(len(data))); err != nil {
+		// Local inputs are not bound to an acquisition deadline.
+		if err := store.StoreContext(context.Background(), bytes.NewReader(data), digest, int64(len(data))); err != nil {
 			return nil, fmt.Errorf("%s input %q: store snapshot: %w", item.role, item.path, err)
 		}
 		result = append(result, lock.LocalInput{

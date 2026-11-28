@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -52,7 +53,7 @@ func TestStoreFailurePreservesExistingBlob(t *testing.T) {
 			ops := defaultStoreOps
 			tt.fail(&ops)
 
-			if err := c.store(bytes.NewReader(data), digest, int64(len(data)), ops); !errors.Is(err, injected) {
+			if err := c.store(context.Background(), bytes.NewReader(data), digest, int64(len(data)), ops); !errors.Is(err, injected) {
 				t.Fatalf("want injected error, got %v", err)
 			}
 			got, err := os.ReadFile(path)

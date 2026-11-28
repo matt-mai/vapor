@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/gzip"
@@ -365,9 +367,106 @@ type countingStore struct {
 	calls int
 }
 
-func (s *countingStore) Store(reader io.Reader, digest string, size int64) error {
+func (s *countingStore) StoreContext(ctx context.Context, reader io.Reader, digest string, size int64) error {
 	s.calls++
-	return s.inner.Store(reader, digest, size)
+	return s.inner.StoreContext(ctx, reader, digest, size)
+}
+
+// cancelAfterFirstStore wraps the real cache and cancels the acquisition
+// context right after the first blob was published, i.e. after the walk's
+// last context-checked read, while final validation and the archive
+// publication are still ahead.
+type cancelAfterFirstStore struct {
+	inner  *cache.Cache
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterFirstStore) StoreContext(ctx context.Context, reader io.Reader, digest string, size int64) error {
+	err := s.inner.StoreContext(ctx, reader, digest, size)
+	s.cancel()
+	return err
+}
+
+// cancelAtArchiveStore wraps the real cache and cancels the acquisition
+// context when the archive-sized publication call arrives, after the walk and
+// the final tree validation are done.
+type cancelAtArchiveStore struct {
+	inner       *cache.Cache
+	cancel      context.CancelFunc
+	archiveSize int64
+}
+
+func (s *cancelAtArchiveStore) StoreContext(ctx context.Context, reader io.Reader, digest string, size int64) error {
+	if size == s.archiveSize {
+		s.cancel()
+	}
+	return s.inner.StoreContext(ctx, reader, digest, size)
+}
+
+func assertNoStagingFiles(t *testing.T, dir string) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(entry.Name(), ".vapor-blob-") {
+			t.Errorf("staging file leaked: %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The deadline must reach through final validation and publication with the
+// real cache: once the walk's last read is done and the context is canceled,
+// the archive blob may not be published even though the file blobs read
+// before the deadline were.
+func TestSnapshotArchiveDeadlineStopsBeforeValidationAndPublication(t *testing.T) {
+	t.Parallel()
+	data := tarData(t, false, tarItem{header: tar.Header{Name: "a", Mode: 0o644, Size: 1}, body: "x"})
+	dir := t.TempDir()
+	realCache, err := cache.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &cancelAfterFirstStore{inner: realCache, cancel: cancel}
+	if _, err := catalogue.SnapshotArchive(ctx, data, store); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	archiveSum := sha256.Sum256(data)
+	if realCache.Has(hex.EncodeToString(archiveSum[:])) {
+		t.Fatal("archive blob was published after the deadline")
+	}
+	fileSum := sha256.Sum256([]byte("x"))
+	if !realCache.Has(hex.EncodeToString(fileSum[:])) {
+		t.Fatal("file blob published before the deadline is missing")
+	}
+	assertNoStagingFiles(t, dir)
+}
+
+// A deadline that hits at the archive publication itself must stop the real
+// cache from syncing and renaming the archive blob into place.
+func TestSnapshotArchiveDeadlineStopsArchivePublication(t *testing.T) {
+	t.Parallel()
+	data := tarData(t, false, tarItem{header: tar.Header{Name: "a", Mode: 0o644, Size: 1}, body: "x"})
+	dir := t.TempDir()
+	realCache, err := cache.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &cancelAtArchiveStore{inner: realCache, cancel: cancel, archiveSize: int64(len(data))}
+	if _, err := catalogue.SnapshotArchive(ctx, data, store); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	archiveSum := sha256.Sum256(data)
+	if realCache.Has(hex.EncodeToString(archiveSum[:])) {
+		t.Fatal("archive blob was published after the deadline")
+	}
+	assertNoStagingFiles(t, dir)
 }
 
 func containsEntry(entries []catalogue.Entry, name string, kind catalogue.EntryKind) bool {
