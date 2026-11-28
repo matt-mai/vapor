@@ -92,8 +92,11 @@ kernel's in one respect and identical in another:
 - Resolution is bounded by a step budget, so a symlink loop fails instead of spinning.
 
 `ResolveUnclean` exists for callers that hold a path with `..` in it and want the
-filesystem's interpretation rather than a lexical guess. The ELF closure check uses
-it, because `$ORIGIN/../lib` in a real binary means what the loader would do.
+filesystem's interpretation rather than a lexical guess, while still allowing missing
+components for paths about to be created. The ELF closure check instead uses
+`ResolveExisting`, which accepts the same unclean paths but requires every component
+to exist: the loader fails with ENOENT on the first missing component, so a later `..`
+cannot erase one. That is what `$ORIGIN/../lib` in a real binary means to the loader.
 
 ## Declaring a path
 

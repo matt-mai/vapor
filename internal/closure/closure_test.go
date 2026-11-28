@@ -382,6 +382,29 @@ func TestCheck_ResolvesSearchDirectoriesThroughSymlinks(t *testing.T) {
 	}
 }
 
+// The loader walks every component of a search directory and fails with ENOENT on
+// the first missing one, so a later ".." cannot erase it: "/opt/gone/../lib" finds
+// nothing even though /opt/lib exists.
+func TestCheck_DotDotAfterAMissingComponentFindsNothing(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/opt/lib/libx.so.1", build(t, elfSpec{}))
+	add(t, tree, "/usr/bin/app", build(t, elfSpec{
+		needed:  []string{"libx.so.1"},
+		runpath: "/opt/gone/../lib",
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "/usr/bin/app: needs libx.so.1") {
+		t.Fatalf("error = %v, want the dependency reported missing", err)
+	}
+
+	// The same rule applies to a dependency name that is itself a path.
+	add(t, tree, "/usr/bin/other", build(t, elfSpec{needed: []string{"/opt/gone/../lib/libx.so.1"}}))
+	err = closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "/usr/bin/other: needs /opt/gone/../lib/libx.so.1") {
+		t.Fatalf("error = %v, want the path dependency reported missing", err)
+	}
+}
+
 func TestCheck_SkipsUnresolvedDollarDirectories(t *testing.T) {
 	tree := vfs.New()
 	add(t, tree, "/usr/lib/x86_64-linux-gnu/libc.so.6", build(t, elfSpec{}))

@@ -33,11 +33,28 @@ func (t *Tree) ResolveUnclean(p string) (string, error) {
 	if err := validateUncleanPath(p); err != nil {
 		return "", err
 	}
-	return t.resolve(p)
+	return t.resolveWith(p, false)
+}
+
+// ResolveExisting follows p like ResolveUnclean but requires every component to
+// exist, which is what a lookup in the image does: the kernel walks each component
+// and fails with ENOENT on the first one that is missing, so a later ".." cannot
+// erase a missing component the way it can in ResolveUnclean. Loader lookups use
+// this, because a search directory the loader cannot walk finds nothing.
+func (t *Tree) ResolveExisting(p string) (string, error) {
+	if err := validateUncleanPath(p); err != nil {
+		return "", err
+	}
+	return t.resolveWith(p, true)
 }
 
 func (t *Tree) resolve(p string) (string, error) {
-	r := &resolver{tree: t, active: make(map[string]bool), budget: 8*len(t.entries) + 64}
+	return t.resolveWith(p, false)
+}
+
+func (t *Tree) resolveWith(p string, requireExisting bool) (string, error) {
+	r := &resolver{tree: t, active: make(map[string]bool), budget: 8*len(t.entries) + 64,
+		requireExisting: requireExisting}
 	stack, err := r.walk(nil, strings.Split(strings.TrimPrefix(p, "/"), "/"), p)
 	if err != nil {
 		return "", err
@@ -62,6 +79,9 @@ type resolver struct {
 	tree   *Tree
 	active map[string]bool
 	budget int
+	// requireExisting reports a missing component as an error instead of keeping
+	// it literally, matching the ENOENT a lookup in the image gets.
+	requireExisting bool
 }
 
 func (r *resolver) walk(stack, parts []string, origin string) ([]string, error) {
@@ -112,7 +132,13 @@ func (r *resolver) step(stack []string, part, origin string) ([]string, error) {
 	next := append(append([]string{}, stack...), part)
 	candidate := joinPath(next)
 	entry, exists := r.tree.entries[candidate]
-	if !exists || entry.node.kind != Symlink {
+	if !exists {
+		if r.requireExisting {
+			return nil, fmt.Errorf("vfs path %q has no component %q", origin, candidate)
+		}
+		return next, nil
+	}
+	if entry.node.kind != Symlink {
 		return next, nil
 	}
 	return r.expand(stack, candidate, entry.node.target)

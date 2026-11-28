@@ -206,6 +206,54 @@ func TestResolveUnclean_RefusesDotAndTrailingSeparatorThroughARegularFile(t *tes
 	}
 }
 
+func TestResolveExisting_RequiresEveryComponent(t *testing.T) {
+	tree := mustTree(t, func(tree *Tree) error {
+		if err := tree.Dir("/opt", attrs(0o755)); err != nil {
+			return err
+		}
+		if err := tree.Dir("/opt/lib", attrs(0o755)); err != nil {
+			return err
+		}
+		if err := tree.File("/opt/lib/libx.so.1", nil, attrs(0o644)); err != nil {
+			return err
+		}
+		if err := tree.Dir("/real", attrs(0o755)); err != nil {
+			return err
+		}
+		if err := tree.Symlink("/opt/link", "/real", attrs(0o777)); err != nil {
+			return err
+		}
+		return tree.Symlink("/dangling", "/nowhere", attrs(0o777))
+	})
+	// A missing component is ENOENT for a lookup, so a later ".." cannot erase it.
+	for _, p := range []string{"/opt/gone", "/opt/gone/../lib", "/opt/gone/../lib/libx.so.1",
+		"/opt/lib/missing.so", "/dangling", "/dangling/x"} {
+		if _, err := tree.ResolveExisting(p); err == nil ||
+			!strings.Contains(err.Error(), "has no component") {
+			t.Fatalf("ResolveExisting(%q) error = %v, want a missing component refusal", p, err)
+		}
+	}
+	// Existing components resolve, and ".." still follows symlinks as it walks.
+	tests := []struct{ path, want string }{
+		{"/opt/lib/libx.so.1", "/opt/lib/libx.so.1"},
+		{"/opt/link/../real", "/real"},
+		{"/opt/lib/../lib/libx.so.1", "/opt/lib/libx.so.1"},
+	}
+	for _, test := range tests {
+		got, err := tree.ResolveExisting(test.path)
+		if err != nil {
+			t.Fatalf("ResolveExisting(%q): %v", test.path, err)
+		}
+		if got != test.want {
+			t.Fatalf("ResolveExisting(%q) = %q, want %q", test.path, got, test.want)
+		}
+	}
+	// The creation-oriented resolvers keep the missing component literally.
+	if got, err := tree.ResolveUnclean("/opt/gone/../lib"); err != nil || got != "/opt/lib" {
+		t.Fatalf("ResolveUnclean = %q, %v; want /opt/lib, nil", got, err)
+	}
+}
+
 func TestResolve_ExpansionIsBounded(t *testing.T) {
 	tree := New()
 	deep := "/" + strings.TrimSuffix(strings.Repeat("deep/", 200), "/")

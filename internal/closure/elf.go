@@ -241,10 +241,13 @@ func dynamicPaths(file *elf.File, tag elf.DynTag) ([]string, bool, error) {
 	return read.dirs, read.present, nil
 }
 
-// resolveNeeded returns the tree path a dependency name resolves to.
+// resolveNeeded returns the tree path a dependency name resolves to. Lookups go
+// through ResolveExisting, not the creation-oriented resolver: the loader walks
+// every component and fails with ENOENT on a missing one, so "/opt/gone/../lib"
+// finds nothing even though the ".." would erase the missing component lexically.
 func resolveNeeded(tree *vfs.Tree, name string, dirs []string) (string, bool) {
 	if strings.Contains(name, "/") {
-		resolved, err := tree.ResolveUnclean(name)
+		resolved, err := tree.ResolveExisting(name)
 		if err != nil {
 			return "", false
 		}
@@ -254,10 +257,10 @@ func resolveNeeded(tree *vfs.Tree, name string, dirs []string) (string, bool) {
 	for _, dir := range dirs {
 		// The candidate is resolved as written, not joined: path.Join normalizes
 		// ".." lexically, which disagrees with the loader once a component is a
-		// symlink. Tree.Resolve expands symlinks as it walks, so ".." then refers to
-		// the directory the link actually reaches.
+		// symlink. ResolveExisting expands symlinks as it walks, so ".." then
+		// refers to the directory the link actually reaches.
 		candidate := strings.TrimSuffix(dir, "/") + "/" + name
-		resolved, err := tree.ResolveUnclean(candidate)
+		resolved, err := tree.ResolveExisting(candidate)
 		if err != nil {
 			continue
 		}
