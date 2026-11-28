@@ -299,16 +299,24 @@ func (i *Input) artifacts(ctx context.Context, platform, architecture string, co
 }
 
 // checkPlainArtifacts refuses a non-package artifact whose name a package in the
-// image already claims. The tree records an artifact's files under its name in the
-// same ownership key a package uses, so a same-named artifact's files would end up
-// in that package's dpkg file list. A package artifact is exempt: its declared name
+// image already claims as its contributor key. The tree records an artifact's files
+// under its name in the same ownership key a package uses, and a package's dpkg
+// file list is read from that contributor key, so an artifact named like the key
+// would have its files listed as the package's. The package's own name is not a
+// key unless it is the contributor: a local package declared under an alias owns
+// its files under the alias, so an artifact named like the package inside it
+// claims nothing of the package's. A package artifact is exempt: its declared name
 // is its contributor key by design, and checkContributors already refuses it when
 // another package claims the same name.
 func checkPlainArtifacts(artifacts []string, packages []synthesis.PackageState) error {
 	for _, name := range artifacts {
 		for index := range packages {
 			pkg := &packages[index]
-			if pkg.Name != name && pkg.Contributor != name {
+			contributor := pkg.Contributor
+			if contributor == "" {
+				contributor = pkg.Name
+			}
+			if contributor != name {
 				continue
 			}
 			return fmt.Errorf("artifact %q has the same name as package %q, so its files would be listed as the package's",

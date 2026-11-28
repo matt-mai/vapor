@@ -648,6 +648,73 @@ filesystem:`, 1)
 	}
 }
 
+// A plain artifact named like the package inside a local package artifact is
+// harmless: the local package owns its files under the alias the artifact was
+// declared with, so the plain artifact's name matches no contributor key and its
+// files land in no package's dpkg file list. The guard compares contributor keys,
+// not display names, so the build proceeds and the package's list stays its own.
+func TestContent_AllowsAnArtifactNamedLikeALocalPackagesPackage(t *testing.T) {
+	inputs, store := contentFixture(t)
+	deb := debBytes(t, "myapp-binary", "1.0",
+		tarMember{name: "./usr/bin/myapp", body: []byte("tool"), mode: 0o755})
+	debDigest, debSize := storeFile(t, store, deb)
+	payload := gzipBytes(t, tarBytes(t, tarMember{name: "./bin/tool", body: []byte("tool"), mode: 0o755}))
+	digest, size := storeFile(t, store, payload)
+	declared := strings.Replace(contentSpec, "\nfilesystem:", `
+  artifacts:
+    - name: myapp
+      unpack: package
+      sbom:
+        name: myapp-binary
+        version: "1.0"
+      sources:
+        - platforms: [linux/amd64]
+          path: files/myapp.deb
+          sha256: `+debDigest+`
+    - name: myapp-binary
+      platforms: [linux/amd64]
+      dest: /opt/tool
+      unpack: true
+      sbom: {name: myapp-binary, version: "1.0"}
+      sources:
+        - platforms: [linux/amd64]
+          path: files/tool.tar.gz
+          sha256: `+digest+`
+
+filesystem:`, 1)
+	inputs.Spec = loadSpec(t, declared)
+	reseal(t, inputs)
+	unpackPackage := schemacontents.ArtifactUnpackPackage
+	unpackArchive := schemacontents.ArtifactUnpackArchive
+	inputs.Lockfile.Artifacts = []lock.Artifact{
+		{Name: "myapp", Platform: "linux/amd64", Path: "files/myapp.deb",
+			SHA256: debDigest, Size: debSize, Unpack: &unpackPackage,
+			SBOM: schemacontents.ArtifactIdentity{Name: "myapp-binary", Version: "1.0"}},
+		{Name: "myapp-binary", Platform: "linux/amd64", Path: "files/tool.tar.gz",
+			SHA256: digest, Size: size, Dest: "/opt/tool", Unpack: &unpackArchive,
+			SBOM: schemacontents.ArtifactIdentity{Name: "myapp-binary", Version: "1.0"}},
+	}
+	input, err := builder.Open(t.Context(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := input.Content(t.Context(), "linux/amd64")
+	if err != nil {
+		t.Fatalf("Content: %v", err)
+	}
+	tree, err := input.Assemble(t.Context(), content, "linux/amd64")
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	list, err := tree.Read(synthesis.InfoDir + "/myapp-binary.list")
+	if err != nil {
+		t.Fatalf("reading the package file list: %v", err)
+	}
+	if string(list) != "/usr/bin/myapp\n" {
+		t.Fatalf("file list = %q, want only the local package's own file", list)
+	}
+}
+
 // packageArtifactFixture declares one package artifact beside the fixture package
 // and slice, so the lock can record the artifact and the builder can install it.
 func packageArtifactFixture(t *testing.T, payload []byte) *builder.Inputs {
