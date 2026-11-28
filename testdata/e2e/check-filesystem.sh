@@ -14,15 +14,20 @@ limit=(timeout -k "${E2E_KILL_GRACE:-10}" "${E2E_RUN_TIMEOUT:-120}")
 tmp=$(mktemp -d)
 container=
 # remove_container drops the container this check created, unless E2E_KEEP_CONTAINERS
-# asks for it to be left in place for inspection.
+# asks for it to be left in place for inspection. A removal that fails is reported and
+# the id is kept, so the EXIT trap can retry it; the check then fails instead of leaving
+# the container behind in a passing run.
 remove_container() {
     [ -n "$container" ] || return 0
     if [ "${E2E_KEEP_CONTAINERS:-0}" != 1 ]; then
-        "${limit[@]}" "$engine" rm -f "$container" >/dev/null || true
+        if ! "${limit[@]}" "$engine" rm -f "$container" >/dev/null; then
+            echo "check-filesystem: could not remove container $container" >&2
+            return 1
+        fi
         container=
     fi
 }
-trap 'remove_container; rm -rf "$tmp"' EXIT
+trap 'status=$?; remove_container || status=1; rm -rf "$tmp"; exit "$status"' EXIT
 container=$("${limit[@]}" "$engine" create --platform "$platform" "$image")
 "${limit[@]}" "$engine" export "$container" > "$tmp/root.tar" || fail "cannot export the image filesystem"
 remove_container

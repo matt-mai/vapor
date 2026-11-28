@@ -106,10 +106,11 @@ if ((SECONDS - started > 10)); then
     exit 1
 fi
 
-# A removal that fails is reported and the store with the container id file is
-# kept, so the id is not lost.
-if ! RM_FAILS=1 bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/server 'port to listen on' --help 2> "$tmp/error"; then
-    echo 'a failed removal failed the check itself' >&2
+# A removal that fails fails the check: a container left behind must not let the run
+# pass. The failure is reported and the store with the container id file is kept, so
+# the id is not lost.
+if RM_FAILS=1 bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/server 'port to listen on' --help 2> "$tmp/error"; then
+    echo 'a failed removal unexpectedly passed' >&2
     cat "$tmp/error" >&2
     exit 1
 fi

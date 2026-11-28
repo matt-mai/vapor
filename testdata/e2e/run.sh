@@ -100,18 +100,25 @@ stop_container() {
     rm -f "$cidfile"
 }
 cleanup() {
+    local status=$?
     [ -z "$catalogue_stage" ] || rm -rf "$catalogue_stage"
-    [ "${E2E_KEEP_CONTAINERS:-0}" = 1 ] && return 0
-    [ -n "$cid_dir" ] || return 0
+    if [ "${E2E_KEEP_CONTAINERS:-0}" = 1 ]; then
+        exit "$status"
+    fi
+    [ -n "$cid_dir" ] || exit "$status"
     local cidfile failed=0
     for cidfile in "$cid_dir"/*; do
         stop_container "$cidfile" || failed=1
     done
     # The id files of containers that could not be removed stay on disk, so their
-    # ids survive for a manual removal.
+    # ids survive for a manual removal. A container left behind fails the run
+    # instead of letting it pass with containers still in the engine.
     if [ "$failed" = 0 ]; then
         rm -rf "$cid_dir"
+    else
+        status=1
     fi
+    exit "$status"
 }
 trap cleanup EXIT
 
@@ -595,7 +602,8 @@ check_image() {
                     echo "response: $page"
                     # A run that got this far has nothing to inspect, so the container
                     # goes even when the run keeps failed ones. A failed removal is
-                    # reported by stop_container and its id file kept.
+                    # reported by stop_container, its id file kept, and the run failed
+                    # by cleanup if the container is still there at exit.
                     stop_container "$cidfile" || true
                     ;;
                 *) fail "$name: unexpected response: $page" ;;

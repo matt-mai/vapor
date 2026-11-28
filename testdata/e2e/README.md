@@ -64,7 +64,9 @@ the run even when it ignores the signal. A failed or interrupted run removes the
 containers it started — foreground and detached alike — by the id the engine wrote for
 each one, so two runs can never collide and a container this run did not start is never
 touched. `E2E_KEEP_CONTAINERS=1` leaves the failed run's containers in place for
-inspection instead. Run `bash testdata/e2e/cleanup_test.sh` to test this with a mock
+inspection instead. A container that cannot be removed is reported, its recorded id is
+kept for a manual removal, and the run fails instead of passing with containers left
+behind. Run `bash testdata/e2e/cleanup_test.sh` to test this with a mock
 engine.
 
 ## Slice mutation

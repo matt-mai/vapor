@@ -19,9 +19,10 @@ store=$(mktemp -d)
 podman=(podman --root "$store/graph" --runroot "$store/run" --tmpdir "$store/tmp" --storage-driver vfs)
 image=
 cleanup() {
+    local status=$?
     # E2E_KEEP_CONTAINERS leaves the container and its store in place for inspection.
     if [ "${E2E_KEEP_CONTAINERS:-0}" = 1 ]; then
-        return 0
+        exit "$status"
     fi
     local failed=0
     if [ -s "$store/container" ]; then
@@ -37,7 +38,11 @@ cleanup() {
     fi
     if [ "$failed" = 0 ]; then
         rm -rf "$store"
+    else
+        # A container left behind fails the check instead of passing silently.
+        status=1
     fi
+    exit "$status"
 }
 trap cleanup EXIT
 

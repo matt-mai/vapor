@@ -12,7 +12,13 @@ cat > "$tmp/engine" <<'SH'
 #!/bin/bash
 case "$1" in
     create) echo fake-container ;;
-    rm) echo "rm $*" >> "$ENGINE_LOG" ;;
+    rm)
+        echo "rm $*" >> "$ENGINE_LOG"
+        if [ "${RM_FAILS:-0}" = 1 ]; then
+            echo 'mock engine refuses to remove' >&2
+            exit 1
+        fi
+        ;;
     export) cat "$ARCHIVE" ;;
     *) exit 1 ;;
 esac
@@ -59,3 +65,20 @@ if grep -Fq 'rm -f fake-container' "$ENGINE_LOG"; then
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+
+# A removal that fails fails the helper instead of leaving the container behind in a
+# passing check, and the failure is reported.
+: > "$ENGINE_LOG"
+status=0
+RM_FAILS=1 bash "$here/check-filesystem.sh" "$tmp/engine" image linux/amd64 serve \
+    'usr/bin/sh' '/etc/bundle starts:expected' > "$tmp/output" 2>&1 || status=$?
+if [ "$status" = 0 ]; then
+    echo 'a failed removal unexpectedly passed' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fq 'could not remove container fake-container' "$tmp/output" || {
+    echo 'a failed removal was not reported' >&2
+    cat "$tmp/output" >&2
+    exit 1
+}

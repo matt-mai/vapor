@@ -99,7 +99,10 @@ case "$1" in
     export) cat "$EXPORT_TAR" ;;
     logs) echo 'mock container log' ;;
     rm)
-        if [ "${RM_FAILS:-0}" = 1 ]; then
+        # RM_FAILS refuses to remove the containers the run itself recorded. The
+        # filesystem helper's own container is still removed, so the run reaches
+        # the server step and only its recorded containers fail removal.
+        if [ "${RM_FAILS:-0}" = 1 ] && [ "$3" != created-container ]; then
             echo 'mock engine refuses to remove' >&2
             exit 1
         fi
@@ -329,3 +332,31 @@ grep -Fxq 'rm -f foreground-container' "$ENGINE_LOG" || {
     cat "$ENGINE_LOG" >&2
     exit 1
 }
+
+# A run that succeeds end to end must still fail when cleanup cannot remove the
+# container it started: containers left behind cannot let the run pass. The build
+# image answers every step here, so the refused removal is the only failure.
+: > "$ENGINE_LOG"
+status=0
+RM_FAILS=1 bash "$tmp/testdata/e2e/run.sh" builder-packages > "$tmp/output" 2>&1 || status=$?
+if [ "$status" = 0 ]; then
+    echo 'a passing run whose container could not be removed still exited zero' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fq 'could not remove container foreground-container' "$tmp/output" || {
+    echo 'the failed removal was not reported' >&2
+    cat "$tmp/output" >&2
+    exit 1
+}
+kept=$(ls -d "$tmp/testdata/e2e/.work/containers."* 2>/dev/null) || kept=
+if [ -z "$kept" ]; then
+    echo 'the id directory was removed although the removal failed' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fq 'foreground-container' "$kept"/run-1 || {
+    echo 'the id of the container that could not be removed was lost' >&2
+    exit 1
+}
+rm -rf "$tmp/testdata/e2e/.work"
