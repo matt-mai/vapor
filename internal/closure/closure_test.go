@@ -530,11 +530,12 @@ func TestCheck_RejectsDynamicMetadataThatDoesNotDescribeTheRuntime(t *testing.T)
 	}
 	// runtimeStrtab rewrites the last two entries of the dynamic section of an
 	// object built with a needed name and a runpath — DT_NEEDED, DT_RUNPATH,
-	// DT_NULL — into DT_STRSZ and DT_STRTAB naming the given table offset.
-	runtimeStrtab := func(out []byte, strtabOff uint64) {
+	// DT_NULL — into DT_STRSZ and DT_STRTAB naming the given table offset and
+	// size.
+	runtimeStrtab := func(out []byte, strtabOff, strsz uint64) {
 		dynamicOff := sectionOffset(out, 1)
 		binary.LittleEndian.PutUint64(out[dynamicOff+16:], dynStrsz)
-		binary.LittleEndian.PutUint64(out[dynamicOff+24:], strtabSize(out))
+		binary.LittleEndian.PutUint64(out[dynamicOff+24:], strsz)
 		binary.LittleEndian.PutUint64(out[dynamicOff+32:], dynStrtab)
 		binary.LittleEndian.PutUint64(out[dynamicOff+40:], strtabOff)
 	}
@@ -575,7 +576,22 @@ func TestCheck_RejectsDynamicMetadataThatDoesNotDescribeTheRuntime(t *testing.T)
 				out := build(t, elfSpec{needed: []string{"libc.so.6"}, runpath: "/opt/lib"})
 				// The section still links to .dynstr, but the runtime segment
 				// names .shstrtab as its string table.
-				runtimeStrtab(out, sectionOffset(out, 3))
+				runtimeStrtab(out, sectionOffset(out, 3), strtabSize(out))
+				return out
+			},
+			want: "does not describe the runtime dynamic string table",
+		},
+		{
+			name: "linked string table begins before the runtime one",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}, runpath: "/opt/lib"})
+				// The runtime segment names a table inside .dynstr, past its
+				// first bytes, sized so the linked section still covers it. A
+				// string offset is resolved against the base of the table read,
+				// so the same DT_NEEDED offset names different bytes in the
+				// section the check reads and the table the loader resolves.
+				runtimeStrtab(out, sectionOffset(out, 2)+5, 4)
 				return out
 			},
 			want: "does not describe the runtime dynamic string table",
@@ -596,12 +612,33 @@ func TestCheck_RejectsDynamicMetadataThatDoesNotDescribeTheRuntime(t *testing.T)
 	// runtime segment and string table is not refused for this reason; it still
 	// fails on the library it names.
 	out := build(t, elfSpec{needed: []string{"libc.so.6"}, runpath: "/opt/lib"})
-	runtimeStrtab(out, sectionOffset(out, 2))
+	runtimeStrtab(out, sectionOffset(out, 2), strtabSize(out))
 	tree := vfs.New()
 	add(t, tree, "/usr/bin/app", out)
 	err := closure.Check(tree, "linux/amd64")
 	if err != nil && strings.Contains(err.Error(), "does not describe") {
 		t.Fatalf("error = %v, want no correspondence refusal", err)
+	}
+}
+
+// The loader runs the dynamic entries up to the first DT_NULL and no further,
+// so a DT_NEEDED the section holds past that entry is not a dependency the
+// loader resolves. The check reads the same entries: the object below names
+// libmissing.so only past its DT_NULL, and the check must not demand it.
+func TestCheck_IgnoresDynamicEntriesPastDTNull(t *testing.T) {
+	out := build(t, elfSpec{
+		interpreter: "/lib64/ld-linux-x86-64.so.2",
+		needed:      []string{"libc.so.6", "libmissing.so"},
+	})
+	// Turn the first DT_NEEDED into DT_NULL, leaving the DT_NEEDED for
+	// libmissing.so past the entry the loader stops at.
+	binary.LittleEndian.PutUint64(out[sectionOffset(out, 1):], dynNull)
+	tree := vfs.New()
+	add(t, tree, "/usr/lib64/ld-linux-x86-64.so.2", build(t, elfSpec{}))
+	addLink(t, tree, "/lib64", "usr/lib64")
+	add(t, tree, "/usr/bin/app", out)
+	if err := closure.Check(tree, "linux/amd64"); err != nil {
+		t.Fatalf("Check: %v", err)
 	}
 }
 

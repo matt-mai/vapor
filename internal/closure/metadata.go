@@ -415,32 +415,28 @@ func checkSectionExpansion(data io.ReaderAt, section *elf.Section) error {
 }
 
 // checkLinkedStrtab verifies that the string table the dynamic section links to
-// describes the runtime string table. The loader resolves dynamic strings
+// is the runtime string table. The loader resolves dynamic strings
 // through the DT_STRTAB entry of the PT_DYNAMIC segment — a virtual address a
 // PT_LOAD segment maps to a file offset, bounded by DT_STRSZ — while debug/elf
-// reads the linked section, so unless that section covers the runtime table the
-// names certified can differ from the names the loader resolves.
+// reads the linked section, and a string offset is resolved against the base of
+// whatever table is read, so unless that section begins where the runtime table
+// begins and covers it, the same offset can name different strings in the two
+// reads.
 func checkLinkedStrtab(file *elf.File, dynamic, strtab *elf.Section) error {
-	prog := dynamicSegment(file)
-	if prog == nil {
+	if dynamicSegment(file) == nil {
 		return nil
 	}
-	entries, err := dynamic.Data()
-	if err != nil {
+	entries, err := runtimeDynamicEntries(file, dynamic)
+	if err != nil || entries == nil {
 		return nil // left for the later read of the section to report
 	}
 	entrySize := 8
 	if file.Class == elf.ELFCLASS64 {
 		entrySize = 16
 	}
-	// The section was checked to start at the segment's offset, so the runtime
-	// entries are the first prog.Filesz bytes of the section data. The loader
-	// stops at the first null entry.
-	limit := min(uint64(len(entries)), prog.Filesz)
-	limit &^= uint64(entrySize - 1)
 	strtabAddr, strsz, haveStrtab := uint64(0), uint64(0), false
 scan:
-	for off := uint64(0); off+uint64(entrySize) <= limit; off += uint64(entrySize) {
+	for off := 0; off+entrySize <= len(entries); off += entrySize {
 		tag, value := dynEntry(file.ByteOrder, file.Class, entries[off:])
 		switch tag {
 		case uint64(elf.DT_NULL):
@@ -458,9 +454,11 @@ scan:
 	if !ok {
 		return errors.New("runtime dynamic string table is not backed by a load segment")
 	}
-	// The linked section must cover the runtime string table, so every byte the
-	// loader reads from it is a byte debug/elf reads and bounds.
-	if strtab.Offset > offset || strsz > strtab.Size || offset-strtab.Offset > strtab.Size-strsz {
+	// The linked section must share the runtime table's base and mapped range:
+	// starting earlier would let an offset name a different string than the
+	// loader resolves, and a shorter range would leave bytes the loader reads
+	// unread and unbounded by the section checks.
+	if strtab.Offset != offset || strsz > strtab.Size {
 		return errors.New("linked string table does not describe the runtime dynamic string table")
 	}
 	return nil
@@ -554,6 +552,20 @@ func accountString(table []byte, offset uint64, total, scanned int) (int, int, e
 		return 0, 0, errDynamicStringsLimit
 	}
 	return total, scanned, nil
+}
+
+// stringAt returns the NUL-terminated string a dynamic string table holds at an
+// offset, and whether it holds a terminated string there at all.
+func stringAt(table []byte, offset uint64) (string, bool) {
+	if offset >= uint64(len(table)) {
+		return "", false
+	}
+	rest := table[offset:]
+	before, _, ok := bytes.Cut(rest, []byte{0})
+	if !ok {
+		return "", false
+	}
+	return string(before), true
 }
 
 // copiedStringLen is the length of the string a read of the table at the given

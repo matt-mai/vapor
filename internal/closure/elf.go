@@ -159,16 +159,91 @@ func sectionDescribesSegment(section *elf.Section, prog *elf.Prog) bool {
 	return section.Offset == prog.Off && section.Size >= prog.Filesz
 }
 
-// importedLibraries reads DT_NEEDED through guard, because the section walk behind
-// it is as unhardened as the rest of debug/elf.
+// runtimeDynamicEntries returns the dynamic entries the loader runs: the file
+// range the PT_DYNAMIC segment maps, read through the SHT_DYNAMIC section that
+// describes it. The section may reach past the segment, and debug/elf walks the
+// whole section rather than stopping at DT_NULL, so the runtime range is cut
+// here and the caller stops at the first null entry, like the loader.
+func runtimeDynamicEntries(file *elf.File, dynamic *elf.Section) ([]byte, error) {
+	prog := dynamicSegment(file)
+	if prog == nil {
+		return nil, nil
+	}
+	if !sectionDescribesSegment(dynamic, prog) {
+		return nil, errors.New("dynamic section does not describe the PT_DYNAMIC segment")
+	}
+	entries, err := dynamic.Data()
+	if err != nil {
+		return nil, err
+	}
+	entrySize := 8
+	if file.Class == elf.ELFCLASS64 {
+		entrySize = 16
+	}
+	limit := min(uint64(len(entries)), prog.Filesz)
+	limit &^= uint64(entrySize - 1)
+	return entries[:limit], nil
+}
+
+// importedLibraries reads the DT_NEEDED names of the runtime dynamic entries
+// through guard. file.ImportedLibraries walks the whole linked section — entries
+// past the segment and past DT_NULL included — so the names are read here from
+// the entries the loader runs, through the string table the dynamic section
+// links to, whose base checkLinkedStrtab has already matched to the runtime
+// table. The section walk behind this read is as unhardened as the rest of
+// debug/elf, hence the guard.
 func importedLibraries(file *elf.File) ([]string, error) {
 	return guard(func() ([]string, error) {
-		names, err := file.ImportedLibraries()
+		dynamic := file.SectionByType(elf.SHT_DYNAMIC)
+		if dynamic == nil {
+			return nil, nil
+		}
+		entries, err := runtimeDynamicEntries(file, dynamic)
 		if err != nil {
 			return nil, fmt.Errorf("read DT_NEEDED: %w", err)
 		}
-		return names, nil
+		if entries == nil {
+			return nil, nil
+		}
+		str, err := linkedStrtabData(file, dynamic)
+		if err != nil {
+			return nil, fmt.Errorf("read DT_NEEDED: %w", err)
+		}
+		return neededNames(file, entries, str), nil
 	})
+}
+
+// linkedStrtabData returns the data of the string table the dynamic section
+// links to.
+func linkedStrtabData(file *elf.File, dynamic *elf.Section) ([]byte, error) {
+	if dynamic.Link == 0 || int(dynamic.Link) >= len(file.Sections) {
+		return nil, errors.New("dynamic section links no string table")
+	}
+	return file.Sections[dynamic.Link].Data()
+}
+
+// neededNames reads the DT_NEEDED names out of the runtime dynamic entries,
+// stopping at the first DT_NULL entry like the loader, and resolves each offset
+// against the given string table.
+func neededNames(file *elf.File, entries, str []byte) []string {
+	entrySize := 8
+	if file.Class == elf.ELFCLASS64 {
+		entrySize = 16
+	}
+	var names []string
+	for off := 0; off+entrySize <= len(entries); off += entrySize {
+		tag, value := dynEntry(file.ByteOrder, file.Class, entries[off:])
+		if tag == uint64(elf.DT_NULL) {
+			break
+		}
+		if tag != uint64(elf.DT_NEEDED) {
+			continue
+		}
+		if name, ok := stringAt(str, value); ok {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // parse reports a panic from debug/elf as a failure, because that package is not
