@@ -127,3 +127,22 @@ func TestParse_BoundsMemoryForALineHeavyInput(t *testing.T) {
 		t.Fatalf("parsing %d bytes allocated %d bytes", len(data), allocated)
 	}
 }
+
+// A block's first two lines may carry whitespace the scanner trims away, such as the
+// vertical tab and form feed that TrimSpace removes but the old byte set did not. The
+// copy Parse receives is trimmed with the same rule, so the block is found instead of
+// ending the bundle and silently dropping every root after it.
+func TestParse_DoesNotDropRootsAfterASpacedBlockLine(t *testing.T) {
+	blocked := certificate(t, "second")
+	spaced := append([]byte("\v"), blocked[:bytes.IndexByte(blocked, '\n')+1]...)
+	spaced = append(spaced, '\f')
+	spaced = append(spaced, blocked[bytes.IndexByte(blocked, '\n')+1:]...)
+	bundle := append(certificate(t, "first"), spaced...)
+	certificates, err := certbundle.Parse(bundle)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if got := strings.Join(subjects(t, certificates), ","); got != "first,second" {
+		t.Fatalf("certificates are %s", got)
+	}
+}

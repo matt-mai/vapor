@@ -23,8 +23,6 @@ var (
 const (
 	begin = "-----BEGIN "
 	end   = "-----END "
-	// whitespace is the set of bytes allowed between certificate blocks.
-	whitespace = " \t\r\n"
 )
 
 // Parse returns the DER bytes of every certificate in the bundle, in file order.
@@ -43,12 +41,18 @@ func Parse(data []byte) ([][]byte, error) {
 	}
 	var certificates [][]byte
 	for {
-		blocks = bytes.TrimLeft(blocks, whitespace)
+		// One whitespace rule for both stages: blockLines trims a line to find a block,
+		// so the copy it returns is trimmed with the same set here.
+		blocks = bytes.TrimSpace(blocks)
+		if len(blocks) == 0 {
+			break
+		}
 		// pem.Decode searches ahead for a block, so it would skip bytes that are not a
 		// block at all. A segment must start with one: what reaches here is block
-		// lines and whitespace, nothing else.
+		// lines and blank lines, nothing else. Anything else is refused rather than
+		// ending the bundle, because that would silently drop every later root.
 		if !bytes.HasPrefix(blocks, []byte(begin)) {
-			break
+			return nil, ErrMalformedBlock
 		}
 		block, remainder, ok := decodeBlock(blocks)
 		if !ok {
@@ -81,7 +85,7 @@ func blockLines(data []byte) ([]byte, error) {
 			if gate.title {
 				return nil, ErrOutsideBlock
 			}
-			kept.Write(line)
+			kept.Write(trimmed)
 			kept.WriteByte('\n')
 			var err error
 			if data, err = copyBlockLines(data, &kept); err != nil {
@@ -103,9 +107,10 @@ func blockLines(data []byte) ([]byte, error) {
 func copyBlockLines(data []byte, kept *bytes.Buffer) ([]byte, error) {
 	for len(data) > 0 {
 		line, rest := nextLine(data)
-		kept.Write(line)
+		trimmed := bytes.TrimSpace(line)
+		kept.Write(trimmed)
 		kept.WriteByte('\n')
-		if bytes.HasPrefix(bytes.TrimSpace(line), []byte(end)) {
+		if bytes.HasPrefix(trimmed, []byte(end)) {
 			return rest, nil
 		}
 		data = rest
