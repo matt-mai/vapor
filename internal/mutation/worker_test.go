@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func runScript(t *testing.T, script string, files map[string][]byte, mutable []s
 	}, sandboxLimits())
 }
 
-func requireKind(t *testing.T, err error, want mutation.FailureKind) {
+func requireKind(t *testing.T, err error, want mutation.FailureKind, also ...mutation.FailureKind) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("expected %s, got success", want)
@@ -58,9 +59,13 @@ func requireKind(t *testing.T, err error, want mutation.FailureKind) {
 	if !errors.As(err, &scriptErr) {
 		t.Fatalf("error is not a sandbox failure: %v", err)
 	}
-	if scriptErr.Kind != want {
+	if scriptErr.Kind == want || slices.Contains(also, scriptErr.Kind) {
+		return
+	}
+	if len(also) == 0 {
 		t.Fatalf("failure kind = %s, want %s (%v)", scriptErr.Kind, want, err)
 	}
+	t.Fatalf("failure kind = %s, want %s or one of %v (%v)", scriptErr.Kind, want, also, err)
 }
 
 func TestRunScriptIsolatesTheWorker(t *testing.T) {

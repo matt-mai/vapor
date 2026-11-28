@@ -142,7 +142,7 @@ the tests run every case.
 | write loop | `write-bytes` |
 | tree growth | `vfs-growth` |
 | oversized message | `message-size` |
-| heap exhaustion | `memory` |
+| heap exhaustion | `memory`, or `worker-death` |
 | sleeping script | `wall-time` |
 | spinning script | `cpu-time` |
 | step exhaustion | `steps` |
@@ -153,6 +153,13 @@ the tests run every case.
 The contract is the failure kind, not the message. Wording can improve without
 weakening the guarantee, and a failure that produces the wrong kind is a regression
 even if it fails.
+
+Heap exhaustion is the one row with two acceptable kinds. The data limit is
+enforced by the kernel, but the Go runtime does not always get as far as the
+allocation it refuses: it can die creating a thread or reserving an arena first,
+and a death whose message names no refused allocation is reported as
+`worker-death` rather than guessed at. Either kind means the bound held and
+nothing was committed.
 
 Every case also asserts that the committed tree is unchanged, because a bound that
 stops a script after it has half-written the image is not a bound that worked.

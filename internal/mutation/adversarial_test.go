@@ -42,12 +42,32 @@ func adversarialScript(name string) string {
 `
 	case "deep recursion":
 		// Starlark forbids recursion outright, so the deepest reachable stack is
-		// built from nested helper calls that each hold a large value.
-		return `def level(n):
-    hold = "x" * (1 << 20)
-    return n
+		// built from nested helper calls. Each level allocates a large value and
+		// uses it after making its call, so the value stays live while the next
+		// level runs and the frames' allocations add up. Handing the value down as
+		// an argument instead would let every frame finish before the next one
+		// starts, and the heap would never hold more than one frame's worth.
+		return `def leaf(n):
+    hold = "x" * (32 << 20)
+    return n + len(hold)
 
-level(level(level(level(level(level(level(level(1))))))))
+def level4(n):
+    hold = "x" * (32 << 20)
+    return leaf(n) + len(hold)
+
+def level3(n):
+    hold = "x" * (32 << 20)
+    return level4(n) + len(hold)
+
+def level2(n):
+    hold = "x" * (32 << 20)
+    return level3(n) + len(hold)
+
+def level1(n):
+    hold = "x" * (32 << 20)
+    return level2(n) + len(hold)
+
+level1(1)
 `
 	case "blocking sleep":
 		// Starlark cannot sleep, so the wall clock is proven as a backstop: a script
@@ -169,7 +189,7 @@ func TestAdversarialCasesTripTheirBound(t *testing.T) {
 			_, err := mutation.Mutate(adversarialContext(t, testCase), tree, mutablePaths(), []mutation.Request{
 				request,
 			}, adversarialLimits(testCase.Name))
-			requireKind(t, err, testCase.Expect)
+			requireKind(t, err, testCase.Expect, testCase.Ambiguous...)
 			requireUnchanged(t, tree)
 		})
 	}
