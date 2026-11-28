@@ -161,7 +161,10 @@ RubyGems keep each module in a directory of its own, so that directory is the mo
 A Python distribution shares its `site-packages` directory with every other distribution
 installed there, so it owns only the paths its own `RECORD` names. A distribution without
 a `RECORD` — one installed by a distribution package rather than a wheel — owns only its
-metadata directory, and reports no other file.
+metadata directory, and reports no other file. A `RECORD` that is present but unusable is
+an error, not a missing one: a non-regular file, a file larger than a manifest, or a row
+that is not a path, hash and size with a non-empty path is reported rather than silently
+leaving the distribution owning only part of what its `RECORD` names.
 
 A vendored module and the payload carrying it both `CONTAINS` the same file. The payload
 really does hold those bytes and the module really is a package, so neither claim is

@@ -659,12 +659,21 @@ func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, _ []moduleName,
 // pythonRecord reads the paths an installed distribution's RECORD names, as tree paths.
 // RECORD is CSV: each line's first field is a path relative to the directory the
 // distribution was installed into, and a path holding a comma arrives as a quoted field,
-// so the fields must be read as CSV rather than cut at the first comma.
+// so the fields must be read as CSV rather than cut at the first comma. Only a missing
+// RECORD falls back to an empty list: one that is present but cannot be read as a RECORD
+// is an error, because treating it as missing would emit an incomplete ownership list
+// as if it were valid.
 func pythonRecord(tree *vfs.Tree, metadata string) (map[string]bool, error) {
 	record := path.Join(metadata, "RECORD")
 	entry, exists := tree.Lookup(record)
-	if !exists || entry.Kind != vfs.File || entry.Size > maxManifestSize {
+	if !exists {
 		return map[string]bool{}, nil
+	}
+	if entry.Kind != vfs.File {
+		return nil, fmt.Errorf("attest: %s is not a regular file", record)
+	}
+	if entry.Size > maxManifestSize {
+		return nil, fmt.Errorf("attest: %s is larger than a manifest", record)
 	}
 	reader, err := tree.OpenFile(record)
 	if err != nil {
@@ -684,13 +693,15 @@ func pythonRecord(tree *vfs.Tree, metadata string) (map[string]bool, error) {
 // recordPaths reads RECORD's rows into the tree paths they name. pip records the path
 // literally — CSV quoting, not percent-escaping, carries a comma — so the field is the
 // name as installed, and a "%2C" in it is part of the file name, not an encoded comma.
-// A malformed row is reported rather than silently ending the parse, which would leave
-// the distribution owning only part of what its RECORD names.
+// A row is exactly a path, its hash and its size — the hash and size may be empty, but
+// the commas stay — and the path is never empty: a malformed row is reported rather
+// than silently skipped or ending the parse, either of which would leave the
+// distribution owning only part of what its RECORD names.
 func recordPaths(data []byte, installed string) (map[string]bool, error) {
 	recorded := map[string]bool{}
 	csvReader := csv.NewReader(bytes.NewReader(data))
-	csvReader.FieldsPerRecord = -1
-	for {
+	csvReader.FieldsPerRecord = 3
+	for row := 1; ; row++ {
 		fields, err := csvReader.Read()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -698,8 +709,8 @@ func recordPaths(data []byte, installed string) (map[string]bool, error) {
 			}
 			return nil, fmt.Errorf("malformed record: %w", err)
 		}
-		if len(fields) == 0 || fields[0] == "" {
-			continue
+		if fields[0] == "" {
+			return nil, fmt.Errorf("malformed record: row %d names no path", row)
 		}
 		recorded[path.Join(installed, fields[0])] = true
 	}

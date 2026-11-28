@@ -351,3 +351,110 @@ func TestSBOMMalformedRecordIsReported(t *testing.T) {
 		t.Errorf("error does not name the malformed RECORD: %v", err)
 	}
 }
+
+// TestSBOMPresentButUnusableRecordIsReported covers the RECORD routes that must not take
+// the missing-file fallback: a RECORD that is present but not a regular file or larger
+// than a manifest, and rows whose width or path is malformed. Each must surface as an
+// error naming the RECORD, because an incomplete ownership list emitted as valid is
+// worse than no list at all.
+func TestSBOMPresentButUnusableRecordIsReported(t *testing.T) {
+	const site = "/usr/lib/python3.13/site-packages"
+	const record = site + "/pip-26.3.dist-info/RECORD"
+	metadata := []byte("Metadata-Version: 2.1\nName: pip\nVersion: 26.3\n")
+	cases := []struct {
+		name    string
+		record  func(t *testing.T, tree *vfs.Tree)
+		wantErr string
+	}{
+		{
+			name: "symlink instead of a file",
+			record: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.Symlink(record, "METADATA", vfs.Attrs{Mode: 0o777}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "not a regular file",
+		},
+		{
+			name: "directory instead of a file",
+			record: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.Dir(record, vfs.Attrs{Mode: 0o755}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "not a regular file",
+		},
+		{
+			// The smallest content that crosses the manifest bound, so the test
+			// allocates only what the bound itself requires.
+			name: "larger than a manifest",
+			record: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.File(record, make([]byte, 1<<20+1), vfs.Attrs{Mode: 0o644}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "larger than a manifest",
+		},
+		{
+			name: "row with too few fields",
+			record: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.File(record, []byte("pip/__init__.py,sha256=x\n"), vfs.Attrs{Mode: 0o644}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "malformed",
+		},
+		{
+			name: "row with no path",
+			record: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.File(record, []byte(",,\n"), vfs.Attrs{Mode: 0o644}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "malformed",
+		},
+		{
+			// A row may leave the hash and size empty, as a distribution's own
+			// RECORD entry does; only the path must be present.
+			name: "empty hash and size are fine",
+			record: func(t *testing.T, tree *vfs.Tree) {
+				if err := tree.File(record,
+					[]byte("pip/__init__.py,sha256=x,10\npip-26.3.dist-info/RECORD,,\n"),
+					vfs.Attrs{Mode: 0o644}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := vfs.New()
+			must := func(err error) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(tree.File(site+"/pip-26.3.dist-info/METADATA", metadata, vfs.Attrs{Mode: 0o644}))
+			must(tree.File(site+"/pip/__init__.py", []byte("pip"), vfs.Attrs{Mode: 0o644}))
+			tc.record(t, tree)
+
+			_, err := attest.SPDX(&attest.SBOMInput{
+				Name: "python-image", Platform: "linux/amd64",
+				Subject: "sha256:" + strings.Repeat("12", 32), Tree: tree,
+			})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("a usable RECORD was rejected: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("an unusable RECORD was silently accepted; want an error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), "RECORD") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error does not name the unusable RECORD (%q): %v", tc.wantErr, err)
+			}
+		})
+	}
+}
