@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -172,9 +173,13 @@ func knownTests(files []string) (map[string]string, error) {
 	return known, nil
 }
 
-// isTestFunc reports whether go test would run fn: an exported-like Test function
-// with the one *testing.T parameter it requires.
+// isTestFunc reports whether go test would run fn: a top-level exported-like Test
+// function with the one *testing.T parameter it requires.
 func isTestFunc(fn *ast.FuncDecl) bool {
+	// A method is never run as a test, however its name looks.
+	if fn.Recv != nil {
+		return false
+	}
 	name := fn.Name.Name
 	if !strings.HasPrefix(name, "Test") || len(name) == 4 || (name[4] >= 'a' && name[4] <= 'z') {
 		return false
@@ -213,15 +218,34 @@ func matrixRows(t *testing.T) []row {
 	return rows
 }
 
-func repoKnownTests(t *testing.T) map[string]string {
-	t.Helper()
+// collectTestFiles returns the *_test.go files in dirs that the current build
+// would compile. A file excluded by build constraints or a GOOS/GOARCH filename
+// suffix declares tests go test never runs, so it is not evidence.
+func collectTestFiles(dirs []string) ([]string, error) {
 	var files []string
-	for _, dir := range testSources {
+	for _, dir := range dirs {
 		matches, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 		if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
-		files = append(files, matches...)
+		for _, file := range matches {
+			ok, err := build.Default.MatchFile(dir, filepath.Base(file))
+			if err != nil {
+				return nil, fmt.Errorf("cannot evaluate build constraints of %s: %w", file, err)
+			}
+			if ok {
+				files = append(files, file)
+			}
+		}
+	}
+	return files, nil
+}
+
+func repoKnownTests(t *testing.T) map[string]string {
+	t.Helper()
+	files, err := collectTestFiles(testSources)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(files) == 0 {
 		t.Fatal("no test sources found")
@@ -446,6 +470,7 @@ func TestKnownTestsReadsDeclarations(t *testing.T) {
 		"// func TestCommented(t *testing.T) {}\n\n" +
 		"func testlower(t *testing.T) {}\n\n" +
 		"func TestNoParam() {}\n\n" +
+		"type suite struct{}\n\nfunc (suite) TestMethod(t *testing.T) {}\n\n" +
 		"func TestSub(t *testing.T) { t.Run(\"x\", func(t *testing.T) {}) }\n"
 	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
 		t.Fatal(err)
@@ -454,13 +479,36 @@ func TestKnownTestsReadsDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The commented-out function, the lowercase name, the parameterless function and
-	// the subtest closure are not tests go test would run.
+	// The commented-out function, the lowercase name, the parameterless function,
+	// the method and the subtest closure are not tests go test would run.
 	if len(known) != 3 || known["TestOne"] != path || known["TestTwo"] != path || known["TestSub"] != path {
 		t.Fatalf("known = %v", known)
 	}
 	if _, err := knownTests([]string{filepath.Join(dir, "missing_test.go")}); err == nil {
 		t.Fatal("missing file accepted")
+	}
+}
+
+// A file excluded by build constraints is not compiled into the test binary, so
+// the tests it declares are not runnable and must not be collected.
+func TestCollectTestFilesSkipsBuildConstrainedFiles(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"plain_test.go":   "package x\n\nfunc TestPlain(t *testing.T) {}\n",
+		"tagged_test.go":  "//go:build !ignore\n\npackage x\n\nfunc TestTagged(t *testing.T) {}\n",
+		"ignored_test.go": "//go:build ignore\n\npackage x\n\nfunc TestIgnored(t *testing.T) {}\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := collectTestFiles([]string{dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || filepath.Base(got[0]) != "plain_test.go" || filepath.Base(got[1]) != "tagged_test.go" {
+		t.Fatalf("files = %v", got)
 	}
 }
 
