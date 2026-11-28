@@ -16,7 +16,7 @@ import (
 )
 
 type repository struct {
-	catalogue  string
+	source     string
 	restricted bool
 	record     lock.Repository
 	components []string
@@ -123,13 +123,17 @@ func skipArchive(request *Request, binding *slicespkg.Binding, key string, requi
 	return binding.Archive.Priority < 0 || len(request.Spec.Contents.Packages) == 0
 }
 
+// addRepositoryState shares one state between every binding of the same suite, so a
+// suite reachable through several archives is authenticated and acquired once. A
+// binding that disagrees about where the suite lives, what signs it or how it is
+// reached is refused: reusing either side's state would record one source while
+// resolving and downloading against another.
 func addRepositoryState(request *Request, binding *slicespkg.Binding, platform, suite string,
 	states map[string]*repository) (*repository, error) {
 	repoKey := binding.Repository + "\x00" + platform + "\x00" + suite
 	if state := states[repoKey]; state != nil {
-		if binding.Catalogue != "" && !slices.Equal(state.components, binding.Archive.Components) {
-			return nil, fmt.Errorf("catalogues %q and %q disagree on components for repository %q, platform %s, suite %q",
-				state.catalogue, binding.Catalogue, binding.Repository, platform, suite)
+		if err := checkRepositoryConflict(request, state, binding, platform, suite); err != nil {
+			return nil, err
 		}
 		return state, nil
 	}
@@ -139,6 +143,61 @@ func addRepositoryState(request *Request, binding *slicespkg.Binding, platform, 
 	}
 	states[repoKey] = state
 	return state, nil
+}
+
+func checkRepositoryConflict(request *Request, state *repository, binding *slicespkg.Binding,
+	platform, suite string) error {
+	source := bindingSource(binding)
+	conflict := func(what string) error {
+		return fmt.Errorf("%s and %s disagree on %s for repository %q, platform %s, suite %q",
+			state.source, source, what, binding.Repository, platform, suite)
+	}
+	if state.record.URL != binding.URL {
+		return conflict("the endpoint")
+	}
+	if restricted := binding.Archive.Pro != ""; state.restricted != restricted {
+		return conflict("whether the suite is authenticated")
+	}
+	if !slices.Equal(state.components, binding.Archive.Components) {
+		return conflict("components")
+	}
+	trust, err := repositoryTrust(request, binding)
+	if err != nil {
+		return err
+	}
+	if !sameTrustKeys(state.record.Trust.Keys, trust.records) {
+		return conflict("trust")
+	}
+	if !slices.Equal(state.scope, binding.Packages) {
+		return conflict("package scope")
+	}
+	return nil
+}
+
+// bindingSource names where a binding came from, so a conflict names both sides.
+func bindingSource(binding *slicespkg.Binding) string {
+	switch {
+	case binding.Catalogue != "":
+		return fmt.Sprintf("catalogue %q", binding.Catalogue)
+	case binding.ProviderDefault:
+		return fmt.Sprintf("provider archive %q", binding.Repository)
+	default:
+		return fmt.Sprintf("repository %q", binding.Repository)
+	}
+}
+
+// sameTrustKeys compares effective trust as the lock records it: the same key
+// material under the same fingerprints and input path.
+func sameTrustKeys(a, b []lock.RepositoryKey) bool {
+	identity := func(keys []lock.RepositoryKey) []string {
+		ids := make([]string, 0, len(keys))
+		for _, key := range keys {
+			ids = append(ids, key.Fingerprint+"\x00"+key.SHA256+"\x00"+key.Path)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+	return slices.Equal(identity(a), identity(b))
 }
 
 // needsProviderArchive reports whether the specification left the source of its whole
@@ -373,7 +432,7 @@ func newRepository(request *Request, binding *slicespkg.Binding, suite string) (
 			Name: binding.Repository, Platform: binding.Platform, Architecture: architecture,
 			URL: binding.URL, Suite: suite,
 		},
-		catalogue: binding.Catalogue, components: slices.Clone(binding.Archive.Components),
+		source: bindingSource(binding), components: slices.Clone(binding.Archive.Components),
 		byHash: byHash, restricted: binding.Archive.Pro != "", scope: slices.Clone(binding.Packages),
 	}
 	if binding.OwnIdentity {

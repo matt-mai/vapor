@@ -34,7 +34,9 @@ func TestSelectedProSliceUsesAuthenticatedFetcher(t *testing.T) {
 			Archive: slicespkg.Archive{Name: "esm-apps", Priority: 10, Pro: "esm-apps"},
 		},
 		repos: []*repository{{
-			record: lock.Repository{ID: "repository", Suite: "resolute-apps-security"},
+			restricted: true,
+			record: lock.Repository{ID: "repository", Suite: "resolute-apps-security",
+				URL: "https://esm.invalid/apps/ubuntu"},
 			packages: []deb.Package{{
 				Name: "base-files", Version: "26.04", Architecture: "amd64", Filename: "pool/base-files.deb",
 				SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data)),
@@ -118,7 +120,7 @@ func competingSliceComponents() (*catalogueInput, map[string]*archiveSet, deb.Pa
 		platform: deb.PlatformAMD64, archive: archive,
 		binding: slicespkg.Binding{URL: "https://example.invalid/ubuntu"},
 		repos: []*repository{{
-			record:   lock.Repository{ID: "repository", Suite: "test"},
+			record:   lock.Repository{ID: "repository", Suite: "test", URL: "https://example.invalid/ubuntu"},
 			packages: []deb.Package{sliceComponentPackage("universe"), winner},
 		}},
 	}}

@@ -49,18 +49,19 @@ func TestAcquireWholePackagesPublishesPayload(t *testing.T) {
 	}
 	archives := map[string]*archiveSet{"u": {
 		platform: deb.PlatformAMD64,
-		binding:  slicespkg.Binding{URL: "https://example.invalid/ubuntu"},
-		repos:    []*repository{{record: lock.Repository{ID: "repository"}}},
+		binding:  slicespkg.Binding{URL: "https://decoy.invalid/ubuntu"},
+		repos:    []*repository{{record: lock.Repository{ID: "repository", URL: "https://example.invalid/ubuntu"}}},
 	}}
 	packages := []lock.Package{{
 		Platform: "linux/amd64", Name: "aa", Version: "1", Architecture: "amd64", Repository: "repository",
 		Content: lock.Content{Path: "pool/aa.deb", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))},
 	}}
 	restricted := false
+	url := ""
 	request := &Request{
 		Cache: store, Artifacts: staticFetcher(data),
-		Repository: func(_ string, pro bool) (Fetcher, error) {
-			restricted = pro
+		Repository: func(got string, pro bool) (Fetcher, error) {
+			url, restricted = got, pro
 			return staticFetcher(data), nil
 		},
 	}
@@ -69,6 +70,9 @@ func TestAcquireWholePackagesPublishesPayload(t *testing.T) {
 	}
 	if restricted {
 		t.Fatal("public package used the restricted fetcher")
+	}
+	if url != "https://example.invalid/ubuntu" {
+		t.Fatalf("payload fetched from %q, want the matched repository state's endpoint", url)
 	}
 	reader, err := store.Open(hex.EncodeToString(sum[:]), int64(len(data)))
 	if err != nil {
@@ -84,6 +88,9 @@ func TestAcquireWholePackagesPublishesPayload(t *testing.T) {
 	}}, archives); err == nil {
 		t.Fatal("missing repository binding accepted")
 	}
+	// The auth mode of the matched state decides the fetcher; the archive set that
+	// merely names the suite does not.
+	archives["u"].repos[0].restricted = true
 	archives["u"].binding.Archive.Pro = "esm-apps"
 	if acquireErr := acquireWholePackages(t.Context(), request, packages, archives); acquireErr != nil {
 		t.Fatal(acquireErr)

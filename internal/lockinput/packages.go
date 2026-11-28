@@ -105,6 +105,10 @@ type packageSource struct {
 	fetcher fetcherKey
 }
 
+// repositorySource returns where the matched repository state is downloaded from. The
+// archive set only says which archive reached it; the state holds the endpoint and auth
+// mode the suite was authenticated with, so a payload is never fetched from a source the
+// metadata was not verified against.
 func repositorySource(archives map[string]*archiveSet, platform, repositoryID string) (packageSource, bool) {
 	for _, set := range archives {
 		if set.platform != platform {
@@ -113,8 +117,8 @@ func repositorySource(archives map[string]*archiveSet, platform, repositoryID st
 		for _, repo := range set.repos {
 			if repo.record.ID == repositoryID {
 				return packageSource{
-					url:     set.binding.URL,
-					fetcher: fetcherKey{url: set.binding.URL, restricted: set.binding.Archive.Pro != ""},
+					url:     repo.record.URL,
+					fetcher: fetcherKey{url: repo.record.URL, restricted: repo.restricted},
 				}, true
 			}
 		}

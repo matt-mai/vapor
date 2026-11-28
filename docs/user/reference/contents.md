@@ -220,6 +220,11 @@ contents:
 For whole packages, each image platform uses only the repositories that list it.
 Together, those repositories must supply the packages selected for that platform.
 
+Two catalogues may bind the same repository suite. They must then agree on its
+endpoint, components, keys, authentication and package scope: a disagreement is
+refused, because the build would otherwise record one source and download from
+another.
+
 Declaring a repository chooses its own endpoint, suites and keys, but not which
 suites belong to the image's release. A Debian image for `trixie` reads `trixie`,
 `trixie-updates` and `trixie-security` and nothing else, so a correctly signed

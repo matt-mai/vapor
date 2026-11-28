@@ -109,6 +109,54 @@ func TestAcquireRepositoriesRejectsConflictingCatalogueComponents(t *testing.T) 
 	}
 }
 
+func TestAddRepositoryStateRejectsConflictingBindings(t *testing.T) {
+	t.Parallel()
+	const platform = "linux/amd64"
+	provider := ubuntu.New("26.04")
+	request := &Request{Spec: &spec.Spec{Platforms: []string{platform}}, Provider: provider, Cache: testCache(t)}
+	base := slicespkg.Binding{
+		Catalogue: "first", Repository: "mirror", Platform: platform,
+		URL:          "https://mirror.invalid/ubuntu",
+		Archive:      slicespkg.Archive{Name: "mirror", Components: []string{"main"}},
+		DefaultTrust: provider.DefaultTrust(),
+	}
+	states := make(map[string]*repository)
+	if _, err := addRepositoryState(request, &base, platform, "resolute", states); err != nil {
+		t.Fatal(err)
+	}
+	same := base
+	same.Catalogue = "second"
+	if _, err := addRepositoryState(request, &same, platform, "resolute", states); err != nil {
+		t.Fatalf("identical bindings were refused: %v", err)
+	}
+	if len(states) != 1 {
+		t.Fatalf("states = %d, want one state shared by both bindings", len(states))
+	}
+	cases := []struct {
+		name   string
+		change func(*slicespkg.Binding)
+		want   string
+	}{
+		{"endpoint", func(b *slicespkg.Binding) { b.URL = "https://other.invalid/ubuntu" }, "the endpoint"},
+		{"auth", func(b *slicespkg.Binding) { b.Archive.Pro = "esm-apps" }, "authenticated"},
+		{"components", func(b *slicespkg.Binding) { b.Archive.Components = []string{"universe"} }, "components"},
+		{"trust", func(b *slicespkg.Binding) { b.DefaultTrust = provider.ProTrust("esm-apps") }, "trust"},
+		{"scope", func(b *slicespkg.Binding) { b.Packages = []string{"aa"} }, "package scope"},
+	}
+	for _, test := range cases {
+		conflicting := base
+		conflicting.Catalogue = "second"
+		test.change(&conflicting)
+		_, err := addRepositoryState(request, &conflicting, platform, "resolute", states)
+		if err == nil || !strings.Contains(err.Error(), test.want) ||
+			!strings.Contains(err.Error(), `catalogue "first"`) ||
+			!strings.Contains(err.Error(), `catalogue "second"`) {
+			t.Fatalf("%s: got %v, want a conflict naming both catalogues and the %s",
+				test.name, err, test.want)
+		}
+	}
+}
+
 func implicitCatalogueBindings(t *testing.T) (*Request, []*catalogueInput) {
 	t.Helper()
 	const platform = "linux/amd64"

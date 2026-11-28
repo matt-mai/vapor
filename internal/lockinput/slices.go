@@ -164,12 +164,19 @@ func lockSlices(selections []sliceSelection, archives map[string]*archiveSet,
 }
 
 func repositoryForSuite(set *archiveSet, suite string) string {
-	for _, repo := range set.repos {
-		if repo.record.Suite == suite {
-			return repo.record.ID
-		}
+	if repo := suiteRepository(set, suite); repo != nil {
+		return repo.record.ID
 	}
 	return ""
+}
+
+func suiteRepository(set *archiveSet, suite string) *repository {
+	for _, repo := range set.repos {
+		if repo.record.Suite == suite {
+			return repo
+		}
+	}
+	return nil
 }
 
 func slicePackage(set *archiveSet, selection *slicespkg.PackageSelection) (deb.Package, error) {
@@ -207,10 +214,14 @@ func slicePayloads(selections []sliceSelection,
 			continue
 		}
 		seen[identity] = true
-		fetcher := fetcherKey{url: set.binding.URL, restricted: set.binding.Archive.Pro != ""}
+		repo := suiteRepository(set, item.selection.Suite)
+		if repo == nil {
+			return nil, fmt.Errorf("archive %q has no acquired suite %q", item.selection.Archive, item.selection.Suite)
+		}
+		fetcher := fetcherKey{url: repo.record.URL, restricted: repo.restricted}
 		payloads[fetcher] = append(payloads[fetcher], acquire.Package{
 			Platform: item.platform, Name: pkg.Name, Version: pkg.Version, Architecture: pkg.Architecture,
-			URL:    strings.TrimSuffix(set.binding.URL, "/") + "/" + pkg.Filename,
+			URL:    strings.TrimSuffix(repo.record.URL, "/") + "/" + pkg.Filename,
 			SHA256: pkg.SHA256, Size: pkg.Size,
 		})
 	}
