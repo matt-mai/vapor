@@ -1,0 +1,163 @@
+#!/bin/bash
+# Check that the runner removes only containers this run created, honours
+# E2E_KEEP_CONTAINERS, and never hangs or removes a container that was not created.
+# A mock engine stands in for Podman; no image is built and nothing touches the network.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$tmp/upstream.insteadOf"
+export GIT_CONFIG_VALUE_0=https://github.com/canonical/chisel-releases
+export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+upstream="$tmp/upstream"
+git init --quiet --initial-branch=main "$upstream"
+printf 'catalogue\n' > "$upstream/chisel.yaml"
+git -C "$upstream" add chisel.yaml
+git -C "$upstream" commit --quiet -m catalogue
+
+mkdir -p "$tmp/bin" "$tmp/testdata/e2e" "$tmp/cmd" "$tmp/internal"
+touch "$tmp/go.mod" "$tmp/go.sum"
+cp -r "$here/." "$tmp/testdata/e2e/"
+rm -rf "$tmp/testdata/e2e/.work"
+export ENGINE_LOG="$tmp/engine.log" EXPORT_TAR="$tmp/root.tar"
+mkdir -p "$tmp/root/app"
+tar -cf "$EXPORT_TAR" -C "$tmp/root" ./app
+
+# The build is not under test, so `go build -o PATH` writes a stub vaporize that answers
+# the subcommands the runner calls. Like the real command, it refuses a key it cannot
+# load and writes nothing for a refused build.
+cat > "$tmp/bin/go" <<'SH'
+#!/bin/bash
+[ "$1" = build ] || exit 1
+while [ $# -gt 0 ]; do
+    [ "$1" = -o ] && target=$2
+    shift
+done
+cat > "$target" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+case "$1" in
+    lock) exit 0 ;;
+    build)
+        for arg in "$@"; do
+            [ "$arg" = /dev/null ] && exit 1
+        done
+        # A refused build has already exited above, so only a build that ran reaches
+        # here and creates the directories the runner named. The layout gets a fixed
+        # index.json so the run's rebuild comparisons see two identical builds.
+        previous=
+        for arg in "$@"; do
+            case "$previous" in
+                --oci-dir)
+                    mkdir -p "$arg"
+                    printf '{"schemaVersion":2}\n' > "$arg/index.json"
+                    ;;
+                --attestations-dir) mkdir -p "$arg" ;;
+            esac
+            previous=$arg
+        done
+        echo sha256:1111111111111111111111111111111111111111111111111111111111111111
+        ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$target"
+SH
+printf '#!/bin/bash\nexit 0\n' > "$tmp/bin/uv"
+
+# The mock engine logs every call. It writes the container id the way Podman does, so
+# the runner can only name containers it actually started.
+cat > "$tmp/bin/podman" <<'SH'
+#!/bin/bash
+set -uo pipefail
+echo "$*" >> "$ENGINE_LOG"
+case "$1" in
+    info) echo x86_64 ;;
+    create) echo created-container ;;
+    export) cat "$EXPORT_TAR" ;;
+    logs) echo 'mock container log' ;;
+    rm) exit 0 ;;
+    run)
+        shift
+        cidfile= detached=0 ready=0
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --cidfile) cidfile=$2; shift ;;
+                -d) detached=1 ;;
+                --not-a-flag) ready=1 ;;
+            esac
+            shift
+        done
+        if [ "$detached" = 1 ]; then
+            [ "${RUN_FAILS:-0}" = 1 ] && exit 125
+            printf 'serving-container\n' > "$cidfile"
+            exit 0
+        fi
+        [ "$ready" = 1 ] && exit 2
+        exit 0
+        ;;
+    *) exit 1 ;;
+esac
+SH
+printf '#!/bin/bash\nexit 22\n' > "$tmp/bin/curl"
+printf '#!/bin/bash\necho 1\n' > "$tmp/bin/seq"
+printf '#!/bin/bash\n:\n' > "$tmp/bin/sleep"
+chmod +x "$tmp/bin/"*
+export PATH="$tmp/bin:$PATH" CONTAINER_ENGINE=podman CATALOGUE_REF=main
+
+run_engine() {
+    local status=0
+    : > "$ENGINE_LOG"
+    "$@" bash "$tmp/testdata/e2e/run.sh" runtime-artifact > "$tmp/output" 2>&1 || status=$?
+    if [ "$status" = 0 ]; then
+        echo 'the runner passed without ever reaching the failure' >&2
+        cat "$tmp/output" >&2
+        exit 1
+    fi
+    grep -Fq 'the server did not answer' "$tmp/output" || {
+        echo 'the runner stopped somewhere other than the missing server' >&2
+        cat "$tmp/output" >&2
+        exit 1
+    }
+}
+
+# A failed run removes the container it started by the id the engine reported, and
+# leaves no staging directory behind.
+run_engine
+grep -Fxq 'rm -f serving-container' "$ENGINE_LOG" || {
+    echo 'the failed run did not remove the container it started' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}
+if grep -Fq 'vapor-e2e-' "$ENGINE_LOG" || [ -n "$(ls -d "$tmp/testdata/e2e/.work/containers."* 2>/dev/null)" ]; then
+    echo 'cleanup removed a fixed container name or left the id directory behind' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
+
+# A container the engine never created is never removed: the engine fails the start,
+# so no id is ever written and the cleanup path has nothing to name.
+: > "$ENGINE_LOG"
+if env RUN_FAILS=1 bash "$tmp/testdata/e2e/run.sh" runtime-artifact > "$tmp/output" 2>&1; then
+    echo 'the runner passed although the engine refused to start the server' >&2
+    exit 1
+fi
+# check-filesystem.sh creates and removes its own container, which is correct; any
+# other removal here names a container the run never got.
+if grep -F 'rm -f' "$ENGINE_LOG" | grep -Fqv 'created-container'; then
+    echo 'a container that was never created was removed anyway' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
+
+# E2E_KEEP_CONTAINERS leaves the container for inspection, through the same path.
+run_engine env E2E_KEEP_CONTAINERS=1
+if grep -Fq 'rm -f serving-container' "$ENGINE_LOG"; then
+    echo 'E2E_KEEP_CONTAINERS still removed the container' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi

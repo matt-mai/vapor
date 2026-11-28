@@ -12,6 +12,9 @@ set -euo pipefail
 [[ $1 == --root && $3 == --runroot && $5 == --tmpdir && $7 == --storage-driver && $8 == vfs ]]
 root=$2
 shift 8
+if [ -n "${HANG_ON:-}" ] && [ "$1 $2" = "$HANG_ON" ]; then
+    sleep 30
+fi
 case "$1 $2" in
     'load --input')
         [[ $3 == "$ARCHIVE" && ! -e "$root" && -f $3 ]]
@@ -43,3 +46,16 @@ if HELP_OUTPUT='wrong binary' bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/
     exit 1
 fi
 bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/server 'port to listen on' --help
+
+# An engine that never answers has to fail the check, not hang the run that called it.
+# The mock sleeps 30s when HANG_ON names the call; the bound has to cut that short.
+started=$SECONDS
+if E2E_IMAGE_TIMEOUT=1 HANG_ON='run --rm' \
+    bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/server 'port to listen on' --help 2> "$tmp/error"; then
+    echo 'a hanging engine unexpectedly passed' >&2
+    exit 1
+fi
+if ((SECONDS - started > 10)); then
+    echo "a hanging engine was not bounded: it took $((SECONDS - started))s to fail" >&2
+    exit 1
+fi
