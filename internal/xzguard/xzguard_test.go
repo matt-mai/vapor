@@ -296,6 +296,34 @@ func TestCheckRejectsAnIndexThatMisplacesAStream(t *testing.T) {
 	}
 }
 
+// TestCheckRejectsACountTheIndexCannotHold pins the preflight bound: a record
+// is at least two bytes after the indicator, so a count larger than half the
+// index body is rejected before it becomes the capacity of the sizes slice.
+// The count here equals the whole body length — the most the old one-byte
+// comparison admitted — in a 36-byte payload, so the test never allocates
+// what it proves is bounded.
+func TestCheckRejectsACountTheIndexCannotHold(t *testing.T) {
+	body := append([]byte{0x00}, uvarint(8)...)
+	for len(body) < 8 {
+		body = append(body, 0)
+	}
+	field := binary.LittleEndian.AppendUint32(body, crc32.ChecksumIEEE(body))
+	payload := make([]byte, 0, streamHeaderLen+len(field)+footerLen)
+	payload = append(payload, headerMagic...)
+	payload = append(payload, make([]byte, streamHeaderLen-len(headerMagic))...)
+	payload = append(payload, field...)
+	footer := make([]byte, footerLen)
+	binary.LittleEndian.PutUint32(footer[4:], uint32(len(field)/4-1))
+	footer[9] = 0x00
+	binary.LittleEndian.PutUint32(footer, crc32.ChecksumIEEE(footer[4:10]))
+	footer[10], footer[11] = 'Y', 'Z'
+	payload = append(payload, footer...)
+	err := Check(payload, MaxDictionarySize)
+	if err == nil || !strings.Contains(err.Error(), "index claims 8 blocks in 8 bytes") {
+		t.Fatalf("a count the index bytes cannot describe was not rejected by the count check: %v", err)
+	}
+}
+
 func TestCheckRejectsAZeroLimit(t *testing.T) {
 	if err := Check(compress(t, 8<<20, []byte("x")), 0); err == nil {
 		t.Fatal("a zero limit was accepted")

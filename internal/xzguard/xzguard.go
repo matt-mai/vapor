@@ -203,9 +203,10 @@ func readIndex(field []byte, span int) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Every record needs at least two bytes, so a count larger than the index
-	// is a lie worth failing on before it becomes a loop bound.
-	if count > uint64(len(body)) {
+	// Every record needs at least two bytes — a nonzero unpadded size plus an
+	// uncompressed size — after the indicator, so a count that does not fit in
+	// half the index is a lie worth failing on before it becomes an allocation.
+	if count > uint64(len(body)-1)/2 { //nolint:gosec // len(body) is at least 1: the field length check above guarantees it.
 		return nil, fmt.Errorf("%w: index claims %d blocks in %d bytes", errCorrupt, count, len(body))
 	}
 	sizes := make([]int, 0, count)
