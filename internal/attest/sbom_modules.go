@@ -552,10 +552,19 @@ func parseGoModulesTxt(data []byte) ([]moduleName, error) {
 }
 
 // goVersionShape matches the version a module replacement states, which is always a
-// semantic version tag. A local replacement path may hold spaces, so of the words after
-// the arrow only a trailing one shaped like a version is the version; the rest of the
-// line is the path.
+// semantic version tag. Of the words after the arrow only a trailing one shaped like a
+// version belongs to a published replacement; a local path is recognized first, because
+// its own words may hold spaces and end in one shaped like a version.
 var goVersionShape = regexp.MustCompile(`^v\d+\.\d+\.\d+`)
+
+// goLocalPath reports whether a replacement names a directory on the build machine
+// rather than a published module: Go writes a local path absolute or relative to the
+// module being built.
+func goLocalPath(replacement string) bool {
+	return strings.HasPrefix(replacement, "/") ||
+		strings.HasPrefix(replacement, "./") ||
+		strings.HasPrefix(replacement, "../")
+}
 
 // goHeader reads one module header. The module named is the one whose bytes are in the
 // tree: a replacement with a version is the module that was actually vendored, so it is
@@ -578,7 +587,9 @@ func goHeader(header string) moduleName {
 		return goName(modulePath, version)
 	}
 	replacement, replacementVersion := strings.TrimSpace(replacement), ""
-	if fields := strings.Fields(replacement); len(fields) > 1 &&
+	// A local path is recognized before any trailing word is read as a version, since
+	// the path itself may hold spaces and end in a word shaped like one.
+	if fields := strings.Fields(replacement); !goLocalPath(replacement) && len(fields) > 1 &&
 		goVersionShape.MatchString(fields[len(fields)-1]) {
 		replacementVersion = fields[len(fields)-1]
 		replacement = strings.TrimSpace(strings.TrimSuffix(replacement, replacementVersion))

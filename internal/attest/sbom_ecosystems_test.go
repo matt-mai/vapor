@@ -250,6 +250,45 @@ example.com/local
 	}
 }
 
+// TestSBOMReadsAGoLocalReplacementPathEndingInAVersionWord pins that a filesystem
+// replacement whose path holds a space and ends in a version-looking word is read as one
+// local path, not cut into a replacement and a version.
+func TestSBOMReadsAGoLocalReplacementPathEndingInAVersionWord(t *testing.T) {
+	const vendorList = `# example.com/local v1.2.0 => /home/builder/my projects v1.2.3
+## explicit; go 1.22
+example.com/local
+`
+	tree := vfs.New()
+	files := map[string]string{
+		"/app/vendor/modules.txt":                vendorList,
+		"/app/vendor/example.com/local/local.go": "package local\n",
+	}
+	for file, content := range files {
+		if err := tree.File(file, []byte(content), vfs.Attrs{Mode: 0o644,
+			Origin: vfs.Origin{Path: "filesystem.paths"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	document := documents(t, &attest.SBOMInput{
+		Name: "vendor-image", Platform: "linux/amd64",
+		Subject: "sha256:" + strings.Repeat("ab", 32), Tree: tree,
+	})
+	stated := packagesNamed(t, document, "local")
+	if len(stated) != 1 {
+		t.Fatalf("document states %d local packages, want 1", len(stated))
+	}
+	if got := locatorOf(t, stated[0]); got != "pkg:golang/example.com/local" {
+		t.Errorf("purl = %q, want %q", got, "pkg:golang/example.com/local")
+	}
+	if got, _ := stated[0]["versionInfo"].(string); got != "" {
+		t.Errorf("versionInfo = %q, want none", got)
+	}
+	owned := filesOf(t, document, "local")
+	if !owned["SPDXRef-File--app-vendor-example.com-local-local.go"] {
+		t.Errorf("local does not contain its own file; it contains %v", keysOf(owned))
+	}
+}
+
 // TestSBOMGivesANestedGoModuleItsOwnFiles pins that when one vendored module's path sits
 // below another's, the deeper module claims its files and the outer one does not.
 func TestSBOMGivesANestedGoModuleItsOwnFiles(t *testing.T) {
