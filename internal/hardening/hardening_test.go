@@ -741,6 +741,35 @@ func TestApply_KeepsADocumentationAliasToASharedDirectoryOutsideDoc(t *testing.T
 	}
 }
 
+// The backing notice behind a retained alias can itself be a link, often into
+// another documentation directory. Stripping the notice's own target would leave
+// the retained notice dangling, so the backing notice's chain is followed too.
+func TestApply_KeepsTheBackingNoticeLinkChainBehindARetainedAlias(t *testing.T) {
+	tree := mergedTree(t)
+	if err := tree.Dir("/opt/shared/app", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	if err := tree.Dir("/usr/share/doc/licenses", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	addFile(t, tree, "/usr/share/doc/licenses/LICENSE-3", 0o644, packageOrigin)
+	if err := tree.Symlink("/opt/shared/app/copyright", "/usr/share/doc/licenses/LICENSE-3",
+		vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/app", "/opt/shared/app", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, p := range []string{"/usr/share/doc/app", "/opt/shared/app", "/opt/shared/app/copyright", "/usr/share/doc/licenses/LICENSE-3"} {
+		if !exists(tree, p) {
+			t.Fatalf("%s was removed, leaving the retained notice dangling", p)
+		}
+	}
+}
+
 // The shared directory outside the documentation prefix may itself be reached
 // through a link chain: resolution follows the whole chain, so the final backing
 // directory holding the notice is the one indexed, and every hop is kept.

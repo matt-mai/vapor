@@ -132,7 +132,7 @@ func collect(tree *vfs.Tree, hardening policy.Hardening) (map[string]string, err
 // well, even though it looks like any other documentation directory.
 func protectNoticeTargets(tree *vfs.Tree, candidates map[string]string) error {
 	entries := tree.Entries()
-	notices, err := noticeDirectories(tree, entries)
+	notices, err := noticeDirectories(tree, entries, candidates)
 	if err != nil {
 		return err
 	}
@@ -209,27 +209,52 @@ func holdsNotice(tree *vfs.Tree, notices map[string]bool, link string) (bool, er
 // elsewhere in the image; the notice is then readable through the alias while
 // its physical entry sits outside the documentation prefix, so the resolved
 // target of a documentation link is indexed when it holds a copyright child.
-func noticeDirectories(tree *vfs.Tree, entries []vfs.Entry) (map[string]bool, error) {
+func noticeDirectories(tree *vfs.Tree, entries []vfs.Entry, candidates map[string]string) (map[string]bool, error) {
 	dirs := make(map[string]bool)
 	for _, entry := range entries {
 		if isCopyright(entry.Path) {
 			indexNoticeDirs(dirs, entry.Path)
 		}
 	}
-	for _, entry := range entries {
+	if err := indexAliasNotices(tree, entries, dirs, candidates); err != nil {
+		return nil, err
+	}
+	return dirs, nil
+}
+
+// indexAliasNotices indexes the resolved target of every documentation link
+// that holds a copyright child.
+func indexAliasNotices(tree *vfs.Tree, entries []vfs.Entry, dirs map[string]bool, candidates map[string]string) error {
+	for i := range entries {
+		entry := &entries[i]
 		if entry.Kind != vfs.Symlink || isCopyright(entry.Path) || !underDocumentation(entry.Path) {
 			continue
 		}
-		resolved, err := tree.Resolve(entry.Path)
-		if err != nil {
-			return nil, fmt.Errorf("hardening.%s: %s: %w", stripDocs, entry.Path, err)
-		}
-		backing := path.Join(resolved, "copyright")
-		if _, ok := tree.Lookup(backing); ok {
-			indexNoticeDirs(dirs, backing)
+		if err := indexAliasNotice(tree, entry, dirs, candidates); err != nil {
+			return err
 		}
 	}
-	return dirs, nil
+	return nil
+}
+
+// indexAliasNotice indexes the backing notice a documentation link resolves to,
+// and follows that notice's own chain when it is a link: its targets are not
+// copyright paths, so stripping them would leave the retained notice dangling.
+func indexAliasNotice(tree *vfs.Tree, entry *vfs.Entry, dirs map[string]bool, candidates map[string]string) error {
+	resolved, err := tree.Resolve(entry.Path)
+	if err != nil {
+		return fmt.Errorf("hardening.%s: %s: %w", stripDocs, entry.Path, err)
+	}
+	backing := path.Join(resolved, "copyright")
+	notice, ok := tree.Lookup(backing)
+	if !ok {
+		return nil
+	}
+	indexNoticeDirs(dirs, backing)
+	if notice.Kind != vfs.Symlink {
+		return nil
+	}
+	return protectChain(tree, candidates, backing, notice.Target)
 }
 
 // indexNoticeDirs marks every directory at or above a notice file as holding
