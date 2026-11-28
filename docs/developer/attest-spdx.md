@@ -142,6 +142,15 @@ publishes its identity in:
 | Maven | `pom.properties` | `pkg:maven/<group>/<name>@<version>` |
 | RubyGems | `*.gemspec` | `pkg:gem/<name>@<version>` |
 
+A Go vendor list is read the way the go command writes it. Every module with vendored
+packages is reported, whether the main module requires it directly or only through
+another dependency. A module replaced by a published one is named as the replacement,
+because those are the bytes the image holds, while its files stay under the directory of
+the path it replaced. A module replaced by a local directory has no published version, so
+it keeps its original path and states none rather than repeating a requirement that was
+replaced. A replacement written without packages was never used by the build and is not
+a module the image holds.
+
 A module element states no checksum, because it has no payload of its own: its files are
 the payload's. It is not given one by hashing the manifest either, because a manifest is
 not what a scanner checks an advisory against.
@@ -155,7 +164,8 @@ Two versions of one module installed at two paths stay two elements, because the
 versions an advisory can differ on. A manifest that states no version — an application's
 own `package.json`, a `go.mod` naming a main module — is a build input rather than an
 installed module, so it is skipped instead of reported under a version the image does not
-hold.
+hold. A local Go replacement is the exception: it is installed, it simply has no version,
+so its element omits `versionInfo` and its purl carries no `@version`.
 
 Every element therefore has a purl, and each one is a product a VEX claim can name.
 
