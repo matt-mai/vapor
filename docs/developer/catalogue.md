@@ -57,13 +57,14 @@ contain.
 **Remote Git.** `ResolveRemote` pins a commit. It asks the host `git` for the
 advertisement of one reference, fetches exactly that commit at depth 1, and exports
 the tree with `git archive`. The bounds are 1 MiB of ref advertisement, 16 MiB of
-tree inspection and 512 MiB of archive. The fetch itself is bounded too: the
-acquisition has a ten-minute deadline, and the temporary repository is measured
-while it is written, so a transfer larger than 1 GiB is cancelled as soon as a
-sample notices it. The repository is measured by sampling it while the fetch runs
-and once more after it finishes; that final measurement fails closed on any error,
-so an incomplete measurement cannot pass as under the limit. The 1 GiB ceiling is best-effort detection, not a hard quota: sampling can
-miss a short peak between polls, and no filesystem quota backs the bound. A tag or branch is resolved here, once, and the lock stores the
+tree inspection and 512 MiB of archive. The fetch itself is bounded while it writes:
+on Unix the `git` process runs with `RLIMIT_FSIZE` at the 1 GiB repository bound, so
+the kernel refuses any single file write past that bound instead of letting a large
+pack land on disk, and the acquisition has a ten-minute deadline. The repository is
+also sampled while the fetch runs, so a growing transfer is cancelled as soon as a
+sample notices it, and measured once more after the fetch finishes; that final
+measurement enforces the bound on the finished repository and fails closed on any
+error, so an incomplete measurement cannot pass as under the limit. A tag or branch is resolved here, once, and the lock stores the
 commit; the build never runs `git` at all.
 
 **Embedded in the binary.** `init` writes a starter that references a catalogue; the
@@ -118,7 +119,7 @@ every loop over it has a ceiling:
 | Path length | 4,096 bytes |
 | Decompressed tar | 695 MiB |
 | Archive headers | 100,001 |
-| Temporary repository during a fetch | 1 GiB |
+| Temporary repository during a fetch | 1 GiB, kernel-capped per file while Git writes |
 | Remote acquisition time | 10 minutes |
 
 These are not memory-safety proofs. They are the difference between failing with a

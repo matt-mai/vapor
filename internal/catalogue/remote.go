@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -25,7 +24,9 @@ const MaxRemoteArchiveSize int64 = 512 << 20
 
 // MaxRemoteRepositorySize bounds the temporary repository while a remote
 // catalogue is fetched. It is twice the archive bound so that pack overhead
-// cannot reject a catalogue the archive bound would accept.
+// cannot reject a catalogue the archive bound would accept. On Unix the same
+// bound is enforced while Git writes: the Git process runs with RLIMIT_FSIZE
+// at this value, so the kernel refuses any single file write past it.
 const MaxRemoteRepositorySize int64 = 2 * MaxRemoteArchiveSize
 
 const (
@@ -40,8 +41,9 @@ const (
 	// hold a lock until the process is interrupted.
 	remoteFetchTimeout = 10 * time.Minute
 	// remoteStoragePollInterval is how often the temporary repository is measured.
-	// The watch only samples while the fetch runs, so it cannot bound peak usage;
-	// a final measurement after the fetch enforces the bound on the finished
+	// The kernel-level file-size bound is the hard cap on what Git can write;
+	// the watch only samples while the fetch runs, so it cannot bound peak usage,
+	// and a final measurement after the fetch enforces the bound on the finished
 	// repository and fails closed if that measurement itself fails.
 	remoteStoragePollInterval = 250 * time.Millisecond
 )
@@ -82,7 +84,19 @@ type GitRunner interface {
 
 // CommandGit runs the host Git executable. Catalogue acquisition needs Git at
 // lock time; builds never call it.
-type CommandGit struct{}
+type CommandGit struct {
+	// FileSizeLimit caps any single file Git may write, enforced by the kernel
+	// (RLIMIT_FSIZE) while Git writes. Zero selects MaxRemoteRepositorySize.
+	FileSizeLimit int64
+}
+
+// fileSizeLimit returns the per-file write cap applied to the Git process.
+func (g CommandGit) fileSizeLimit() int64 {
+	if g.FileSizeLimit > 0 {
+		return g.FileSizeLimit
+	}
+	return MaxRemoteRepositorySize
+}
 
 // ResolveRemote resolves the declared selector, fetches the exact commit and
 // snapshots its archive. Commit identity does not authenticate the publisher.
@@ -265,8 +279,11 @@ func fetchRemoteArchiveWithLimits(ctx context.Context, git GitRunner, url, commi
 }
 
 // fetchRemoteCommit fetches exactly one commit while the temporary repository is
-// measured. Git has no transfer bound, so aborting the fetch is the only way to
-// stop an endpoint that ships more than a catalogue could ever contain.
+// measured. Git has no transfer bound, so the fetch runs under a kernel-enforced
+// per-file write cap (RLIMIT_FSIZE at the storage bound): the kernel refuses a
+// pack write past the bound while Git writes, the sampling watch cancels a fetch
+// that grows past it, and the final measurement rejects a finished repository
+// above it.
 func fetchRemoteCommit(ctx context.Context, git GitRunner, dir, url, commit string, limits remoteLimits) error {
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -285,13 +302,19 @@ func fetchRemoteCommit(ctx context.Context, git GitRunner, dir, url, commit stri
 	}
 	if !full && size > limits.storage {
 		// The watch only samples, so a fetch that outgrew the bound between
-		// polls is caught by measuring the finished repository.
+		// polls is caught by measuring the finished repository. A pack the
+		// kernel capped while writing still leaves the repository above the
+		// bound once the small repository files are counted.
 		full = true
 	}
 	if full {
 		return errors.New("catalogue fetch exceeded the temporary storage limit")
 	}
 	if err != nil {
+		if errors.Is(err, errGitFileSizeLimit) {
+			// The kernel refused a Git write past the file-size bound.
+			return errors.New("catalogue fetch exceeded the temporary storage limit")
+		}
 		return remoteFailure(ctx, "catalogue commit is unavailable")
 	}
 	return nil
@@ -465,28 +488,42 @@ func isCommitHash(value string) bool {
 // that helper instead of returning at the deadline.
 var gitWaitDelay = 5 * time.Second
 
-// Run executes Git without a shell and bounds its standard output.
-func (CommandGit) Run(ctx context.Context, limit int64, args ...string) ([]byte, error) {
+// Run executes Git without a shell and bounds its standard output. On Unix the
+// Git process is started through the wrapper re-execution, so RLIMIT_FSIZE
+// caps any file Git writes while it runs; a Git killed by SIGXFSZ is reported
+// as errGitFileSizeLimit rather than a plain command failure.
+func (g CommandGit) Run(ctx context.Context, limit int64, args ...string) ([]byte, error) {
 	if limit <= 0 {
 		return nil, errors.New("git output limit must be positive")
 	}
-	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // No shell; arguments are validated before use.
+	cmd, err := commandGit(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
 	cmd.WaitDelay = gitWaitDelay
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Env = append(os.Environ(), gitWrapperEnvs(g.fileSizeLimit())...)
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	cmd.Stderr = io.Discard
 	output := &limitedBuffer{limit: limit}
 	cmd.Stdout = output
-	err := cmd.Run()
+	err = cmd.Run()
 	if output.overflow {
 		return nil, errGitOutputTooLarge
 	}
 	if err != nil {
+		if isFileSizeSignal(err) {
+			return nil, errGitFileSizeLimit
+		}
 		return nil, errors.New("git command failed")
 	}
 	return output.Bytes(), nil
 }
 
 var errGitOutputTooLarge = errors.New("git output exceeded the configured limit")
+
+// errGitFileSizeLimit reports that the kernel refused a Git write past the
+// RLIMIT_FSIZE cap, so the acquisition hit its storage bound while writing.
+var errGitFileSizeLimit = errors.New("git file size limit reached")
 
 type limitedBuffer struct {
 	data     bytes.Buffer
