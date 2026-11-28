@@ -138,3 +138,47 @@ type releaseFetchFunc func(context.Context, string) (io.ReadCloser, error)
 func (f releaseFetchFunc) Fetch(ctx context.Context, name string) (io.ReadCloser, error) {
 	return f(ctx, name)
 }
+
+// Retained relation slots are charged against a per-platform budget that spans every
+// index acquisition decodes, so a set of indexes cannot turn the per-field relation
+// cap into an unbounded aggregate: the per-record charge is one unit, while one
+// record may retain thousands of expressions per relation field. The charge runs
+// while the index is decoded, before the field is split.
+func TestAcquisitionBudgetBoundsAggregateRelationsPerPlatform(t *testing.T) {
+	t.Parallel()
+	stanza := func(name, depends string) []byte {
+		return []byte("Package: " + name + "\nVersion: 1.0\nArchitecture: all\n" +
+			"Filename: pool/main/" + name + "/" + name + "_1.0_all.deb\nSize: 1\nSHA256: " +
+			strings.Repeat("ab", 32) + "\nDepends: " + depends + "\n\n")
+	}
+	state := &repository{
+		record: lock.Repository{Name: "ubuntu", Platform: "linux/amd64", Suite: "resolute", Architecture: "amd64"},
+	}
+	budget := &acquisitionBudget{
+		limit:    maxAcquiredPackages,
+		retained: make(map[string]int),
+		relations: map[string]*deb.RelationBudget{
+			"linux/amd64": deb.NewRelationBudget(3, deb.MaxPackageRelationBytes),
+		},
+	}
+	ctx := context.Background()
+	index := &deb.Index{Component: "main", Architecture: "amd64"}
+	// The first index retains two expressions.
+	if err := scanAcquiredIndex(ctx, stanza("demo", "a, b"), index, state, budget); err != nil {
+		t.Fatal(err)
+	}
+	// The second index crosses the aggregate of three while it is decoded, not
+	// after both indexes were retained.
+	err := scanAcquiredIndex(ctx, stanza("extra", "c, d"), index, state, budget)
+	if err == nil || !strings.Contains(err.Error(), "exceed 3 expressions") {
+		t.Fatalf("aggregate relation bound error = %v", err)
+	}
+	// Another platform keeps its own relation aggregate.
+	other := &repository{
+		record: lock.Repository{Name: "ubuntu", Platform: "linux/arm64", Suite: "resolute", Architecture: "arm64"},
+	}
+	otherIndex := &deb.Index{Component: "main", Architecture: "arm64"}
+	if err := scanAcquiredIndex(ctx, stanza("demo", "a, b, c, d"), otherIndex, other, budget); err != nil {
+		t.Fatalf("per-platform relation aggregate bled over: %v", err)
+	}
+}

@@ -43,6 +43,57 @@ const MaxPackageStanzas = 1000000
 // of them before any record limit could apply.
 const MaxPackageRelations = 4096
 
+// MaxPackageRelationSlots bounds the aggregate relation expressions retained while
+// decoding with one RelationBudget, across every index that budget is shared with.
+// The per-field and per-stanza caps bound one record, but records multiply: the
+// per-record acquisition charge is one unit, while one record may retain up to
+// MaxPackageRelations expressions per relation field. The largest index Vapor
+// targets holds about 80,000 stanzas with a handful of relations each, so ten
+// million leaves an order of magnitude of headroom while keeping the retained
+// slice slots bounded independently of the record count.
+const MaxPackageRelationSlots = 10000000
+
+// MaxPackageRelationBytes bounds the aggregate bytes of the relation fields retained
+// with one RelationBudget. Retained expressions share their field's backing string,
+// so those bytes are what actually stays resident; the slot bound covers the slice
+// overhead on top. The relation fields of the largest target index total tens of
+// MiB, so 256 MiB leaves an order of magnitude of headroom and matches the order of
+// the per-index decompressed ceiling.
+const MaxPackageRelationBytes = 1 << 28
+
+// RelationBudget charges the relation slots and retained bytes of every field a
+// decode splits, so aggregate relation retention stays bounded across all records
+// and indexes decoded with the same budget rather than per field alone. Acquisition
+// shares one budget per platform across every index it decodes; a standalone scan
+// gets a fresh one.
+type RelationBudget struct {
+	maxSlots int
+	maxBytes int
+	slots    int
+	bytes    int
+}
+
+// NewRelationBudget returns a budget that refuses aggregate relation retention past
+// maxSlots expressions or maxBytes field bytes.
+func NewRelationBudget(maxSlots, maxBytes int) *RelationBudget {
+	return &RelationBudget{maxSlots: maxSlots, maxBytes: maxBytes}
+}
+
+// charge records the slots and bytes one relation field retains. It runs before the
+// field is split, because strings.Split allocates one slot per comma.
+func (b *RelationBudget) charge(value string) error {
+	slots := strings.Count(value, ",") + 1
+	b.slots += slots
+	b.bytes += len(value)
+	if b.slots > b.maxSlots {
+		return fmt.Errorf("retained relations exceed %d expressions", b.maxSlots)
+	}
+	if b.bytes > b.maxBytes {
+		return fmt.Errorf("retained relations exceed %d bytes", b.maxBytes)
+	}
+	return nil
+}
+
 // PackageOrigin is the repository source of a candidate.
 type PackageOrigin struct {
 	Suite     string
@@ -102,12 +153,22 @@ func ParsePackages(data []byte, index *Index, suite string) ([]Package, error) {
 // decoding instead of collecting a slice of the whole index. Every stanza is still
 // validated and counts toward the stanza bound, whether or not visit retains it.
 func ScanPackages(data []byte, index *Index, suite string, visit func(Package) error) error {
-	return scanPackages(data, index, suite, MaxPackageStanzas, visit)
+	return ScanPackagesBudgeted(data, index, suite,
+		NewRelationBudget(MaxPackageRelationSlots, MaxPackageRelationBytes), visit)
 }
 
-// scanPackages is ScanPackages with an explicit stanza bound, so the bound can be
-// reached without building a million-record index.
-func scanPackages(data []byte, index *Index, suite string, maxStanzas int, visit func(Package) error) error {
+// ScanPackagesBudgeted is ScanPackages with the caller's relation budget, so one
+// budget charges relation retention cumulatively across every index decoded with it
+// instead of once per index.
+func ScanPackagesBudgeted(data []byte, index *Index, suite string, relations *RelationBudget,
+	visit func(Package) error) error {
+	return scanPackages(data, index, suite, MaxPackageStanzas, relations, visit)
+}
+
+// scanPackages is ScanPackages with an explicit stanza bound and relation budget, so
+// the bounds can be reached without building a million-record index.
+func scanPackages(data []byte, index *Index, suite string, maxStanzas int, relations *RelationBudget,
+	visit func(Package) error) error {
 	if suite == "" || index.Component == "" || index.Architecture == "" {
 		return errors.New("package index origin is incomplete")
 	}
@@ -117,7 +178,7 @@ func scanPackages(data []byte, index *Index, suite string, maxStanzas int, visit
 		if decoded > maxStanzas {
 			return fmt.Errorf("package index exceeds %d stanzas", maxStanzas)
 		}
-		pkg, err := packageFromFields(fields, index, suite)
+		pkg, err := packageFromFields(fields, index, suite, relations)
 		if err != nil {
 			return err
 		}
@@ -125,7 +186,7 @@ func scanPackages(data []byte, index *Index, suite string, maxStanzas int, visit
 	})
 }
 
-func packageFromFields(fields map[string]string, index *Index, suite string) (Package, error) {
+func packageFromFields(fields map[string]string, index *Index, suite string, budget *RelationBudget) (Package, error) {
 	if err := requireFields(fields, "package", "version", "architecture", "filename", "size", "sha256"); err != nil {
 		return Package{}, err
 	}
@@ -137,9 +198,9 @@ func packageFromFields(fields map[string]string, index *Index, suite string) (Pa
 	if err != nil {
 		return Package{}, err
 	}
-	relations, err := packageRelations(fields)
+	relations, err := packageRelations(fields, budget)
 	if err != nil {
-		return Package{}, fmt.Errorf("package record %q has malformed relations", name)
+		return Package{}, fmt.Errorf("package record %q has malformed relations: %w", name, err)
 	}
 	multiArch, err := packageMultiArch(fields)
 	if err != nil {
@@ -234,7 +295,7 @@ func packageArchive(fields map[string]string, name string) (filename, sha256 str
 	return filename, strings.ToLower(fields["sha256"]), size, nil
 }
 
-func packageRelations(fields map[string]string) (Relations, error) {
+func packageRelations(fields map[string]string, budget *RelationBudget) (Relations, error) {
 	var relations Relations
 	fieldsToTargets := []struct {
 		name   string
@@ -248,7 +309,7 @@ func packageRelations(fields map[string]string) (Relations, error) {
 		{"replaces", &relations.Replaces},
 	}
 	for _, field := range fieldsToTargets {
-		expressions, err := splitRelations(fields[field.name])
+		expressions, err := splitRelations(fields[field.name], budget)
 		if err != nil {
 			return Relations{}, fmt.Errorf("%s: %w", field.name, err)
 		}
@@ -257,7 +318,7 @@ func packageRelations(fields map[string]string) (Relations, error) {
 	return relations, nil
 }
 
-func splitRelations(value string) ([]string, error) {
+func splitRelations(value string, budget *RelationBudget) ([]string, error) {
 	if value == "" {
 		return nil, nil
 	}
@@ -265,6 +326,12 @@ func splitRelations(value string) ([]string, error) {
 	// comma, so the bound has to be known before that allocation happens.
 	if strings.Count(value, ",") >= MaxPackageRelations {
 		return nil, fmt.Errorf("exceeds %d relations", MaxPackageRelations)
+	}
+	// Charge the aggregate before the split allocates: one budget spans every
+	// record and index decoded with it, so retained slots and bytes stay bounded
+	// cumulatively, not just per field.
+	if err := budget.charge(value); err != nil {
+		return nil, err
 	}
 	parts := strings.Split(value, ",")
 	expressions := make([]string, 0, len(parts))

@@ -324,7 +324,11 @@ which makes locks more durable without requiring the repository to provide them.
 
 Parsing is bounded: 256 MiB decompressed, and 64 MiB of dictionary for xz, enforced
 by `xzguard` before a decoder is constructed. Field names are case-insensitive;
-duplicate fields, invalid UTF-8 and NUL bytes are rejected.
+duplicate fields, invalid UTF-8 and NUL bytes are rejected. Relation fields are
+additionally capped per field, and the relation expressions and bytes retained from
+them are budgeted cumulatively across every index acquired for a platform, charged
+before each field is split, so a set of indexes cannot multiply bounded fields into
+unbounded retained relations.
 
 Two repository shapes are not supported, and both are refused rather than guessed at:
 

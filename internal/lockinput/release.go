@@ -75,17 +75,22 @@ func loadRelease(ctx context.Context, request *Request, state *repository,
 // the cap instead of retaining every parsed index before the resolver's budget applies.
 const maxAcquiredPackages = 1000000
 
-// acquisitionBudget charges retained package records per platform, so aggregate
-// retention during acquisition stays bounded while indexes are decoded rather than
-// after they were all retained. The limit is a field so a test can reach the bound
-// without a million-record index.
+// acquisitionBudget charges retained package records and relation retention per
+// platform, so aggregate retention during acquisition stays bounded while indexes
+// are decoded rather than after they were all retained. The record limit is a field
+// so a test can reach the bound without a million-record index.
 type acquisitionBudget struct {
-	limit    int
-	retained map[string]int
+	limit     int
+	retained  map[string]int
+	relations map[string]*deb.RelationBudget
 }
 
 func newAcquisitionBudget() *acquisitionBudget {
-	return &acquisitionBudget{limit: maxAcquiredPackages, retained: make(map[string]int)}
+	return &acquisitionBudget{
+		limit:     maxAcquiredPackages,
+		retained:  make(map[string]int),
+		relations: make(map[string]*deb.RelationBudget),
+	}
 }
 
 // charge records one retained record for the platform and refuses it once the
@@ -96,6 +101,22 @@ func (b *acquisitionBudget) charge(platform string) error {
 		return fmt.Errorf("acquired package indexes exceed %d records for platform %q", b.limit, platform)
 	}
 	return nil
+}
+
+// relationsFor returns the platform's relation budget, creating it at the default
+// bound on first use. One budget spans every index acquired for the platform, so
+// retained relation slots and bytes are charged cumulatively across indexes —
+// before each field is split — instead of per record alone.
+func (b *acquisitionBudget) relationsFor(platform string) *deb.RelationBudget {
+	if b.relations == nil {
+		b.relations = make(map[string]*deb.RelationBudget)
+	}
+	budget, ok := b.relations[platform]
+	if !ok {
+		budget = deb.NewRelationBudget(deb.MaxPackageRelationSlots, deb.MaxPackageRelationBytes)
+		b.relations[platform] = budget
+	}
+	return budget
 }
 
 func acquireIndexes(ctx context.Context, request *Request, state *repository, release *deb.Release,
@@ -126,22 +147,26 @@ func acquireIndexes(ctx context.Context, request *Request, state *repository, re
 }
 
 // scanAcquiredIndex decodes one verified index into the repository state. Each
-// stanza is charged and retained as it is decoded, so a set of indexes is refused
-// at the aggregate cap instead of after every index was retained. The visitor and
-// the completion check cancellation, so a run that ends mid-index stops decoding
-// instead of carrying on into the next stanza or into resolution.
+// stanza is charged and retained as it is decoded, and its relation fields are
+// charged against the platform's shared relation budget before they are split, so
+// a set of indexes is refused at the aggregate caps instead of after every index
+// was retained. The visitor and the completion check cancellation, so a run that
+// ends mid-index stops decoding instead of carrying on into the next stanza or
+// into resolution.
 func scanAcquiredIndex(ctx context.Context, data []byte, index *deb.Index, state *repository,
 	budget *acquisitionBudget) error {
-	err := deb.ScanPackages(data, index, state.record.Suite, func(pkg deb.Package) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if chargeErr := budget.charge(state.record.Platform); chargeErr != nil {
-			return chargeErr
-		}
-		state.packages = append(state.packages, pkg)
-		return nil
-	})
+	platform := state.record.Platform
+	err := deb.ScanPackagesBudgeted(data, index, state.record.Suite, budget.relationsFor(platform),
+		func(pkg deb.Package) error {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if chargeErr := budget.charge(platform); chargeErr != nil {
+				return chargeErr
+			}
+			state.packages = append(state.packages, pkg)
+			return nil
+		})
 	if err != nil {
 		return err
 	}

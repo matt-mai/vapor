@@ -67,7 +67,8 @@ func controlRelations(fields map[string]string, name, architecture string) (pars
 	if native == ArchitectureAll {
 		return parsedRelations{}, fmt.Errorf("local package %q has architecture all; name its native architecture", name)
 	}
-	relations, err := packageRelations(fields)
+	relations, err := packageRelations(fields,
+		NewRelationBudget(MaxPackageRelationSlots, MaxPackageRelationBytes))
 	if err != nil {
 		return parsedRelations{}, fmt.Errorf("package record %q has malformed relations", name)
 	}
