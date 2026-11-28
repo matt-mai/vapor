@@ -176,7 +176,11 @@ func keepAlias(tree *vfs.Tree, candidates map[string]string, notices map[string]
 	if err := protectChain(tree, candidates, link, target); err != nil {
 		return err
 	}
-	delete(candidates, link)
+	// The alias itself goes through the same check as every other retained path,
+	// so a strip pass that also claims it is a conflict, not a silent keep.
+	if err := retain(candidates, link); err != nil {
+		return fmt.Errorf("hardening.%s: %s: %w", stripDocs, link, err)
+	}
 	return nil
 }
 
@@ -215,13 +219,9 @@ func protectChain(tree *vfs.Tree, candidates map[string]string, link, target str
 	// Bounded by the entry count: confinement already refuses a cycle, and this
 	// only stops a pathological tree from being walked for each hop.
 	for range len(tree.Entries()) {
-		property := target
-		if !path.IsAbs(property) {
-			property = path.Join(path.Dir(link), property)
-		}
 		// The final component is kept rather than resolved: an intermediate hop is
 		// itself a link, and it has to survive too.
-		resolved, err := keepTraversedLinks(tree, candidates, property)
+		resolved, err := keepTraversedLinks(tree, candidates, link, target)
 		if err != nil {
 			return fmt.Errorf("hardening.%s: %s: %w", stripDocs, link, err)
 		}
@@ -254,13 +254,17 @@ func retain(candidates map[string]string, p string) error {
 }
 
 // addDocumentation records every explicit entry under a documentation prefix,
-// except the copyright notices that must survive.
+// except the copyright notices that must survive. An inventory pass runs first
+// and its more specific reason is kept: overwriting it would let a doubly
+// claimed path be silently retained instead of reported as a conflict.
 func addDocumentation(tree *vfs.Tree, candidates map[string]string) {
 	for _, entry := range tree.Entries() {
 		if entry.Implicit || !underDocumentation(entry.Path) || isCopyright(entry.Path) {
 			continue
 		}
-		candidates[entry.Path] = stripDocs
+		if _, held := candidates[entry.Path]; !held {
+			candidates[entry.Path] = stripDocs
+		}
 	}
 }
 
@@ -283,52 +287,71 @@ func addInventory(tree *vfs.Tree, candidates map[string]string, names []string, 
 	return nil
 }
 
-// keepTraversedLinks keeps every link on the way to a clean path p, because a
-// directory link between the root and a retained notice is as load-bearing as the
-// notice itself. It returns p with its ancestors resolved and its final component
-// unresolved, so a symlink at p is removed as a link rather than followed. A missing
-// ancestor ends the walk: nothing below it can exist, so no further link is on the
-// path.
-func keepTraversedLinks(tree *vfs.Tree, candidates map[string]string, p string) (string, error) {
-	walk := linkWalk{tree: tree, candidates: candidates, parts: splitPath(p), current: "/", budget: len(tree.Entries()) + 1}
+// keepTraversedLinks keeps every link on the way from the link's directory to
+// its target, because a directory link between the root and a retained notice is
+// as load-bearing as the notice itself. It returns the target with its ancestors
+// resolved and its final component unresolved, so a symlink at the target is
+// removed as a link rather than followed. A missing ancestor ends the walk:
+// nothing below it can exist, so no further link is on the path.
+//
+// The target is walked as raw components from the link's directory, exactly as
+// Tree.Resolve resolves it: a ".." is applied after the links before it, not
+// collapsed lexically into the link's directory.
+func keepTraversedLinks(tree *vfs.Tree, candidates map[string]string, link, target string) (string, error) {
+	parts := splitPath(path.Dir(link))
+	if path.IsAbs(target) {
+		parts = nil
+	}
+	parts = append(parts, splitTarget(target)...)
+	walk := linkWalk{tree: tree, candidates: candidates, parts: parts, budget: len(tree.Entries()) + 1}
 	for len(walk.parts) > 0 {
 		if err := walk.step(); err != nil {
-			return "", fmt.Errorf("%s: %w", p, err)
+			return "", fmt.Errorf("%s: %w", target, err)
 		}
 	}
-	return walk.current, nil
+	return walk.resolved(), nil
 }
 
 // linkWalk resolves a path one component at a time, keeping each link it follows so
 // removing the notice's own target cannot cut the path to it. It resolves like
-// Tree.Resolve: an absolute target restarts at the root and missing components are
-// kept literally.
+// Tree.Resolve: an absolute target restarts at the root, ".." pops the component
+// resolved so far, and missing components are kept literally.
 type linkWalk struct {
 	tree       *vfs.Tree
 	candidates map[string]string
 	parts      []string
-	current    string
+	stack      []string
 	budget     int
 }
 
 func (w *linkWalk) step() error {
 	part := w.parts[0]
 	w.parts = w.parts[1:]
-	next := path.Join(w.current, part)
-	entry, exists := w.tree.Lookup(next)
+	switch part {
+	case "", ".":
+		return nil
+	case "..":
+		if len(w.stack) == 0 {
+			return errors.New("path climbs above the image root")
+		}
+		w.stack = w.stack[:len(w.stack)-1]
+		return nil
+	}
+	next := append(append([]string{}, w.stack...), part)
+	at := joinComponents(next)
+	entry, exists := w.tree.Lookup(at)
 	if !exists || len(w.parts) == 0 {
-		w.current = path.Join(append([]string{next}, w.parts...)...)
-		w.parts = nil
+		w.stack = next
 		return nil
 	}
 	switch entry.Kind {
 	case vfs.Dir:
-		w.current = next
+		w.stack = next
 		return nil
 	case vfs.Symlink:
-		return w.follow(next, entry.Target)
+		return w.follow(at, entry.Target)
 	default:
-		return fmt.Errorf("path passes through non-directory %q", next)
+		return fmt.Errorf("path passes through non-directory %q", at)
 	}
 }
 
@@ -341,10 +364,21 @@ func (w *linkWalk) follow(link, target string) error {
 		return err
 	}
 	if path.IsAbs(target) {
-		w.current = "/"
+		w.stack = nil
 	}
-	w.parts = append(splitPath(target), w.parts...)
+	w.parts = append(splitTarget(target), w.parts...)
 	return nil
+}
+
+func (w *linkWalk) resolved() string {
+	return joinComponents(w.stack)
+}
+
+func joinComponents(stack []string) string {
+	if len(stack) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(stack, "/")
 }
 
 // splitPath splits a clean absolute path into components, with the root as none.
@@ -354,6 +388,12 @@ func splitPath(p string) []string {
 		return nil
 	}
 	return strings.Split(strings.TrimPrefix(clean, "/"), "/")
+}
+
+// splitTarget splits a link target into raw components without cleaning, so a
+// leading ".." survives to be applied by the walk after the links before it.
+func splitTarget(target string) []string {
+	return strings.Split(target, "/")
 }
 
 // resolveAncestors resolves the parent of p and keeps the final component, so a

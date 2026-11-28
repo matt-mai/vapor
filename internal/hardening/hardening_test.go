@@ -750,3 +750,141 @@ func TestApply_RemovesADocumentationDirectoryLinkWithoutANotice(t *testing.T) {
 		t.Fatal("a documentation link without a notice was kept")
 	}
 }
+
+// A relative notice target is walked as raw components, so a ".." in it is
+// applied after the links before it, exactly as Tree.Resolve resolves it. Here
+// the climb passes through a directory link that has to survive too.
+func TestApply_KeepsARelativeNoticeTargetClimbingThroughALink(t *testing.T) {
+	tree := mergedTree(t)
+	for _, dir := range []string{"/usr/share/doc/app", "/real"} {
+		if err := tree.Dir(dir, vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+			t.Fatalf("Dir %s: %v", dir, err)
+		}
+	}
+	addFile(t, tree, "/real/copyright", 0o644, packageOrigin)
+	if err := tree.Symlink("/usr/share/doc/upstream", "/real", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/app/copyright", "../upstream/copyright", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, p := range []string{"/usr/share/doc/app/copyright", "/usr/share/doc/upstream", "/real/copyright"} {
+		if !exists(tree, p) {
+			t.Fatalf("%s was removed, so the notice is no longer reachable", p)
+		}
+	}
+}
+
+// A notice target that climbs above the image root is refused, like Tree.Resolve,
+// instead of being clamped to the root by a lexical join.
+func TestApply_NoticeTargetClimbingOutOfTheImageRootFails(t *testing.T) {
+	tree := mergedTree(t)
+	if err := tree.Dir("/usr/share/doc/app", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/app/copyright", "../../../../../etc/passwd", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	before := tree.Entries()
+	err := hardening.Apply(tree, enabled())
+	if err == nil {
+		t.Fatal("expected a conflict for a notice target escaping the image root")
+	}
+	if !strings.Contains(err.Error(), "climbs above the image root") {
+		t.Fatalf("error = %q, want a root-escape message", err)
+	}
+	if after := tree.Entries(); len(after) != len(before) {
+		t.Fatalf("failed apply changed the tree: %d -> %d entries", len(before), len(after))
+	}
+}
+
+// A documentation alias that an inventory pass also removes is a conflict, not a
+// silent keep: the alias is retained through the same check as every other
+// notice path.
+func TestApply_NoticeAliasThatIsAlsoAnInventoryTargetConflicts(t *testing.T) {
+	tree := vfs.New()
+	for _, dir := range []string{"/usr", "/usr/share", "/usr/share/doc", "/usr/share/doc/upstream"} {
+		if err := tree.Dir(dir, vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+			t.Fatalf("Dir %s: %v", dir, err)
+		}
+	}
+	addFile(t, tree, "/usr/share/doc/upstream/copyright", 0o644, packageOrigin)
+	if err := tree.Symlink("/usr/bin", "/usr/share/doc", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/bash", "upstream", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	before := tree.Entries()
+	err := hardening.Apply(tree, enabled())
+	if err == nil {
+		t.Fatal("expected a conflict")
+	}
+	if !strings.Contains(err.Error(), "/usr/share/doc/bash is on a copyright notice path but strip-shells removes it") {
+		t.Fatalf("error = %q, want a strip-shells conflict", err)
+	}
+	if !strings.Contains(err.Error(), "disable strip-shells") {
+		t.Fatalf("error lacks guidance: %q", err)
+	}
+	if after := tree.Entries(); len(after) != len(before) {
+		t.Fatalf("failed apply changed the tree: %d -> %d entries", len(before), len(after))
+	}
+}
+
+// An inventory-target alias whose directory holds no notice is still removed,
+// so the conflict check above does not turn every alias into a keep.
+func TestApply_InventoryTargetAliasWithoutANoticeIsRemoved(t *testing.T) {
+	tree := vfs.New()
+	for _, dir := range []string{"/usr", "/usr/share", "/usr/share/doc", "/usr/share/doc/upstream"} {
+		if err := tree.Dir(dir, vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+			t.Fatalf("Dir %s: %v", dir, err)
+		}
+	}
+	addFile(t, tree, "/usr/share/doc/upstream/README", 0o644, packageOrigin)
+	if err := tree.Symlink("/usr/bin", "/usr/share/doc", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/bash", "upstream", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if exists(tree, "/usr/share/doc/bash") {
+		t.Fatal("an inventory-target alias without a notice was kept")
+	}
+}
+
+// The documentation pass must not overwrite the reason an inventory pass
+// recorded for the same path, so a declared entry claimed by both is reported
+// against the pass that really removes it.
+func TestApply_InventoryReasonSurvivesTheDocumentationPass(t *testing.T) {
+	declared := vfs.Origin{Path: "filesystem.paths"}
+	tree := vfs.New()
+	for _, dir := range []string{"/usr", "/usr/share", "/usr/share/doc"} {
+		if err := tree.Dir(dir, vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+			t.Fatalf("Dir %s: %v", dir, err)
+		}
+	}
+	if err := tree.Symlink("/usr/bin", "/usr/share/doc", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	addFile(t, tree, "/usr/share/doc/bash", 0o755, declared)
+	before := tree.Entries()
+	err := hardening.Apply(tree, enabled())
+	if err == nil {
+		t.Fatal("expected a conflict")
+	}
+	if !strings.Contains(err.Error(), "hardening.strip-shells: /usr/share/doc/bash is declared in filesystem.paths") {
+		t.Fatalf("error = %q, want the strip-shells reason", err)
+	}
+	if !strings.Contains(err.Error(), "disable strip-shells") {
+		t.Fatalf("error lacks guidance: %q", err)
+	}
+	if after := tree.Entries(); len(after) != len(before) {
+		t.Fatalf("failed apply changed the tree: %d -> %d entries", len(before), len(after))
+	}
+}
