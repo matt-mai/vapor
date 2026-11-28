@@ -127,7 +127,7 @@ func parse(data io.ReaderAt) (file *elf.File, err error) {
 		if parseErr != nil {
 			return nil, fmt.Errorf("unparsable ELF content: %w", parseErr)
 		}
-		if limitErr := checkDynamicExpansion(parsed); limitErr != nil {
+		if limitErr := checkDynamicExpansion(data, parsed); limitErr != nil {
 			return nil, fmt.Errorf("unparsable ELF content: %w", limitErr)
 		}
 		return parsed, nil

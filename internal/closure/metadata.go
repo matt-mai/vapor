@@ -1,12 +1,14 @@
 package closure
 
 import (
+	"bytes"
 	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"strings"
 )
 
 // maxMetadataSize is the uncompressed size a section Vapor reads may claim.
@@ -19,6 +21,17 @@ const maxMetadataSize = 8 << 20
 
 // errMetadataLimit is the reason a section's claim is refused.
 var errMetadataLimit = errors.New("compressed ELF metadata exceeds the size limit")
+
+// errDynamicStringsLimit is the reason an object is refused when the dynamic strings
+// it would copy together exceed the size limit.
+var errDynamicStringsLimit = errors.New("copied dynamic strings exceed the size limit")
+
+// zlibMagic begins a legacy-compressed section: "ZLIB" followed by the uncompressed
+// size as a big-endian uint64. debug/elf applies it to sections named .zdebug*.
+const zlibMagic = "ZLIB"
+
+// zdebugPrefix is the section-name prefix that marks a legacy-compressed section.
+const zdebugPrefix = ".zdebug"
 
 // The record lengths and field offsets below are the ELF specification's, read from
 // raw bytes because debug/elf only exposes them after it has already expanded a
@@ -124,13 +137,43 @@ func (t table) section(data io.ReaderAt, index int) (rawSection, bool) {
 	return section, section.offset >= 0
 }
 
-// expansion refuses a compressed section whose header claims more than
-// maxMetadataSize uncompressed bytes. An unreadable header is left for debug/elf to
-// report.
-func (t table) expansion(data io.ReaderAt, section rawSection) error {
-	if section.flags&uint64(elf.SHF_COMPRESSED) == 0 {
-		return nil
+// zlibClaimAt reads the legacy compression claim at the start of a section's data:
+// the uncompressed size as a big-endian uint64 after the "ZLIB" magic. debug/elf
+// applies this form to sections named .zdebug*, once it has read their names.
+func zlibClaimAt(data io.ReaderAt, offset int64) (uint64, bool) {
+	if offset < 0 {
+		return 0, false
 	}
+	var header [12]byte
+	if _, err := data.ReadAt(header[:], offset); err != nil {
+		return 0, false
+	}
+	if string(header[:4]) != zlibMagic {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(header[4:]), true
+}
+
+// expansion refuses a compressed section whose data claims more than
+// maxMetadataSize uncompressed bytes. Both compression forms are read from the raw
+// bytes, because debug/elf only exposes a claim after it has already expanded the
+// section. The name is not available here — for the section name table it is the
+// content being checked — and a valid string table begins with a NUL byte, so the
+// magic alone identifies the legacy form. An unreadable header is left for
+// debug/elf to report.
+func (t table) expansion(data io.ReaderAt, section rawSection) error {
+	if section.flags&uint64(elf.SHF_COMPRESSED) != 0 {
+		return t.compressedHeader(data, section)
+	}
+	if claim, ok := zlibClaimAt(data, section.offset); ok && claim > maxMetadataSize {
+		return errMetadataLimit
+	}
+	return nil
+}
+
+// compressedHeader refuses an SHF_COMPRESSED section whose compression header
+// claims more than maxMetadataSize uncompressed bytes.
+func (t table) compressedHeader(data io.ReaderAt, section rawSection) error {
 	length := chdr64
 	if t.class == elf.ELFCLASS32 {
 		length = chdr32
@@ -175,10 +218,30 @@ func checkNameTableExpansion(data io.ReaderAt) error {
 	return t.expansion(data, section)
 }
 
+// claimedExpansion reports the uncompressed size debug/elf will expand a parsed
+// section to when it reads the section's data, and whether the section is
+// compressed at all. An SHF_COMPRESSED section states the size in its compression
+// header, which the parser has already read into Size. A legacy .zdebug section
+// states it in a big-endian uint64 after the "ZLIB" magic at the start of the
+// section data, which debug/elf applies only once the section has its name, so it
+// is read from the raw bytes here.
+func claimedExpansion(data io.ReaderAt, section *elf.Section) (uint64, bool) {
+	if section.Flags&elf.SHF_COMPRESSED != 0 {
+		return section.Size, true
+	}
+	if !strings.HasPrefix(section.Name, zdebugPrefix) {
+		return 0, false
+	}
+	return zlibClaimAt(data, offsetOf(section.Offset))
+}
+
 // checkDynamicExpansion refuses an object whose dynamic section, or the string table
-// it links to, claims more than maxMetadataSize uncompressed bytes. Parsing reads
-// neither, so this runs on the parsed file and covers every later read of them.
-func checkDynamicExpansion(file *elf.File) error {
+// it links to, claims more than maxMetadataSize uncompressed bytes, and whose copied
+// dynamic strings would together exceed the same limit. Both compression forms are
+// covered: the SHF_COMPRESSED header the parser reads, and the legacy "ZLIB" header
+// debug/elf applies to .zdebug sections. Parsing reads neither section, so this
+// runs on the parsed file and covers every later read of them.
+func checkDynamicExpansion(data io.ReaderAt, file *elf.File) error {
 	dynamic := file.SectionByType(elf.SHT_DYNAMIC)
 	if dynamic == nil {
 		return nil
@@ -188,9 +251,77 @@ func checkDynamicExpansion(file *elf.File) error {
 		sections = append(sections, file.Sections[dynamic.Link])
 	}
 	for _, section := range sections {
-		if section.Flags&elf.SHF_COMPRESSED != 0 && section.Size > maxMetadataSize {
+		if claimed, ok := claimedExpansion(data, section); ok && claimed > maxMetadataSize {
 			return fmt.Errorf("%s: %w", section.Name, errMetadataLimit)
 		}
 	}
+	if len(sections) == 2 {
+		return checkDynamicStrings(file, dynamic, sections[1])
+	}
 	return nil
+}
+
+// isStringDynTag reports whether debug/elf copies the value of a dynamic tag out of
+// the dynamic string table as a Go string.
+func isStringDynTag(tag uint64) bool {
+	switch tag {
+	case uint64(elf.DT_NEEDED), uint64(elf.DT_SONAME), uint64(elf.DT_RPATH), uint64(elf.DT_RUNPATH):
+		return true
+	}
+	return false
+}
+
+// checkDynamicStrings refuses an object whose copied dynamic strings would together
+// exceed maxMetadataSize. Each section is capped on its own above, but a dynamic
+// section may hold any number of string entries and each one copies a string out of
+// the linked table, so the per-section caps alone do not bound the total. A section
+// that cannot be read is left for the later read of it to report.
+func checkDynamicStrings(file *elf.File, dynamic, strtab *elf.Section) error {
+	entries, err := dynamic.Data()
+	if err != nil {
+		return nil
+	}
+	entrySize := 8
+	if file.Class == elf.ELFCLASS64 {
+		entrySize = 16
+	}
+	if len(entries)%entrySize != 0 {
+		return nil
+	}
+	str, err := strtab.Data()
+	if err != nil {
+		return nil
+	}
+	total := 0
+	for len(entries) > 0 {
+		var tag, value uint64
+		if entrySize == 8 {
+			tag = uint64(file.ByteOrder.Uint32(entries[0:4]))
+			value = uint64(file.ByteOrder.Uint32(entries[4:8]))
+		} else {
+			tag = file.ByteOrder.Uint64(entries[0:8])
+			value = file.ByteOrder.Uint64(entries[8:16])
+		}
+		entries = entries[entrySize:]
+		if !isStringDynTag(tag) {
+			continue
+		}
+		total += copiedStringLen(str, value)
+		if total > maxMetadataSize {
+			return fmt.Errorf("%s: %w", dynamic.Name, errDynamicStringsLimit)
+		}
+	}
+	return nil
+}
+
+// copiedStringLen is the length of the string a read of the table at the given
+// offset would copy, or zero when it would copy none.
+func copiedStringLen(table []byte, offset uint64) int {
+	if offset >= uint64(len(table)) {
+		return 0
+	}
+	if end := bytes.IndexByte(table[offset:], 0); end >= 0 {
+		return end
+	}
+	return 0
 }

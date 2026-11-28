@@ -1,6 +1,7 @@
 package closure_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strconv"
 	"strings"
@@ -816,6 +817,37 @@ func TestCheck_RejectsCompressedMetadataBeyondLimit(t *testing.T) {
 				return out
 			},
 		},
+		{
+			name: "legacy compressed section name table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				// A legacy-compressed section states its size after the "ZLIB"
+				// magic at the start of its data, with no SHF_COMPRESSED flag.
+				putZlibClaim(out, sectionOffset(out, 3), huge)
+				return out
+			},
+		},
+		{
+			name: "legacy compressed dynamic section",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}})
+				renameSection(out, ".dynamic", ".zdebug")
+				putZlibClaim(out, sectionOffset(out, 1), huge)
+				return out
+			},
+		},
+		{
+			name: "legacy compressed dynamic string table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}})
+				renameSection(out, ".dynstr", ".zdebug")
+				putZlibClaim(out, sectionOffset(out, 2), huge)
+				return out
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -826,5 +858,61 @@ func TestCheck_RejectsCompressedMetadataBeyondLimit(t *testing.T) {
 				t.Fatalf("error = %v", err)
 			}
 		})
+	}
+}
+
+// sectionOffset returns the file offset of the data of one section of a test object.
+func sectionOffset(out []byte, index int) uint64 {
+	shoff := binary.LittleEndian.Uint64(out[40:])
+	return binary.LittleEndian.Uint64(out[shoff+uint64(index)*64+24:])
+}
+
+// putZlibClaim writes a legacy compression header claiming the given uncompressed
+// size at the start of a section's data.
+func putZlibClaim(out []byte, offset, claim uint64) {
+	copy(out[offset:], "ZLIB")
+	binary.BigEndian.PutUint64(out[offset+4:], claim)
+}
+
+// renameSection rewrites one section name in the section name table, keeping the
+// table's layout, so the renamed section keeps its header.
+func renameSection(out []byte, old, repl string) {
+	i := bytes.Index(out, []byte(old+"\x00"))
+	if i < 0 {
+		panic("test object has no section named " + old)
+	}
+	copy(out[i:], repl+"\x00")
+}
+
+// A dynamic section may repeat a string entry, and every repetition copies the
+// string out of the string table again, so the copied total is a sum that the
+// per-section caps alone do not bound.
+func TestCheck_RejectsExcessiveCopiedDynamicStrings(t *testing.T) {
+	// Two entries naming one 5 MiB string copy 10 MiB together, while each section
+	// stays within the limit on its own.
+	duplicateNeeded := func(t *testing.T, nameLen int) []byte {
+		t.Helper()
+		out := build(t, elfSpec{needed: []string{strings.Repeat("a", nameLen)}})
+		// Point the terminating DT_NULL entry at the same string as DT_NEEDED.
+		dynamicOff := sectionOffset(out, 1)
+		binary.LittleEndian.PutUint64(out[dynamicOff+16:], dynNeeded)
+		binary.LittleEndian.PutUint64(out[dynamicOff+24:], 1)
+		return out
+	}
+
+	tree := vfs.New()
+	add(t, tree, "/usr/bin/app", duplicateNeeded(t, 5<<20))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "copied dynamic strings exceed the size limit") {
+		t.Fatalf("error = %v", err)
+	}
+
+	// The same shape whose copies stay within the limit is not refused for this
+	// reason; it still fails on the library it names.
+	tree = vfs.New()
+	add(t, tree, "/usr/bin/app", duplicateNeeded(t, 3<<20))
+	err = closure.Check(tree, "linux/amd64")
+	if err != nil && strings.Contains(err.Error(), "copied dynamic strings exceed the size limit") {
+		t.Fatalf("error = %v, want no copied-strings limit", err)
 	}
 }
