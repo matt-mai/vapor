@@ -92,17 +92,18 @@ func TestPackagesPublishesVerifiedArchives(t *testing.T) {
 			return nil, errors.New("unexpected URL")
 		}
 	})
-	records, err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{
+	var acquired []acquire.Acquired
+	err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{
 		{Platform: "linux/arm64", Name: "zzz", Version: "2.0", Architecture: "arm64",
 			URL: "https://example.com/arm.deb", SHA256: digestOf(arm), Size: int64(len(arm))},
 		{Platform: "linux/amd64", Name: "aaa", Version: "1.0", Architecture: "amd64",
 			URL: "https://example.com/amd.deb", SHA256: digestOf(amd), Size: int64(len(amd))},
-	}, nil)
+	}, func(a acquire.Acquired, _ int64) { acquired = append(acquired, a) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 2 || records[0].Name != "aaa" || records[1].Name != "zzz" {
-		t.Fatalf("records = %+v", records)
+	if len(acquired) != 2 || acquired[0].Name != "zzz" || acquired[1].Name != "aaa" {
+		t.Fatalf("progress = %+v", acquired)
 	}
 	if got := cachedBytes(t, dir, digestOf(amd), int64(len(amd))); !bytes.Equal(got, amd) {
 		t.Fatalf("amd bytes = %q", got)
@@ -163,7 +164,7 @@ func TestPackagesRejectsUnverifiedPayloads(t *testing.T) {
 			fetcher := fetchFunc(func(context.Context, string) (io.ReadCloser, error) {
 				return nopCloser(bytes.NewReader(data)), nil
 			})
-			if _, err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{test.pkg}, nil); err == nil ||
+			if err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{test.pkg}, nil); err == nil ||
 				!strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("error = %v, want %q", err, test.wantErr)
 			}
@@ -180,7 +181,7 @@ func TestPackagesRejectsDuplicateResolution(t *testing.T) {
 	pkg := acquire.Package{Platform: "linux/amd64", Name: "pkg", Version: "1.0",
 		Architecture: "amd64", URL: "https://example.com/pkg.deb",
 		SHA256: digestOf([]byte("x")), Size: 1}
-	if _, err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{pkg, pkg}, nil); err == nil ||
+	if err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{pkg, pkg}, nil); err == nil ||
 		!strings.Contains(err.Error(), "twice") {
 		t.Fatalf("error = %v", err)
 	}
@@ -192,7 +193,7 @@ func TestPackagesFetchFailureIsRedacted(t *testing.T) {
 	fetcher := fetchFunc(func(context.Context, string) (io.ReadCloser, error) {
 		return nil, secret
 	})
-	_, err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{{
+	err := acquire.Packages(t.Context(), fetcher, store, []acquire.Package{{
 		Platform: "linux/amd64", Name: "pkg", Version: "1.0", Architecture: "amd64",
 		URL: "https://example.com/pkg.deb", SHA256: digestOf([]byte("x")), Size: 1,
 	}}, nil)
@@ -255,7 +256,7 @@ func TestArtifactFailureNamesASafeCause(t *testing.T) {
 			w.WriteHeader(test.status)
 		}))
 		store, _ := newCache(t)
-		_, err := acquire.Packages(t.Context(), acquire.HTTPFetcher{},
+		err := acquire.Packages(t.Context(), acquire.HTTPFetcher{},
 			store, []acquire.Package{{
 				Platform: "linux/amd64", Name: "pkg", Version: "1.0", Architecture: "amd64",
 				URL: server.URL + "/pkg.deb", SHA256: digestOf([]byte("x")), Size: 1,
@@ -280,7 +281,7 @@ func TestPackagesReportAStalledBodyAsATimeout(t *testing.T) {
 	defer server.Close()
 	defer close(release)
 	store, _ := newCache(t)
-	_, err := acquire.Packages(t.Context(), acquire.HTTPFetcher{
+	err := acquire.Packages(t.Context(), acquire.HTTPFetcher{
 		Client: &http.Client{Timeout: 50 * time.Millisecond},
 	}, store, []acquire.Package{{
 		Platform: "linux/amd64", Name: "pkg", Version: "1.0", Architecture: "amd64",
@@ -300,7 +301,7 @@ func TestPackagesHonoursCancellation(t *testing.T) {
 		called = true
 		return nopCloser(strings.NewReader("x")), nil
 	})
-	_, err := acquire.Packages(ctx, fetcher, store, []acquire.Package{{
+	err := acquire.Packages(ctx, fetcher, store, []acquire.Package{{
 		Platform: "linux/amd64", Name: "pkg", Version: "1.0", Architecture: "amd64",
 		URL: "https://example.com/pkg.deb", SHA256: digestOf([]byte("x")), Size: 1,
 	}}, nil)

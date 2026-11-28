@@ -52,17 +52,6 @@ type Package struct {
 	Size         int64
 }
 
-// PackageRecord is a verified package archive published to the cache.
-type PackageRecord struct {
-	Platform     string
-	Name         string
-	Version      string
-	Architecture string
-	URL          string
-	SHA256       string
-	Size         int64
-}
-
 // Acquired names one archive this package verified and published to the cache.
 type Acquired struct {
 	Name    string
@@ -76,71 +65,47 @@ type Acquired struct {
 // without waiting for the last one.
 func Packages(ctx context.Context, fetcher Fetcher, store Store, packages []Package,
 	progress func(Acquired, int64),
-) ([]PackageRecord, error) {
+) error {
 	if ctx == nil || fetcher == nil || store == nil {
-		return nil, errors.New("package acquisition requires context, fetcher and store")
+		return errors.New("package acquisition requires context, fetcher and store")
 	}
-	records := make([]PackageRecord, 0, len(packages))
 	seen := make(map[string]bool, len(packages))
 	for i := range packages {
 		pkg := &packages[i]
 		if err := validatePackage(pkg); err != nil {
-			return nil, err
+			return err
 		}
 		key := pkg.Platform + "\x00" + pkg.Name
 		if seen[key] {
-			return nil, fmt.Errorf("package %q is resolved twice on %s", pkg.Name, pkg.Platform)
+			return fmt.Errorf("package %q is resolved twice on %s", pkg.Name, pkg.Platform)
 		}
 		seen[key] = true
-		record, err := acquirePackage(ctx, fetcher, store, pkg)
-		if err != nil {
-			return nil, fmt.Errorf("package %q on %s: %w", pkg.Name, pkg.Platform, err)
+		if err := acquirePackage(ctx, fetcher, store, pkg); err != nil {
+			return fmt.Errorf("package %q on %s: %w", pkg.Name, pkg.Platform, err)
 		}
-		records = append(records, record)
 		// The size comes from the resolved record, not from the bytes read, so a
 		// caller that totals all the downloads gets the same number either way.
 		if progress != nil {
 			progress(Acquired{Name: pkg.Name, Version: pkg.Version, Size: pkg.Size}, pkg.Size)
 		}
 	}
-	sortPackages(records)
-	return records, nil
+	return nil
 }
 
-func acquirePackage(ctx context.Context, fetcher Fetcher, store Store, pkg *Package) (PackageRecord, error) {
+func acquirePackage(ctx context.Context, fetcher Fetcher, store Store, pkg *Package) error {
 	reader, err := fetch(ctx, fetcher, pkg.URL)
 	if err != nil {
-		return PackageRecord{}, err
+		return err
 	}
 	storeErr := store.Store(reader, pkg.SHA256, pkg.Size)
 	closeErr := reader.Close()
 	if storeErr != nil {
-		return PackageRecord{}, storeFailure(storeErr)
+		return storeFailure(storeErr)
 	}
 	if closeErr != nil {
-		return PackageRecord{}, &fetchError{cause: closeErr}
+		return &fetchError{cause: closeErr}
 	}
-	return PackageRecord{
-		Platform:     pkg.Platform,
-		Name:         pkg.Name,
-		Version:      pkg.Version,
-		Architecture: pkg.Architecture,
-		URL:          pkg.URL,
-		SHA256:       pkg.SHA256,
-		Size:         pkg.Size,
-	}, nil
-}
-
-func sortPackages(records []PackageRecord) {
-	sort.Slice(records, func(i, j int) bool {
-		if records[i].Platform != records[j].Platform {
-			return records[i].Platform < records[j].Platform
-		}
-		if records[i].Name != records[j].Name {
-			return records[i].Name < records[j].Name
-		}
-		return records[i].Version < records[j].Version
-	})
+	return nil
 }
 
 func validatePackage(pkg *Package) error {

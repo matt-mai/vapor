@@ -62,7 +62,7 @@ func TestFetcherClient_StalledDownloadDoesNotPublish(t *testing.T) {
 			digest := hex.EncodeToString(sum[:])
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			_, err = acquire.Packages(ctx, fetcher, store, []acquire.Package{{
+			err = acquire.Packages(ctx, fetcher, store, []acquire.Package{{
 				Name: "pkg", Platform: "linux/amd64", Version: "1", Architecture: "amd64",
 				URL: server.URL + "/pkg.deb", SHA256: digest, Size: int64(len(payload)),
 			}}, nil)

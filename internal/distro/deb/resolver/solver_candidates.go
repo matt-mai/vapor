@@ -33,48 +33,43 @@ func (solver *solver) conflict(candidate *Candidate) error {
 		if other.Name == candidate.Name {
 			continue
 		}
-		conflict, err := solver.conflictsWith(candidate, &other)
-		if err != nil {
+		if err := solver.conflictsWith(candidate, &other); err != nil {
 			return err
 		}
-		if conflict || solver.aborted {
+		if solver.aborted {
 			return nil
 		}
 	}
 	return nil
 }
-func (solver *solver) conflictsWith(a, b *Candidate) (bool, error) {
+func (solver *solver) conflictsWith(a, b *Candidate) error {
 	for _, pair := range [][2]*Candidate{{a, b}, {b, a}} {
-		conflict, err := solver.conflictBetween(pair[0], pair[1])
-		if err != nil {
-			return false, err
-		}
-		if conflict {
-			return true, nil
+		if err := solver.conflictBetween(pair[0], pair[1]); err != nil {
+			return err
 		}
 	}
-	return false, nil
+	return nil
 }
-func (solver *solver) conflictBetween(a, b *Candidate) (bool, error) {
+func (solver *solver) conflictBetween(a, b *Candidate) error {
 	for i := range a.Conflicts {
 		matched, ok := solver.candidateSatisfies(&a.Conflicts[i], b)
 		if !ok {
-			return false, nil
+			return nil
 		}
 		if matched {
-			return true, fmt.Errorf("%s conflicts with %s", formatCandidate(a), formatCandidate(b))
+			return fmt.Errorf("%s conflicts with %s", formatCandidate(a), formatCandidate(b))
 		}
 	}
 	for i := range a.Breaks {
 		matched, ok := solver.candidateSatisfies(&a.Breaks[i], b)
 		if !ok {
-			return false, nil
+			return nil
 		}
 		if matched {
-			return true, fmt.Errorf("%s breaks %s", formatCandidate(a), formatCandidate(b))
+			return fmt.Errorf("%s breaks %s", formatCandidate(a), formatCandidate(b))
 		}
 	}
-	return false, nil
+	return nil
 }
 
 // architectureMatches reports whether a candidate can meet the relation's

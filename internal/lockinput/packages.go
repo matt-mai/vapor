@@ -143,7 +143,7 @@ func acquireGroups(ctx context.Context, request *Request, groups map[fetcherKey]
 			return err
 		}
 		scoped := scopedFetcher{base: key.url, next: fetcher}
-		if _, err := acquire.Packages(ctx, scoped, request.Cache, groups[key],
+		if err := acquire.Packages(ctx, scoped, request.Cache, groups[key],
 			request.Progress); err != nil {
 			return fmt.Errorf("package index %q: %w", key.url, err)
 		}
