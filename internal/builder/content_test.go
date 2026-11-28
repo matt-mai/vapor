@@ -148,13 +148,15 @@ func definitionDigest(t *testing.T, manifest []lock.CatalogueEntry, names ...str
 	return ""
 }
 
-// tarMember is one entry a test writes into a fixture archive.
+// tarMember is one entry a test writes into a fixture archive. A link member
+// names its target and defaults to a symlink unless a typeflag says otherwise.
 type tarMember struct {
 	name     string
 	body     []byte
 	mode     int64
 	uid, gid int
 	typeflag byte
+	link     string
 }
 
 func tarBytes(t *testing.T, members ...tarMember) []byte {
@@ -162,8 +164,12 @@ func tarBytes(t *testing.T, members ...tarMember) []byte {
 	buffer := &bytes.Buffer{}
 	writer := tar.NewWriter(buffer)
 	for _, member := range members {
+		typeflag := member.typeflag
+		if member.link != "" && typeflag == 0 {
+			typeflag = tar.TypeSymlink
+		}
 		header := &tar.Header{Name: member.name, Mode: member.mode, Size: int64(len(member.body)),
-			Uid: member.uid, Gid: member.gid, Typeflag: member.typeflag}
+			Uid: member.uid, Gid: member.gid, Typeflag: typeflag, Linkname: member.link}
 		if err := writer.WriteHeader(header); err != nil {
 			t.Fatal(err)
 		}
