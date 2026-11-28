@@ -344,6 +344,83 @@ func TestCoalesce_IsOrderIndependent(t *testing.T) {
 	}
 }
 
+// TestImportClaims_RefusesAProductNamedByTwoCPEs checks the identity a single statement
+// states: a product listed twice under two CPEs has two advisory names, and keeping one
+// of them would let the order the products were written in decide which database a
+// scanner consults.
+func TestImportClaims_RefusesAProductNamedByTwoCPEs(t *testing.T) {
+	input := newVEXInput()
+	const (
+		first  = "cpe:2.3:a:example:libc:2.41-1:*:*:*:*:*:*:*"
+		second = "cpe:2.3:a:other:libc:2.41-1:*:*:*:*:*:*:*"
+	)
+	for name, order := range map[string][2]string{
+		"first stated first":  {first, second},
+		"second stated first": {second, first},
+	} {
+		statement := `{"vulnerability": {"name": "CVE-2026-0035"}, "products": [
+			{"identifiers": {"purl": "pkg:deb/ubuntu/libc6@2.41-1", "cpe": "` + order[0] + `"}},
+			{"identifiers": {"purl": "pkg:deb/ubuntu/libc6@2.41-1", "cpe": "` + order[1] + `"}}],
+			"status": "under_investigation"}`
+		document, err := attest.DecodeVEXDocument([]byte(openVEXDocument(statement)))
+		if err != nil {
+			t.Fatalf("%s: DecodeVEXDocument: %v", name, err)
+		}
+		_, err = attest.ImportClaims(input, document)
+		if err == nil {
+			t.Fatalf("%s: a product with two CPEs was accepted", name)
+		}
+		if !strings.Contains(err.Error(), "more than one CPE") {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestCoalesce_RefusesConflictingCPEs checks the merge rule for the advisory name: two
+// claims saying the same thing about one product while naming it by different CPEs stop
+// the build, whichever source was read first. One of them winning would publish an
+// identity the other source disagrees with.
+func TestCoalesce_RefusesConflictingCPEs(t *testing.T) {
+	const (
+		first  = "cpe:2.3:a:example:libc:2.41-1:*:*:*:*:*:*:*"
+		second = "cpe:2.3:a:other:libc:2.41-1:*:*:*:*:*:*:*"
+	)
+	product := "pkg:generic/a@1"
+	one := attest.Claim{Vulnerability: "CVE-2026-0036", Status: attestation.StatusFixed,
+		Products: []string{product}, CPEs: map[string]string{product: first}}
+	two := attest.Claim{Vulnerability: "CVE-2026-0036", Status: attestation.StatusFixed,
+		Products: []string{product}, CPEs: map[string]string{product: second}}
+	for name, claims := range map[string][]attest.Claim{
+		"first stated first":  {one, two},
+		"second stated first": {two, one},
+	} {
+		_, err := attest.Coalesce(claims, unchecked())
+		if err == nil {
+			t.Fatalf("%s: two CPEs for one product were accepted", name)
+		}
+		if !strings.Contains(err.Error(), "more than one CPE") {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	// A source that states no CPE does not disagree with one that does: the payload
+	// falls back to the lock's name for the product.
+	silent := one
+	silent.CPEs = nil
+	for name, claims := range map[string][]attest.Claim{
+		"silent first": {silent, one},
+		"silent last":  {one, silent},
+	} {
+		merged, err := attest.Coalesce(claims, unchecked())
+		if err != nil {
+			t.Fatalf("%s: Coalesce: %v", name, err)
+		}
+		if len(merged) != 1 || merged[0].CPEs[product] != first {
+			t.Fatalf("%s: cpes = %v, want %s", name, merged[0].CPEs, first)
+		}
+	}
+}
+
 // TestImportClaims_NeedsADocument checks that a missing document is an error rather than
 // an empty claim set, so a caller cannot mistake "nothing imported" for "nothing claimed".
 func TestImportClaims_NeedsADocument(t *testing.T) {

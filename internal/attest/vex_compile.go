@@ -108,6 +108,10 @@ func ImportClaims(input *VEXInput, document *VEXDocument) ([]Claim, error) {
 		if err != nil {
 			return nil, fmt.Errorf("attest: statements[%d]: %w", position, err)
 		}
+		cpes, err := productCPEs(products)
+		if err != nil {
+			return nil, fmt.Errorf("attest: statements[%d]: %w", position, err)
+		}
 		claims = append(claims, Claim{
 			Vulnerability: statement.Vulnerability.Name,
 			Status:        statement.Status,
@@ -115,7 +119,7 @@ func ImportClaims(input *VEXInput, document *VEXDocument) ([]Claim, error) {
 			Statement:     statement.explanation(),
 			Notes:         statement.StatusNotes,
 			Products:      productURLs(products),
-			CPEs:          productCPEs(products),
+			CPEs:          cpes,
 		})
 	}
 	return claims, nil
@@ -131,14 +135,28 @@ func (input *VEXInput) validate() error {
 // productCPEs renders the CPE a source states beside each product URL, which an imported
 // document may name differently from the lock. A product the source named only by URL is
 // left out, so the payload falls back to the lock's CPE for it.
-func productCPEs(products []product) map[string]string {
+func productCPEs(products []product) (map[string]string, error) {
 	stated := make(map[string]string, len(products))
 	for _, found := range products {
-		if found.cpe != "" {
-			stated[found.url()] = found.cpe
+		if err := stateCPE(stated, found.url(), found.cpe); err != nil {
+			return nil, err
 		}
 	}
-	return stated
+	return stated, nil
+}
+
+// stateCPE records the advisory name a source states for a product, refusing a second,
+// different one: one product has one advisory name, and keeping either would let the
+// order the claims were read in decide which database a scanner consults.
+func stateCPE(stated map[string]string, url, cpe string) error {
+	if cpe == "" {
+		return nil
+	}
+	if other, exists := stated[url]; exists && other != cpe {
+		return fmt.Errorf("product %s is named by more than one CPE: %s and %s", url, other, cpe)
+	}
+	stated[url] = cpe
+	return nil
 }
 
 // productURLs renders the products a resolved claim is about, ordered so the same
@@ -176,7 +194,9 @@ func (input *VEXInput) compile(claim *attestation.VEXAssertion) (Claim, error) {
 		return Claim{}, err
 	}
 	resolved.Products = productURLs(products)
-	resolved.CPEs = productCPEs(products)
+	if resolved.CPEs, err = productCPEs(products); err != nil {
+		return Claim{}, err
+	}
 	return resolved, nil
 }
 
@@ -206,16 +226,19 @@ func Coalesce(claims []Claim, evidence Evidence) ([]Claim, error) {
 			return nil, err
 		}
 		remember(claim, absentFor, notesFor)
-		if existing, exists := byAssertion[key]; exists {
-			existing.Products = sortedUnique(append(existing.Products, claim.Products...))
-			existing.Absent = sortedUnique(append(existing.Absent, claim.Absent...))
-			existing.CPEs = mergedCPEs(existing.CPEs, claim.CPEs)
+		existing, exists := byAssertion[key]
+		if exists {
+			if err := mergeClaim(existing, claim); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		stored := *claim
 		stored.Products = sortedUnique(claim.Products)
 		stored.Absent = sortedUnique(claim.Absent)
-		stored.CPEs = mergedCPEs(nil, claim.CPEs)
+		// The stored CPEs are the claim's own copy, so merging never writes into the
+		// caller's claim.
+		stored.CPEs = maps.Clone(claim.CPEs)
 		// The merged claim collects its notes from every claim about each of its
 		// products, so which claim was seen first never decides what is published.
 		stored.Notes = ""
@@ -232,18 +255,36 @@ func Coalesce(claims []Claim, evidence Evidence) ([]Claim, error) {
 	return result, nil
 }
 
+// mergeClaim folds one claim into the one it matched. Products, paths and stated CPEs
+// are all added, so no source is preferred by being read first; a product two sources
+// name by different CPEs is refused by mergedCPEs.
+func mergeClaim(into, from *Claim) error {
+	into.Products = sortedUnique(append(into.Products, from.Products...))
+	into.Absent = sortedUnique(append(into.Absent, from.Absent...))
+	cpes, err := mergedCPEs(into.CPEs, from.CPEs)
+	if err != nil {
+		return err
+	}
+	into.CPEs = cpes
+	return nil
+}
+
 // mergedCPEs folds two claims' stated CPEs into one map. One product has one advisory
-// name, so a document that states two is refused later by the payload check rather than
-// silently resolved here; when both said the same nothing needs to change.
-func mergedCPEs(into, from map[string]string) map[string]string {
+// name, so two sources stating different ones is refused rather than resolved by input
+// order; when both said the same nothing needs to change.
+func mergedCPEs(into, from map[string]string) (map[string]string, error) {
 	if len(from) == 0 {
-		return into
+		return into, nil
 	}
 	if into == nil {
 		into = make(map[string]string, len(from))
 	}
-	maps.Copy(into, from)
-	return into
+	for url, cpe := range from {
+		if err := stateCPE(into, url, cpe); err != nil {
+			return nil, err
+		}
+	}
+	return into, nil
 }
 
 // remember records what one claim says about each product it names, so the evidence and

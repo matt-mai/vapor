@@ -118,6 +118,9 @@ Merging happens in `attest.Coalesce`, after both sources are resolved:
 - Two claims that state different things about the same vulnerability and product stop
   the build. Preferring one of them, or letting the later one win, would be an invented
   decision about a security claim.
+- Two sources that name one product by different CPEs stop the build for the same
+  reason. A source that states none is not a disagreement: the other source's name is
+  used, and the lock's when neither states one.
 - A claim naming no product on this platform claims nothing, so it disappears at
   generation time rather than being asserted about the whole image.
 
