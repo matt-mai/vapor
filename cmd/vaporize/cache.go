@@ -95,24 +95,34 @@ func (options *cacheOptions) bundle(out io.Writer, lockPath string) error {
 	if aliasErr := refuseOutputAlias(options.output, lockPath); aliasErr != nil {
 		return fmt.Errorf("%w: %v", errOperation, aliasErr)
 	}
-	file, err := os.CreateTemp(filepath.Dir(options.output), ".vapor-bundle-*")
-	if err != nil {
+	if err := publishBundle(out, loaded, store, options.output); err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
+	}
+	return nil
+}
+
+// publishBundle writes the archive to a temporary file next to output and renames it
+// into place only when every blob verifies, so a failure publishes no archive and
+// leaves no temporary file behind.
+func publishBundle(out io.Writer, loaded *lock.Lockfile, store locking.BlobStore, output string) error {
+	file, err := os.CreateTemp(filepath.Dir(output), ".vapor-bundle-*")
+	if err != nil {
+		return err
 	}
 	name := file.Name()
 	defer func() { _ = os.Remove(name) }()
 	count, bytes, bundleErr := locking.Bundle(loaded, store, file)
 	closeErr := file.Close()
 	if bundleErr != nil {
-		return fmt.Errorf("%w: %v", errOperation, bundleErr)
+		return bundleErr
 	}
 	if closeErr != nil {
-		return fmt.Errorf("%w: %v", errOperation, closeErr)
+		return closeErr
 	}
-	if err := os.Rename(name, options.output); err != nil {
-		return fmt.Errorf("%w: %v", errOperation, err)
+	if err := os.Rename(name, output); err != nil {
+		return err
 	}
-	_, writeErr := fmt.Fprintf(out, "wrote %s (%s) to %s\n", plural(count, "blob"), ui.HumanBytes(bytes), options.output)
+	_, writeErr := fmt.Fprintf(out, "wrote %s (%s) to %s\n", plural(count, "blob"), ui.HumanBytes(bytes), output)
 	return writeErr
 }
 

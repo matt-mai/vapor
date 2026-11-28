@@ -455,6 +455,62 @@ func TestRun_CacheBundlePublishesNothingWhenACachedBlobFailsVerification(t *test
 	}
 }
 
+// openThenEOFStore opens successfully and fails the read only at end of file, the way
+// the cache's verified reader reports a digest mismatch after the last byte is read.
+type openThenEOFStore struct {
+	content []byte
+	err     error
+}
+
+func (s *openThenEOFStore) Open(string, int64) (io.ReadCloser, error) {
+	return &openThenEOFReader{content: s.content, err: s.err}, nil
+}
+
+type openThenEOFReader struct {
+	content []byte
+	err     error
+}
+
+func (r *openThenEOFReader) Read(p []byte) (int, error) {
+	if len(r.content) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.content)
+	r.content = r.content[n:]
+	return n, nil
+}
+
+func (r *openThenEOFReader) Close() error { return nil }
+
+// The tamper test above fails inside the cache's initial open check. This one injects
+// the failure after a successful open, where the reader's digest check fires at the
+// verified end of the blob: the publisher must fail there too, and publish nothing.
+func TestCacheBundlePublishesNothingWhenVerificationFailsAtEndOfBlob(t *testing.T) {
+	t.Parallel()
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	loaded, err := lock.LoadLockfile(workspace.lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &openThenEOFStore{content: []byte("locked artifact\n"),
+		err: errors.New("cache blob failed SHA256 verification")}
+	bundlePath := filepath.Join(workspace.dir, "inputs.tar")
+	err = publishBundle(io.Discard, loaded, store, bundlePath)
+	if err == nil || !strings.Contains(err.Error(), "failed SHA256 verification") {
+		t.Fatalf("error = %v, want the reader's end-of-file verification failure", err)
+	}
+	if _, statErr := os.Lstat(bundlePath); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("bundle published: %v", statErr)
+	}
+	leftovers, globErr := filepath.Glob(filepath.Join(workspace.dir, ".vapor-bundle-*"))
+	if globErr != nil {
+		t.Fatal(globErr)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("temporary bundle files left behind: %v", leftovers)
+	}
+}
+
 // A cache file at the right path is not the right content. Unbundling onto a damaged
 // blob used to count it as present and leave the build unable to replay its lock.
 func TestRun_CacheUnbundleRepairsADamagedBlob(t *testing.T) {

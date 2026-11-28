@@ -20,7 +20,9 @@ import (
 // Entries sit at the cache's own layout, so extracting the archive into a cache
 // directory is all a receiving machine has to do. Headers carry no clock and no owner,
 // so a bundle of one lock is the same bytes wherever it is made.
-func Bundle(lockfile *lock.Lockfile, store *cache.Cache, w io.Writer) (int, int64, error) {
+// Bundle takes a BlobStore rather than a cache so the publisher can be driven by a
+// test double.
+func Bundle(lockfile *lock.Lockfile, store BlobStore, w io.Writer) (int, int64, error) {
 	if store == nil {
 		return 0, 0, errors.New("bundle requires a cache")
 	}
