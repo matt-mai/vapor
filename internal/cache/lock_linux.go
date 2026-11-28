@@ -9,7 +9,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// LockGC acquires the per-cache guard, exclusively for GC or shared for lock publication.
+// LockGC acquires the per-cache guard, exclusively for collection or shared for every
+// transfer and lock publication a sweep must not interrupt.
 func (c *Cache) LockGC(exclusive bool) (func(), error) {
 	// The guard must stay on disk so every process locks the same inode.
 	path := filepath.Join(c.dir, ".gc.lock")

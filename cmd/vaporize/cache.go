@@ -89,6 +89,13 @@ func (options *cacheOptions) bundle(out io.Writer, lockPath string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
 	}
+	// A sweep must not remove a source between verification and open, so the export
+	// holds the shared guard for as long as it reads the cache.
+	release, err := store.LockGC(false)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errOperation, err)
+	}
+	defer release()
 	loaded, err := lock.LoadLockfile(lockPath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
@@ -219,6 +226,13 @@ func (options *cacheOptions) unbundle(ctx context.Context, out io.Writer, bundle
 	if err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)
 	}
+	// A sweep must not remove a blob an import has already counted as present, so the
+	// import holds the shared guard for as long as it writes the cache.
+	release, err := store.LockGC(false)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errOperation, err)
+	}
+	defer release()
 	file, err := os.Open(bundlePath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errOperation, err)

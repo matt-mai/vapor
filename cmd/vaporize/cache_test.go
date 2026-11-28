@@ -265,6 +265,90 @@ func (p *publicationPause) Write(data []byte) (int, error) {
 	return p.Buffer.Write(data)
 }
 
+// A sweep that runs while a bundle is being written could remove a source between
+// verification and open, and a sweep during an import could remove a blob already
+// counted as present. Both transfers hold the shared guard, so the collector refuses
+// to run until the transfer finishes, and works normally again afterwards.
+func TestRun_CacheCollectorWaitsForBundleTransfers(t *testing.T) {
+	t.Parallel()
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	garbage := workspace.addGarbageBlob(t, "garbage\n")
+	garbagePath := filepath.Join(workspace.cacheDir, "sha256", garbage[:2], garbage)
+	bundlePath := filepath.Join(workspace.dir, "inputs.tar")
+	gc := []string{"cache", "gc", workspace.lockPath, "--cache-dir", workspace.cacheDir, "--apply"}
+	clean := []string{"cache", "clean", "--cache-dir", workspace.cacheDir, "--apply"}
+
+	resume, result := pauseTransferOutput(t, []string{"cache", "bundle", workspace.lockPath,
+		"--cache-dir", workspace.cacheDir, "--output", bundlePath}, "wrote ")
+	assertGCBusy(t, gc)
+	assertGCBusy(t, clean)
+	resume()
+	if err := <-result; err != "" {
+		t.Fatalf("bundle failed: %s", err)
+	}
+
+	resume, result = pauseTransferOutput(t, []string{"cache", "unbundle", bundlePath,
+		"--cache-dir", workspace.cacheDir}, "added ")
+	assertGCBusy(t, gc)
+	assertGCBusy(t, clean)
+	resume()
+	if err := <-result; err != "" {
+		t.Fatalf("unbundle failed: %s", err)
+	}
+
+	var stderr bytes.Buffer
+	if code := run(gc, io.Discard, &stderr); code != 0 {
+		t.Fatalf("GC after the transfers failed: %s", stderr.String())
+	}
+	if _, err := os.Stat(garbagePath); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced blob survived GC: %v", err)
+	}
+	kept := filepath.Join(workspace.cacheDir, "sha256", workspace.digest[:2], workspace.digest)
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("locked blob was deleted: %v", err)
+	}
+}
+
+// pauseTransferOutput runs args in the background and pauses the command the first
+// time its stdout contains marker, so a test can act while the transfer is in flight.
+func pauseTransferOutput(t *testing.T, args []string, marker string) (func(), <-chan string) {
+	t.Helper()
+	ready, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	result := make(chan string, 1)
+	t.Cleanup(func() { resume(); <-done })
+	go func() {
+		defer close(done)
+		writer := &markerPause{marker: []byte(marker), pause: sync.OnceFunc(func() { close(ready); <-release })}
+		if code := run(args, writer, io.Discard); code != 0 {
+			result <- writer.String()
+			return
+		}
+		result <- ""
+	}()
+	select {
+	case <-ready:
+	case err := <-result:
+		t.Fatalf("transfer exited before reporting %q: %s", marker, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the transfer to reach its report")
+	}
+	return resume, result
+}
+
+type markerPause struct {
+	bytes.Buffer
+	marker []byte
+	pause  func()
+}
+
+func (p *markerPause) Write(data []byte) (int, error) {
+	if bytes.Contains(data, p.marker) {
+		p.pause()
+	}
+	return p.Buffer.Write(data)
+}
+
 func TestRun_CacheCleanNeedsApply(t *testing.T) {
 	t.Parallel()
 	workspace := newGCWorkspaceFor(t, t.TempDir())
