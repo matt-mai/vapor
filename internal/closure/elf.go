@@ -191,20 +191,44 @@ func guard[T any](operation func() (T, error)) (result T, err error) {
 	return operation()
 }
 
+// interpMaxLen is PATH_MAX: the kernel refuses a PT_INTERP segment larger than
+// this, so a longer segment is not an interpreter Linux will execute.
+const interpMaxLen = 4096
+
+// interpreterOf reads the PT_INTERP segment the way the kernel does. Truncating
+// at a read cap and trimming NULs instead would accept a segment the kernel
+// rejects with ENOEXEC.
 func interpreterOf(file *elf.File) (string, error) {
 	return guard(func() (string, error) {
 		for _, prog := range file.Progs {
 			if prog.Type != elf.PT_INTERP {
 				continue
 			}
-			data, err := io.ReadAll(io.LimitReader(prog.Open(), 4096))
-			if err != nil {
-				return "", fmt.Errorf("read PT_INTERP: %w", err)
-			}
-			return strings.TrimRight(string(data), "\x00"), nil
+			return interpSegment(prog)
 		}
 		return "", nil
 	})
+}
+
+// interpSegment reads one PT_INTERP segment the way the kernel does: exactly
+// p_filesz bytes, and only a segment that ends in NUL names an interpreter
+// execve will open.
+func interpSegment(prog *elf.Prog) (string, error) {
+	if prog.Filesz < 2 || prog.Filesz > interpMaxLen {
+		return "", fmt.Errorf("PT_INTERP segment of %d bytes is not one the kernel accepts", prog.Filesz)
+	}
+	data := make([]byte, prog.Filesz)
+	if _, err := prog.ReadAt(data, 0); err != nil {
+		return "", fmt.Errorf("read PT_INTERP: %w", err)
+	}
+	if data[len(data)-1] != 0 {
+		return "", errors.New("PT_INTERP segment is not NUL-terminated")
+	}
+	interpreter := strings.TrimRight(string(data), "\x00")
+	if interpreter == "" {
+		return "", errors.New("PT_INTERP segment names an empty interpreter")
+	}
+	return interpreter, nil
 }
 
 // searchDirs returns the directories a name-only dependency is looked up in,
@@ -355,6 +379,12 @@ func checkLoadable(tree *vfs.Tree, t target, p string, interpreter bool) error {
 		return segmentErr
 	}
 	if interpreter {
+		// execve opens the interpreter for execution, so a loader installed
+		// without an execute bit passes this check yet fails at process startup.
+		entry, ok := tree.Lookup(p)
+		if !ok || entry.Mode&0o111 == 0 {
+			return errors.New("program interpreter is not executable")
+		}
 		return nil
 	}
 	return checkSharedObject(file)

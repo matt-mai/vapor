@@ -555,6 +555,56 @@ func TestCheck_RejectsUnloadableDependencies(t *testing.T) {
 	}
 }
 
+// The kernel reads exactly p_filesz bytes of PT_INTERP and refuses the object
+// unless the segment ends in NUL, so an unterminated segment must not pass
+// closure: execve would fail with ENOEXEC at process startup.
+func TestCheck_RejectsUnterminatedInterpreterSegment(t *testing.T) {
+	app := build(t, elfSpec{interpreter: "/lib64/ld-linux-x86-64.so.2"})
+	// PT_INTERP is the second program header of a test object with an
+	// interpreter; flip the segment's last byte away from NUL.
+	const phdrInterp = 64 + 56 // ehsize + 1*phentsize
+	off := binary.LittleEndian.Uint64(app[phdrInterp+8:])
+	size := binary.LittleEndian.Uint64(app[phdrInterp+32:])
+	app[off+size-1] = 'x'
+	tree := vfs.New()
+	add(t, tree, "/usr/bin/app", app)
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "/usr/bin/app: PT_INTERP segment is not NUL-terminated") {
+		t.Fatalf("error = %v, want an unterminated PT_INTERP rejection", err)
+	}
+}
+
+// A PT_INTERP segment larger than PATH_MAX is one the kernel refuses outright,
+// so a reader that truncates at its own cap must not accept it either.
+func TestCheck_RejectsOversizedInterpreterSegment(t *testing.T) {
+	tree := vfs.New()
+	add(t, tree, "/usr/bin/app", build(t, elfSpec{
+		interpreter: strings.Repeat("a", 4096), // plus the NUL exceeds PATH_MAX
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "not one the kernel accepts") {
+		t.Fatalf("error = %v, want an oversized PT_INTERP rejection", err)
+	}
+}
+
+// execve opens the interpreter for execution, so a valid loader installed
+// without an execute bit must be reported, not accepted.
+func TestCheck_RejectsNonExecutableInterpreter(t *testing.T) {
+	const interp = "/lib64/ld-linux-x86-64.so.2"
+	tree := vfs.New()
+	add(t, tree, "/usr/lib/x86_64-linux-gnu/libc.so.6", build(t, elfSpec{}))
+	addLibrary(t, tree, interp, build(t, elfSpec{})) // mode 0o644: no execute bit
+	add(t, tree, "/usr/bin/app", build(t, elfSpec{
+		interpreter: interp,
+		needed:      []string{"libc.so.6"},
+	}))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil ||
+		!strings.Contains(err.Error(), "/usr/bin/app: interpreter "+interp+": program interpreter is not executable") {
+		t.Fatalf("error = %v, want a non-executable interpreter rejection", err)
+	}
+}
+
 func TestCheck_RejectsPIEAsLibrary(t *testing.T) {
 	tree := vfs.New()
 	add(t, tree, "/usr/bin/app", build(t, elfSpec{needed: []string{"libc.so.6"}}))
