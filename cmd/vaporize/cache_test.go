@@ -693,7 +693,12 @@ func TestCacheBundlePublishesNothingWhenVerificationFailsAtEndOfBlob(t *testing.
 	store := &openThenEOFStore{content: []byte("locked artifact\n"),
 		err: errors.New("cache blob failed SHA256 verification")}
 	bundlePath := filepath.Join(workspace.dir, "inputs.tar")
-	err = publishBundle(io.Discard, loaded, store, bundlePath)
+	root, base, err := pinBundleDir(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	err = publishBundle(io.Discard, loaded, store, root, base, bundlePath)
 	if err == nil || !strings.Contains(err.Error(), "failed SHA256 verification") {
 		t.Fatalf("error = %v, want the reader's end-of-file verification failure", err)
 	}
@@ -703,6 +708,53 @@ func TestCacheBundlePublishesNothingWhenVerificationFailsAtEndOfBlob(t *testing.
 	leftovers, globErr := filepath.Glob(filepath.Join(workspace.dir, ".vapor-bundle-*"))
 	if globErr != nil {
 		t.Fatal(globErr)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("temporary bundle files left behind: %v", leftovers)
+	}
+}
+
+// The export pins the output's parent directory once, so a directory swapped under the
+// resolved path after pinning cannot redirect the publication: the archive lands in the
+// pinned directory, and the replacement directory the path now names stays empty.
+func TestCacheBundlePublishesIntoThePinnedDirectory(t *testing.T) {
+	t.Parallel()
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	loaded, err := lock.LoadLockfile(workspace.lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(workspace.dir, "inputs.tar")
+	root, base, err := pinBundleDir(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	// Swap the directory the output path names: move it aside, then put a fresh
+	// directory at the same path.
+	moved := filepath.Join(t.TempDir(), "moved")
+	if err = os.Rename(workspace.dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(workspace.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store, err := cache.New(filepath.Join(moved, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = publishBundle(io.Discard, loaded, store, root, base, output); err != nil {
+		t.Fatalf("publish into the pinned directory failed: %v", err)
+	}
+	if _, err = os.Lstat(filepath.Join(moved, "inputs.tar")); err != nil {
+		t.Fatalf("bundle not published into the pinned directory: %v", err)
+	}
+	if _, err = os.Lstat(output); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("bundle leaked into the replacement directory: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(moved, ".vapor-bundle-*"))
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(leftovers) != 0 {
 		t.Fatalf("temporary bundle files left behind: %v", leftovers)
