@@ -102,6 +102,32 @@ func TestFileLists_IgnoresPackageWithoutFiles(t *testing.T) {
 	}
 }
 
+// A path the same package carried through two artifacts is one file, so the list
+// names it once: dpkg reads a repeated line as two files.
+func TestFileLists_ListsAPathOncePerPackage(t *testing.T) {
+	tree := vfs.New()
+	if err := tree.File("/usr/bin/tool", []byte("x"), vfs.Attrs{Mode: 0o755,
+		Origin: vfs.Origin{Package: "demo", Path: "pool/demo-a.deb"}}); err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	other := vfs.New()
+	if err := other.File("/usr/bin/tool", []byte("x"), vfs.Attrs{Mode: 0o755,
+		Origin: vfs.Origin{Package: "demo", Path: "pool/demo-b.deb"}}); err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	if err := tree.Merge(other); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if err := synthesis.FileLists(tree, []synthesis.PackageState{
+		packageState("demo", "1", synthesis.StatusInstalled, "Package: demo\nVersion: 1\n"),
+	}); err != nil {
+		t.Fatalf("FileLists: %v", err)
+	}
+	if list := readFile(t, tree, synthesis.InfoDir+"/demo.list"); list != "/usr/bin/tool\n" {
+		t.Fatalf("list = %q, want the path exactly once", list)
+	}
+}
+
 // A path that only exists as someone's parent directory was never in a package,
 // so no list may claim it.
 func TestFileLists_IgnoresImplicitDirectories(t *testing.T) {

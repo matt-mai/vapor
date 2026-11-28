@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -239,14 +238,8 @@ func (l *Layout) indexWithAttestations() ([]byte, bool, error) {
 // index descriptor keeps no annotation, so a reader can tell the image from its
 // tags.
 func tagged(descriptor *v1.Descriptor, name string) v1.Descriptor {
-	annotation := map[string]string{RefNameAnnotation: name}
-	if descriptor.Annotations != nil {
-		annotation = make(map[string]string, len(descriptor.Annotations)+1)
-		maps.Copy(annotation, descriptor.Annotations)
-	}
-	annotation[RefNameAnnotation] = name
 	marked := *descriptor
-	marked.Annotations = annotation
+	marked.Annotations = map[string]string{RefNameAnnotation: name}
 	return marked
 }
 

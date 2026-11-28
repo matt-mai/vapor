@@ -117,11 +117,11 @@ func (s *layerWriter) entry(entry *vfs.Entry) error {
 	if header.Typeflag != tar.TypeReg {
 		return nil
 	}
-	content, err := s.tree.Read(entry.Path)
+	body, err := s.tree.OpenFile(entry.Path)
 	if err != nil {
 		return fmt.Errorf("layer entry %q: %w", entry.Path, err)
 	}
-	if _, err := s.archive.Write(content); err != nil {
+	if _, err := io.Copy(s.archive, body); err != nil {
 		return fmt.Errorf("layer entry %q: %w", entry.Path, err)
 	}
 	return nil

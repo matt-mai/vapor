@@ -207,6 +207,7 @@ func filesByPackage(packages []PackageState, files map[string]bool) map[string]b
 func ownedPaths(tree *vfs.Tree) (paths map[string][]string, files map[string]bool) {
 	paths = make(map[string][]string)
 	files = make(map[string]bool)
+	listed := make(map[string]map[string]struct{})
 	for _, entry := range tree.Entries() {
 		if entry.Implicit {
 			continue
@@ -215,13 +216,29 @@ func ownedPaths(tree *vfs.Tree) (paths map[string][]string, files map[string]boo
 			if origin.Package == "" {
 				continue
 			}
-			paths[origin.Package] = append(paths[origin.Package], entry.Path)
 			if entry.Kind == vfs.File {
 				files[origin.Package] = true
 			}
+			recordPath(paths, listed, origin.Package, entry.Path)
 		}
 	}
 	return paths, files
+}
+
+// recordPath appends one path to a package's list the first time the package owns
+// it. A path the same package contributed through more than one artifact is listed
+// once, because dpkg reads a repeated line as two files.
+func recordPath(paths map[string][]string, listed map[string]map[string]struct{}, pkg, p string) {
+	seen := listed[pkg]
+	if seen == nil {
+		seen = make(map[string]struct{})
+		listed[pkg] = seen
+	}
+	if _, duplicate := seen[p]; duplicate {
+		return
+	}
+	seen[p] = struct{}{}
+	paths[pkg] = append(paths[pkg], p)
 }
 
 // fileListName is the file dpkg reads one package's list from. dpkg qualifies a
