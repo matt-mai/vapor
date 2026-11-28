@@ -77,7 +77,8 @@ func snapshotArchiveWithHeaderLimit(data []byte, store BlobStore, maxHeaders int
 	if closeReader != nil {
 		defer func() { _ = closeReader.Close() }()
 	}
-	entries, err := readArchiveEntries(reader, store, maxHeaders)
+	decompressed := &archiveBudgetReader{reader: reader, limit: MaxArchiveDecompressedSize}
+	entries, err := readArchiveEntries(decompressed, store, maxHeaders)
 	if err != nil {
 		return Tree{}, err
 	}
@@ -145,10 +146,10 @@ func snapshotDirectoryFile(root *os.Root, name string, size int64, budget *int64
 	return cachedFileEntry(name, opened.Mode().Perm()&0o111 != 0, data, store)
 }
 
-func readArchiveEntries(reader io.Reader, store BlobStore, maxHeaders int) ([]Entry, error) {
+func readArchiveEntries(reader *archiveBudgetReader, store BlobStore, maxHeaders int) ([]Entry, error) {
 	entries := make([]Entry, 0, 64)
 	budget := MaxTreeContentSize
-	archive := tar.NewReader(&archiveBudgetReader{reader: reader, limit: MaxArchiveDecompressedSize})
+	archive := tar.NewReader(reader)
 	headers := 0
 	for {
 		entry, skip, done, err := nextArchiveEntry(archive, &headers, &budget, store, maxHeaders)
@@ -156,7 +157,7 @@ func readArchiveEntries(reader io.Reader, store BlobStore, maxHeaders int) ([]En
 			return nil, err
 		}
 		if done {
-			return entries, nil
+			return entries, reader.finish()
 		}
 		if skip {
 			continue
@@ -223,16 +224,32 @@ type archiveBudgetReader struct {
 	limit  int64
 }
 
+var errArchiveTooLarge = errors.New("catalogue archive exceeds the decompressed size limit")
+
 func (r *archiveBudgetReader) Read(data []byte) (int, error) {
 	if r.read > r.limit {
-		return 0, errors.New("catalogue archive exceeds the decompressed size limit")
+		return 0, errArchiveTooLarge
 	}
 	n, err := r.reader.Read(data)
 	r.read += int64(n)
 	if r.read > r.limit {
-		return n, errors.New("catalogue archive exceeds the decompressed size limit")
+		return n, errArchiveTooLarge
 	}
 	return n, err
+}
+
+// finish reads the stream to its end under the same budget. A tar reader stops
+// at the end-of-archive marker, so only this drain reaches the gzip trailer
+// where the checksum and length are verified.
+func (r *archiveBudgetReader) finish() error {
+	_, err := io.Copy(io.Discard, r)
+	if errors.Is(err, errArchiveTooLarge) {
+		return err
+	}
+	if err != nil {
+		return errors.New("catalogue archive failed integrity validation")
+	}
+	return nil
 }
 
 func archiveReader(data []byte) (io.Reader, io.Closer, error) {

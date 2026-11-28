@@ -239,6 +239,32 @@ func TestSnapshotArchive_RejectsTruncationAndOversize(t *testing.T) {
 	}
 }
 
+// The tar end-of-archive marker ends the walk before the gzip stream is
+// finished, so the snapshot must still drain it: otherwise the CRC32 and
+// length trailer is never verified and a corrupt archive is accepted.
+func TestSnapshotArchive_RejectsCorruptGzipTrailer(t *testing.T) {
+	t.Parallel()
+	valid := gzipData(t, tarData(t, false, tarItem{
+		header: tar.Header{Name: "a", Mode: 0o644, Size: 1}, body: "x",
+	}))
+	if _, err := catalogue.SnapshotArchive(valid, newStore(t)); err != nil {
+		t.Fatalf("valid archive rejected: %v", err)
+	}
+	cases := map[string]int{
+		"checksum": len(valid) - 8,
+		"size":     len(valid) - 4,
+	}
+	for name, offset := range cases {
+		t.Run(name, func(t *testing.T) {
+			corrupt := bytes.Clone(valid)
+			corrupt[offset] ^= 0xff
+			if _, err := catalogue.SnapshotArchive(corrupt, newStore(t)); err == nil {
+				t.Fatal("corrupt gzip trailer accepted")
+			}
+		})
+	}
+}
+
 type tarItem struct {
 	header tar.Header
 	body   string
