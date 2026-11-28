@@ -15,7 +15,8 @@ import (
 	"github.com/matt-mai/vapor/internal/schema/lock"
 )
 
-func acquireRepository(ctx context.Context, request *Request, state *repository) error {
+func acquireRepository(ctx context.Context, request *Request, state *repository,
+	budget *acquisitionBudget) error {
 	fetcher, err := request.Repository(state.record.URL, state.restricted)
 	if err != nil {
 		return err
@@ -37,7 +38,7 @@ func acquireRepository(ctx context.Context, request *Request, state *repository)
 		validUntil := release.Metadata.ValidUntil
 		state.record.Release.ValidUntil = &validUntil
 	}
-	return acquireIndexes(ctx, request, state, &release.Metadata, fetcher)
+	return acquireIndexes(ctx, request, state, &release.Metadata, fetcher, budget)
 }
 
 func loadRelease(ctx context.Context, request *Request, state *repository,
@@ -68,8 +69,37 @@ func loadRelease(ctx context.Context, request *Request, state *repository,
 	return release, raw, nil
 }
 
+// maxAcquiredPackages bounds the aggregate package records acquisition retains for
+// one platform across every index it decodes. The resolver charges the same order of
+// bound on the platform's catalog, so acquisition refuses a hostile set of indexes at
+// the cap instead of retaining every parsed index before the resolver's budget applies.
+const maxAcquiredPackages = 1000000
+
+// acquisitionBudget charges retained package records per platform, so aggregate
+// retention during acquisition stays bounded while indexes are decoded rather than
+// after they were all retained. The limit is a field so a test can reach the bound
+// without a million-record index.
+type acquisitionBudget struct {
+	limit    int
+	retained map[string]int
+}
+
+func newAcquisitionBudget() *acquisitionBudget {
+	return &acquisitionBudget{limit: maxAcquiredPackages, retained: make(map[string]int)}
+}
+
+// charge records one retained record for the platform and refuses it once the
+// platform's aggregate exceeds the bound. It runs before the record is inserted.
+func (b *acquisitionBudget) charge(platform string) error {
+	b.retained[platform]++
+	if b.retained[platform] > b.limit {
+		return fmt.Errorf("acquired package indexes exceed %d records for platform %q", b.limit, platform)
+	}
+	return nil
+}
+
 func acquireIndexes(ctx context.Context, request *Request, state *repository, release *deb.Release,
-	fetcher Fetcher) error {
+	fetcher Fetcher, budget *acquisitionBudget) error {
 	fetcher = prefixFetcher{Fetcher: fetcher, prefix: path.Join("dists", state.record.Suite)}
 	for _, component := range state.components {
 		index, err := deb.SelectIndex(release, component, state.record.Architecture, state.byHash)
@@ -80,11 +110,18 @@ func acquireIndexes(ctx context.Context, request *Request, state *repository, re
 		if err != nil {
 			return err
 		}
-		packages, err := deb.ParsePackages(data, &index, state.record.Suite)
+		// Each stanza is charged and retained as it is decoded, so a set of indexes
+		// is refused at the aggregate cap instead of after every index was retained.
+		err = deb.ScanPackages(data, &index, state.record.Suite, func(pkg deb.Package) error {
+			if chargeErr := budget.charge(state.record.Platform); chargeErr != nil {
+				return chargeErr
+			}
+			state.packages = append(state.packages, pkg)
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		state.packages = append(state.packages, packages...)
 		state.record.Indexes = append(state.record.Indexes, lock.Index{
 			Component: index.Component, Path: index.Path, SHA256: index.SHA256, Size: index.Size,
 		})

@@ -104,26 +104,33 @@ func TestParsePackagesSource(t *testing.T) {
 	}
 }
 
-// A filtered parse retains only the accepted records, so a caller that asks for a
-// handful of selections does not materialize every stanza the index holds.
-func TestParsePackagesFiltered(t *testing.T) {
+// A scanning caller sees each record as its stanza ends and retains only what it
+// keeps, so a caller that asks for a handful of selections does not materialize
+// every stanza the index holds.
+func TestScanPackages(t *testing.T) {
 	index := deb.Index{Component: "main", Architecture: "amd64"}
 	data := validPackage + "\n" + allPackage + "\n" +
 		strings.ReplaceAll(validPackage, "Package: demo", "Package: third")
-	packages, err := deb.ParsePackagesFiltered([]byte(data), &index, "resolute", func(pkg deb.Package) bool {
-		return pkg.Name == "demo"
+	var packages []deb.Package
+	err := deb.ScanPackages([]byte(data), &index, "resolute", func(pkg deb.Package) error {
+		if pkg.Name == "demo" {
+			packages = append(packages, pkg)
+		}
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(packages) != 1 || packages[0].Name != "demo" || packages[0].Version != "1.0-1" {
-		t.Fatalf("filtered packages = %+v", packages)
+		t.Fatalf("scanned packages = %+v", packages)
 	}
-	// A filter that accepts nothing still validates every stanza.
-	if packages, err := deb.ParsePackagesFiltered([]byte(data), &index, "resolute", func(deb.Package) bool {
-		return false
-	}); err != nil || len(packages) != 0 {
-		t.Fatalf("filtered packages = %d, error = %v", len(packages), err)
+	// A visitor that retains nothing still validates every stanza.
+	seen := 0
+	if err := deb.ScanPackages([]byte(data), &index, "resolute", func(deb.Package) error {
+		seen++
+		return nil
+	}); err != nil || seen != 3 {
+		t.Fatalf("visited %d stanzas, error = %v", seen, err)
 	}
 }
 

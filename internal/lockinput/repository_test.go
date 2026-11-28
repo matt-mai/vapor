@@ -217,3 +217,29 @@ func TestBuildCatalogueStatesSkipsUnboundArchives(t *testing.T) {
 		t.Fatalf("archives = %#v, states = %#v; an unbound archive must add nothing to acquire", archives, states)
 	}
 }
+
+// Acquisition charges every retained record against a per-platform aggregate, so a
+// hostile set of indexes is refused at the cap while decoding instead of after every
+// parsed index was retained for the resolver's budget to reject later.
+func TestAcquisitionBudgetBoundsAggregatePerPlatform(t *testing.T) {
+	t.Parallel()
+	budget := &acquisitionBudget{limit: 2, retained: make(map[string]int)}
+	if err := budget.charge("linux/amd64"); err != nil {
+		t.Fatal(err)
+	}
+	if err := budget.charge("linux/amd64"); err != nil {
+		t.Fatal(err)
+	}
+	// The aggregate spans every index acquired for the platform, not each index alone.
+	if err := budget.charge("linux/amd64"); err == nil ||
+		!strings.Contains(err.Error(), "exceed 2 records for platform \"linux/amd64\"") {
+		t.Fatalf("aggregate bound error = %v", err)
+	}
+	// Another platform keeps its own aggregate.
+	if err := budget.charge("linux/arm64"); err != nil {
+		t.Fatalf("per-platform aggregate bled over: %v", err)
+	}
+	if budget.retained["linux/amd64"] != 3 || budget.retained["linux/arm64"] != 1 {
+		t.Fatalf("retained = %v", budget.retained)
+	}
+}

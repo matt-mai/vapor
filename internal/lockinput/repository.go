@@ -51,9 +51,10 @@ func acquireRepositories(ctx context.Context, request *Request,
 	if err := addProviderArchive(request, states, archives); err != nil {
 		return nil, nil, err
 	}
+	budget := newAcquisitionBudget()
 	keys := slices.Sorted(maps.Keys(states))
 	for _, key := range keys {
-		if err := acquireRepository(ctx, request, states[key]); err != nil {
+		if err := acquireRepository(ctx, request, states[key], budget); err != nil {
 			return nil, nil, err
 		}
 	}

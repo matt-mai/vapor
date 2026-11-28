@@ -29,15 +29,18 @@ func stanza(name string, size int64) string {
 		name, name, size, strings.Repeat("a", 64))
 }
 
-// Replay must filter while decoding the index, so a large attacker-controlled index
-// costs the locked selections rather than the index: only the requested records are
-// materialized, and the stanza bound still applies to every decoded record.
-func TestVerifyIndexEntryRetainsOnlyLockedSelections(t *testing.T) {
+// Replay must match each stanza while decoding the index, so a large
+// attacker-controlled index costs the locked selections rather than the index: no
+// matching record — duplicate or not — is buffered, and the stanza bound still
+// applies to every decoded record.
+func TestVerifyIndexEntryMatchesWhileDecoding(t *testing.T) {
 	var indexData strings.Builder
 	indexData.WriteString(stanza("demo", 42))
 	for i := range 1000 {
 		indexData.WriteString(stanza(fmt.Sprintf("other%03d", i), int64(i+1)))
 	}
+	// A duplicate of the locked record is matched per occurrence, not retained.
+	indexData.WriteString(stanza("demo", 42))
 	data := []byte(indexData.String())
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
@@ -48,14 +51,12 @@ func TestVerifyIndexEntryRetainsOnlyLockedSelections(t *testing.T) {
 	}}
 	items := []packageSelection{testSelection("package", "demo", "", 42)}
 	remaining := newSelections(items)
-	candidates, err := verifyIndexEntry(locked, release, mapBlobs{digest: data}, entry, remaining)
-	if err != nil {
+	if err := verifyIndexEntry(locked, release, mapBlobs{digest: data}, entry, remaining); err != nil {
 		t.Fatal(err)
 	}
-	if len(candidates) != 1 || candidates[0].Name != "demo" {
-		t.Fatalf("replay retained %d candidates, want only the locked selection", len(candidates))
+	if len(remaining.indexed) != 1 {
+		t.Fatalf("retained %d indexed payloads, want only the locked selection", len(remaining.indexed))
 	}
-	remaining.match(locked.ID, candidates)
 	if err := remaining.check(items); err != nil {
 		t.Fatalf("locked selection reported missing: %v", err)
 	}

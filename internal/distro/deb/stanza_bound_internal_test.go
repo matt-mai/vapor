@@ -20,19 +20,24 @@ func stanzaIndex(count int) []byte {
 // decoded stanzas are capped while decoding, not after the whole index was retained.
 func TestParsePackagesStanzaBound(t *testing.T) {
 	index := Index{Component: "main", Architecture: "amd64"}
-	if _, err := parsePackages(stanzaIndex(3), &index, "resolute", 2, nil); err == nil ||
+	visitNone := func(Package) error { return nil }
+	if err := scanPackages(stanzaIndex(3), &index, "resolute", 2, visitNone); err == nil ||
 		!strings.Contains(err.Error(), "exceeds 2 stanzas") {
 		t.Fatalf("stanza bound error = %v", err)
 	}
-	if packages, err := parsePackages(stanzaIndex(2), &index, "resolute", 2, nil); err != nil || len(packages) != 2 {
+	var packages []Package
+	err := scanPackages(stanzaIndex(2), &index, "resolute", 2, func(pkg Package) error {
+		packages = append(packages, pkg)
+		return nil
+	})
+	if err != nil || len(packages) != 2 {
 		t.Fatalf("packages = %d, error = %v", len(packages), err)
 	}
-	// The bound counts decoded stanzas, not retained records, so a filter cannot
-	// turn a bounded index into an unbounded decode.
-	keepNone := func(Package) bool { return false }
-	if _, err := parsePackages(stanzaIndex(3), &index, "resolute", 2, keepNone); err == nil ||
+	// The bound counts decoded stanzas, not visited records, so a visitor that
+	// retains nothing cannot turn a bounded index into an unbounded decode.
+	if err := scanPackages(stanzaIndex(3), &index, "resolute", 2, visitNone); err == nil ||
 		!strings.Contains(err.Error(), "exceeds 2 stanzas") {
-		t.Fatalf("filtered stanza bound error = %v", err)
+		t.Fatalf("unretained stanza bound error = %v", err)
 	}
 }
 

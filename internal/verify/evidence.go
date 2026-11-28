@@ -114,11 +114,9 @@ func verifyRepository(locked *lock.Repository, blobs BlobStore,
 		return errors.New("release valid-until does not match locked evidence")
 	}
 	for _, entry := range locked.Indexes {
-		candidates, err := verifyIndexEntry(locked, &release.Metadata, blobs, entry, remaining)
-		if err != nil {
+		if err := verifyIndexEntry(locked, &release.Metadata, blobs, entry, remaining); err != nil {
 			return err
 		}
-		remaining.match(locked.ID, candidates)
 	}
 	return nil
 }
@@ -186,25 +184,25 @@ func verifyDetachedRelease(release []byte, signature *lock.Content, keys []deb.P
 	return deb.VerifyDetachedRelease(release, raw, keys, deb.VerifyOptions{Policy: deb.IgnoreExpiry, Accepted: recorded})
 }
 
-// verifyIndexEntry replays one locked index, retaining only the records the lock
-// asked about: the index is the attacker-controlled input, so replay must not
-// materialize every stanza it holds before filtering.
+// verifyIndexEntry replays one locked index, matching each stanza as it is decoded:
+// the index is the attacker-controlled input, so replay must not materialize every
+// stanza it holds — or even every matching one — before accounting for it.
 func verifyIndexEntry(locked *lock.Repository, release *deb.Release, blobs BlobStore,
-	entry lock.Index, remaining *selections) ([]deb.Package, error) {
+	entry lock.Index, remaining *selections) error {
 	format, ok := indexFormat(entry.Path, entry.Component, locked.Architecture)
 	if !ok {
-		return nil, fmt.Errorf("index path %q is not canonical", entry.Path)
+		return fmt.Errorf("index path %q is not canonical", entry.Path)
 	}
 	signed, ok := release.Files[entry.Path]
 	if !ok {
-		return nil, fmt.Errorf("index %q is not referenced by release metadata", entry.Path)
+		return fmt.Errorf("index %q is not referenced by release metadata", entry.Path)
 	}
 	if !strings.EqualFold(signed.SHA256, entry.SHA256) || signed.Size != entry.Size {
-		return nil, fmt.Errorf("index %q does not match release metadata", entry.Path)
+		return fmt.Errorf("index %q does not match release metadata", entry.Path)
 	}
 	data, err := readEvidence(blobs, "index", entry.SHA256, entry.Size, maxIndexEvidenceSize)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	index := deb.Index{
 		Component:    entry.Component,
@@ -223,15 +221,16 @@ func verifyIndexEntry(locked *lock.Repository, release *deb.Release, blobs BlobS
 	}
 	decompressed, err := deb.VerifyIndex(&index, data)
 	if err != nil {
-		return nil, fmt.Errorf("index %q: %w", entry.Path, err)
+		return fmt.Errorf("index %q: %w", entry.Path, err)
 	}
-	candidates, err := deb.ParsePackagesFiltered(decompressed, &index, locked.Suite, func(pkg deb.Package) bool {
-		return remaining.wants(locked.ID, &pkg)
+	err = deb.ScanPackages(decompressed, &index, locked.Suite, func(pkg deb.Package) error {
+		remaining.matchStanza(locked.ID, &pkg)
+		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("index %q: %w", entry.Path, err)
+		return fmt.Errorf("index %q: %w", entry.Path, err)
 	}
-	return candidates, nil
+	return nil
 }
 
 func indexFormat(indexPath, component, architecture string) (deb.IndexFormat, bool) {

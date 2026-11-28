@@ -28,12 +28,16 @@ func indexedPackage(name string, size int64) deb.Package {
 func TestReplayRetainsOnlyRequestedIdentities(t *testing.T) {
 	items := []packageSelection{testSelection("package", "demo", "", 42)}
 	tracked := newSelections(items)
-	candidates := make([]deb.Package, 0, 1001)
-	candidates = append(candidates, indexedPackage("demo", 42))
+	stanzas := make([]deb.Package, 0, 1002)
+	stanzas = append(stanzas, indexedPackage("demo", 42))
 	for i := range 1000 {
-		candidates = append(candidates, indexedPackage("other", int64(i+1)))
+		stanzas = append(stanzas, indexedPackage("other", int64(i+1)))
 	}
-	tracked.match("mirror", candidates)
+	// Duplicates are matched as they are decoded, not buffered per occurrence.
+	stanzas = append(stanzas, indexedPackage("demo", 42))
+	for i := range stanzas {
+		tracked.matchStanza("mirror", &stanzas[i])
+	}
 	if len(tracked.indexed) != 1 {
 		t.Fatalf("retained %d indexed payloads, want 1", len(tracked.indexed))
 	}
@@ -42,15 +46,18 @@ func TestReplayRetainsOnlyRequestedIdentities(t *testing.T) {
 	}
 }
 
-// The source mismatch is told apart from a miss by the payload alone, so the filter
+// The source mismatch is told apart from a miss by the payload alone, so the match
 // has to keep a payload whose source differs.
 func TestReplayKeepsPayloadForSourceMismatch(t *testing.T) {
 	items := []packageSelection{testSelection("package", "demo", "demo-src", 42)}
 	tracked := newSelections(items)
-	tracked.match("mirror", []deb.Package{
+	stanzas := []deb.Package{
 		indexedPackage("demo", 42),
 		indexedPackage("other", 7),
-	})
+	}
+	for i := range stanzas {
+		tracked.matchStanza("mirror", &stanzas[i])
+	}
 	if len(tracked.indexed) != 1 {
 		t.Fatalf("retained %d indexed payloads, want 1", len(tracked.indexed))
 	}

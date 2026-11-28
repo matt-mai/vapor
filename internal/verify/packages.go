@@ -65,27 +65,18 @@ func (s *selections) check(items []packageSelection) error {
 	return nil
 }
 
-// wants reports whether an index record carries one of the locked payloads, so
-// replay can filter while decoding instead of materializing every stanza the
-// index holds and filtering afterwards.
-func (s *selections) wants(repository string, pkg *deb.Package) bool {
-	identity := indexIdentity(repository, pkg)
-	_, ok := s.wanted[identity.payload()]
-	return ok
-}
-
-func (s *selections) match(repository string, candidates []deb.Package) {
+// matchStanza accounts for one decoded index record as soon as it is decoded, so
+// replay matches each stanza while decoding instead of buffering every matching
+// record — duplicates included — in a slice first.
+func (s *selections) matchStanza(repository string, pkg *deb.Package) {
 	if len(s.remaining) == 0 {
 		return
 	}
-	for i := range candidates {
-		pkg := &candidates[i]
-		identity := indexIdentity(repository, pkg)
-		if _, wanted := s.wanted[identity.payload()]; wanted {
-			s.indexed[identity.payload()] = struct{}{}
-		}
-		delete(s.remaining, identity)
+	identity := indexIdentity(repository, pkg)
+	if _, wanted := s.wanted[identity.payload()]; wanted {
+		s.indexed[identity.payload()] = struct{}{}
 	}
+	delete(s.remaining, identity)
 }
 
 func indexIdentity(repository string, pkg *deb.Package) packageIdentity {

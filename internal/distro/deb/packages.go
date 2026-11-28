@@ -77,27 +77,33 @@ type Package struct {
 // A stanza is decoded and appended as soon as it ends, so a malformed record fails
 // before the rest of the index is decoded rather than after it is retained.
 func ParsePackages(data []byte, index *Index, suite string) ([]Package, error) {
-	return parsePackages(data, index, suite, MaxPackageStanzas, nil)
-}
-
-// ParsePackagesFiltered decodes a verified Packages index like ParsePackages, but
-// retains only the records keep accepts. Every stanza is still validated and counts
-// toward the stanza bound; only retention is filtered. Replay uses it to hold the
-// locked selections rather than the whole index, so the retained memory follows
-// what the lock asked for instead of what an attacker-controlled index contains.
-func ParsePackagesFiltered(data []byte, index *Index, suite string, keep func(Package) bool) ([]Package, error) {
-	return parsePackages(data, index, suite, MaxPackageStanzas, keep)
-}
-
-// parsePackages is ParsePackages with an explicit stanza bound, so the bound can be
-// reached without building a million-record index. A nil keep retains every record.
-func parsePackages(data []byte, index *Index, suite string, maxStanzas int, keep func(Package) bool) ([]Package, error) {
-	if suite == "" || index.Component == "" || index.Architecture == "" {
-		return nil, errors.New("package index origin is incomplete")
-	}
 	var packages []Package
+	err := ScanPackages(data, index, suite, func(pkg Package) error {
+		packages = append(packages, pkg)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return packages, nil
+}
+
+// ScanPackages decodes a verified Packages index in file order and hands each record
+// to visit as soon as its stanza ends, so a caller can match or charge a record while
+// decoding instead of collecting a slice of the whole index. Every stanza is still
+// validated and counts toward the stanza bound, whether or not visit retains it.
+func ScanPackages(data []byte, index *Index, suite string, visit func(Package) error) error {
+	return scanPackages(data, index, suite, MaxPackageStanzas, visit)
+}
+
+// scanPackages is ScanPackages with an explicit stanza bound, so the bound can be
+// reached without building a million-record index.
+func scanPackages(data []byte, index *Index, suite string, maxStanzas int, visit func(Package) error) error {
+	if suite == "" || index.Component == "" || index.Architecture == "" {
+		return errors.New("package index origin is incomplete")
+	}
 	decoded := 0
-	err := scanPackageStanzas(data, func(fields map[string]string) error {
+	return scanPackageStanzas(data, func(fields map[string]string) error {
 		decoded++
 		if decoded > maxStanzas {
 			return fmt.Errorf("package index exceeds %d stanzas", maxStanzas)
@@ -106,15 +112,8 @@ func parsePackages(data []byte, index *Index, suite string, maxStanzas int, keep
 		if err != nil {
 			return err
 		}
-		if keep == nil || keep(pkg) {
-			packages = append(packages, pkg)
-		}
-		return nil
+		return visit(pkg)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return packages, nil
 }
 
 func packageFromFields(fields map[string]string, index *Index, suite string) (Package, error) {
