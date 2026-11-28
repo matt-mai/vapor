@@ -213,9 +213,12 @@ with `lock path supplied twice`.
 vaporize outdated [lock] [flags]
 ```
 
-Reports locked packages and slices a repository now offers a newer version of. Only
-repository metadata is fetched: no package and no artifact is downloaded, so the
-command adds nothing to the cache beyond the signed indexes it needs to answer.
+Reports locked packages and slices a repository now offers a newer version of. It
+fetches metadata instead of payloads: no package and no artifact is downloaded. That
+metadata is cached the way `lock` caches it, so the cache gains the signed release
+files, the package indexes and their decoded text, the specification's local inputs
+(trust keys, CA sources, VEX inputs) and catalogues, and the pinned archive of a remote
+catalogue.
 
 | Flag        | Default           | Meaning                                     |
 | ----------- | ----------------- | ------------------------------------------- |

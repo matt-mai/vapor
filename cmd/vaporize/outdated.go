@@ -31,8 +31,10 @@ func newOutdatedCommand() *cobra.Command {
 		Use:   "outdated [lock]",
 		Short: "Report locked packages a repository now offers a newer version of",
 		Long: "Reports the packages and slices a locked image contains that the repositories\n" +
-			"now offer a newer version of. Only repository metadata is fetched, so the\n" +
-			"command downloads no package and writes no new cache entry.\n\n" +
+			"now offer a newer version of. It fetches no package payload and no artifact,\n" +
+			"but it does cache the metadata it needs: signed release files, package indexes\n" +
+			"and their decoded text, and the specification's local inputs and catalogues,\n" +
+			"including a remote catalogue's archive.\n\n" +
 			"It exits with 0 when nothing is newer and 1 when something is.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

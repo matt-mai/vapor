@@ -106,8 +106,10 @@ what a fresh lock would select with what the lock records:
 linux/amd64 package curl 8.5.0-2 -> 8.6.0-1
 ```
 
-No package and no artifact is downloaded, so the answer costs a few megabytes and
-adds nothing to the cache except the indexes it needs. Exit `0` means nothing is
+No package and no artifact is downloaded, so the answer costs a few megabytes. The
+metadata it reads is still cached, as a `lock` would cache it: the signed release
+files, the package indexes and their decoded text, the specification's local inputs and
+catalogues, and the pinned archive of a remote catalogue. Exit `0` means nothing is
 newer and a rebuild would produce the same image. Exit `1` means something moved
 and a rebuild is worth doing:
 
