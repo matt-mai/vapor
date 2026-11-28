@@ -61,10 +61,11 @@ func AcquireIndex(ctx context.Context, fetcher IndexFetcher, store IndexStore, i
 			return data, nil
 		}
 		failures = append(failures, err)
-		if ctx.Err() != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
 			// A canceled context ends the fallback: no other path will answer, and
-			// the reason the last one was being tried has to survive the exit.
-			return nil, errors.Join(failures...)
+			// the cancellation survives the exit even when the last path failed
+			// for its own reason, so the caller can tell the run was ended.
+			return nil, errors.Join(append(failures, ctxErr)...)
 		}
 	}
 	if len(failures) == 0 {

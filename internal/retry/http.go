@@ -27,19 +27,19 @@ func Status(status int) bool {
 }
 
 // After reads the delay a server asked for, in either form the Retry-After header
-// allows. Zero means the server named no delay, or named one already past.
-func After(response *http.Response) time.Duration {
+// allows, and reports whether the server named one. A named zero means "retry
+// now"; that is a different answer from no header at all, which leaves the delay
+// to the caller. A named delay already past also counts as named, with delay zero.
+func After(response *http.Response) (time.Duration, bool) {
 	header := response.Header.Get("Retry-After")
 	if header == "" {
-		return 0
+		return 0, false
 	}
-	if seconds, err := strconv.ParseInt(header, 10, 64); err == nil && seconds > 0 {
-		return time.Duration(min(seconds, maxAfterSeconds)) * time.Second
+	if seconds, err := strconv.ParseInt(header, 10, 64); err == nil && seconds >= 0 {
+		return time.Duration(min(seconds, maxAfterSeconds)) * time.Second, true
 	}
 	if when, err := http.ParseTime(header); err == nil {
-		if delay := time.Until(when); delay > 0 {
-			return delay
-		}
+		return max(time.Until(when), 0), true
 	}
-	return 0
+	return 0, false
 }

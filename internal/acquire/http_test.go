@@ -135,7 +135,9 @@ func TestHTTPFetcherDoesNotRetryAMissingInput(t *testing.T) {
 }
 
 // A rate limit that names its own delay is obeyed, so the retry lands after the
-// window the server asked for rather than inside it.
+// window the server asked for rather than inside it. A named zero means "retry
+// now": the backoff here is long enough that treating the header as absent would
+// make the retry late enough to notice.
 func TestHTTPFetcherObeysRetryAfter(t *testing.T) {
 	var calls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -148,7 +150,8 @@ func TestHTTPFetcherObeysRetryAfter(t *testing.T) {
 		_, _ = io.WriteString(w, "payload")
 	}))
 	defer server.Close()
-	fetcher := acquire.HTTPFetcher{Policy: fast(5)}
+	start := time.Now()
+	fetcher := acquire.HTTPFetcher{Policy: retry.Policy{Attempts: 5, Base: 10 * time.Second, Max: 30 * time.Second}}
 	body, err := fetcher.Fetch(context.Background(), server.URL+"/throttled")
 	if err != nil {
 		t.Fatal(err)
@@ -156,6 +159,9 @@ func TestHTTPFetcherObeysRetryAfter(t *testing.T) {
 	_ = body.Close()
 	if calls != 2 {
 		t.Fatalf("calls = %d", calls)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("waited %v, want the immediate retry a Retry-After of 0 asks for", elapsed)
 	}
 }
 

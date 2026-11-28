@@ -124,11 +124,11 @@ type asked struct {
 
 func (a *asked) Error() string { return "rate limited" }
 
-func (a *asked) RetryAfter() time.Duration {
+func (a *asked) RetryAfter() (time.Duration, bool) {
 	if a.seen != nil {
 		*a.seen = a.delay
 	}
-	return a.delay
+	return a.delay, true
 }
 
 // A server that names a delay is obeyed, even when it is longer than the backoff
@@ -172,6 +172,28 @@ func TestDo_ShortensTheWaitToWhatTheServerAsked(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Fatalf("waited %v, want the 5ms the server asked for", elapsed)
+	}
+}
+
+// A server that names zero seconds asked for an immediate retry. Treating that as
+// "no delay named" would fall back to the backoff and keep the caller waiting for
+// no reason, so the named zero must win over the guess.
+func TestDo_RetriesImmediatelyOnANamedZero(t *testing.T) {
+	start := time.Now()
+	calls := 0
+	err := retry.Policy{Attempts: 2, Base: 5 * time.Second, Max: 30 * time.Second}.
+		Do(context.Background(), func(context.Context) (bool, error) {
+			calls++
+			return true, &asked{delay: 0}
+		})
+	if err == nil {
+		t.Fatal("no error after the attempts ran out")
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d", calls)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("waited %v, want the immediate retry the server asked for", elapsed)
 	}
 }
 
@@ -240,24 +262,29 @@ func TestAfter(t *testing.T) {
 		name   string
 		header string
 		want   time.Duration
+		named  bool
 		invert bool
 	}{
-		{name: "absent", header: "", want: 0},
-		{name: "seconds", header: "30", want: 30 * time.Second},
-		{name: "zero seconds", header: "0", want: 0},
-		{name: "invalid", header: "soon", want: 0},
-		{name: "negative", header: "-5", want: 0},
+		{name: "absent", header: "", want: 0, named: false},
+		{name: "seconds", header: "30", want: 30 * time.Second, named: true},
+		// A named zero is the server saying "retry now": named, with no delay.
+		{name: "zero seconds", header: "0", want: 0, named: true},
+		{name: "invalid", header: "soon", want: 0, named: false},
+		{name: "negative", header: "-5", want: 0, named: false},
 		{
 			// Clamped before the conversion: the largest whole-second delay a
 			// duration holds, so the value cannot wrap negative and slip past the cap.
 			name:   "absurd seconds",
 			header: "9223372036854775807",
 			want:   time.Duration(math.MaxInt64/int64(time.Second)) * time.Second,
+			named:  true,
 		},
-		{name: "past date", header: time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat), want: 0},
+		// A date already past is a named delay that has elapsed: retry now.
+		{name: "past date", header: time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat), want: 0, named: true},
 		{
 			name:   "future date",
 			header: time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat),
+			named:  true,
 			invert: true,
 		},
 	}
@@ -267,7 +294,10 @@ func TestAfter(t *testing.T) {
 			if test.header != "" {
 				response.Header.Set("Retry-After", test.header)
 			}
-			got := retry.After(response)
+			got, named := retry.After(response)
+			if named != test.named {
+				t.Fatalf("After named = %v, want %v", named, test.named)
+			}
 			if test.invert {
 				if got < 80*time.Second || got > 100*time.Second {
 					t.Fatalf("After = %v", got)

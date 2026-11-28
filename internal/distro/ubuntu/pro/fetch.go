@@ -116,10 +116,12 @@ func (f *Fetcher) attempt(ctx context.Context, clean string) (io.ReadCloser, boo
 	}
 	if response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()
+		retryIn, named := retry.After(response)
 		return nil, retry.Status(response.StatusCode), &requestError{
 			relative: clean,
 			status:   fmt.Sprintf("HTTP %d", response.StatusCode),
-			retryIn:  retry.After(response),
+			retryIn:  retryIn,
+			named:    named,
 		}
 	}
 	return response.Body, false, nil
@@ -165,12 +167,14 @@ type requestError struct {
 	relative string
 	status   string
 	retryIn  time.Duration
+	named    bool
 	cause    error
 }
 
 // RetryAfter reports the delay a server asked for, so the retry policy can honor
-// a rate limit instead of guessing.
-func (e *requestError) RetryAfter() time.Duration { return e.retryIn }
+// a rate limit instead of guessing. The bool says whether the server named a
+// delay at all, because a named zero asks for an immediate retry.
+func (e *requestError) RetryAfter() (time.Duration, bool) { return e.retryIn, e.named }
 
 func (e *requestError) Error() string {
 	if e.status != "" {

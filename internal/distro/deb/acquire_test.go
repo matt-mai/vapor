@@ -406,3 +406,28 @@ func TestAcquireIndexStopsTheFallbackOnCancellation(t *testing.T) {
 		t.Fatalf("calls = %d, want one attempt before the cancellation ended the fallback", calls)
 	}
 }
+
+// TestAcquireIndexKeepsTheCancellationWhenTheLastPathFailedForItsOwnReason covers
+// the gap the fetch-side join cannot reach: the context ends while a path is being
+// verified, so the path's own failure is what the loop holds. The cancellation must
+// still ride along, or the caller cannot tell the run was ended.
+func TestAcquireIndexKeepsTheCancellationWhenTheLastPathFailedForItsOwnReason(t *testing.T) {
+	index, _, store, compressed, _ := acquireFixture(t, deb.ByHashPrefer)
+	tampered := bytes.Clone(compressed)
+	tampered[len(tampered)-1] ^= 0xff
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	fetcher := fetchFunc(func(context.Context, string) (io.ReadCloser, error) {
+		calls++
+		cancel()
+		return io.NopCloser(bytes.NewReader(tampered)), nil
+	})
+	_, err := deb.AcquireIndex(ctx, fetcher, store, &index)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want the cancellation to survive the verify failure", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want one attempt before the cancellation ended the fallback", calls)
+	}
+}

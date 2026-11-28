@@ -74,9 +74,11 @@ func attempt(ctx context.Context, client *http.Client, url string) (io.ReadClose
 	}
 	if response.StatusCode != http.StatusOK {
 		_ = response.Body.Close()
+		retryIn, named := retry.After(response)
 		return nil, retry.Status(response.StatusCode), &statusError{
 			status:  response.StatusCode,
-			retryIn: retry.After(response),
+			retryIn: retryIn,
+			named:   named,
 		}
 	}
 	return response.Body, false, nil
@@ -86,6 +88,7 @@ func attempt(ctx context.Context, client *http.Client, url string) (io.ReadClose
 type statusError struct {
 	status  int
 	retryIn time.Duration
+	named   bool
 }
 
 func (e *statusError) Error() string {
@@ -93,8 +96,9 @@ func (e *statusError) Error() string {
 }
 
 // RetryAfter reports the delay a server asked for, so a rate limit is honored
-// rather than guessed at.
-func (e *statusError) RetryAfter() time.Duration { return e.retryIn }
+// rather than guessed at. The bool says whether the server named a delay at all,
+// because a named zero asks for an immediate retry.
+func (e *statusError) RetryAfter() (time.Duration, bool) { return e.retryIn, e.named }
 
 // redirectRefusal marks a redirect the fetcher refuses to follow. It is an answer,
 // not a failure that may pass, so it is never retried.

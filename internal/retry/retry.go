@@ -30,9 +30,10 @@ func Default() Policy {
 
 // Waiter is an error that asks for a specific delay, such as a rate limit naming
 // its own reset time. A caller that honors it is polite to a server that told it
-// exactly how long to wait.
+// exactly how long to wait. The bool reports whether a delay was named at all: a
+// named zero is "retry now", not "no opinion".
 type Waiter interface {
-	RetryAfter() time.Duration
+	RetryAfter() (time.Duration, bool)
 }
 
 // Do runs attempt until it reports a final result, until the attempts run out, or
@@ -76,9 +77,10 @@ func (p Policy) wait(number int, err error) time.Duration {
 	var waiter Waiter
 	if errors.As(err, &waiter) {
 		// A named delay is the server's answer, so it replaces the guess in both
-		// directions: retrying sooner than the backoff would is still what the
-		// server asked for. Max bounds it like every other delay.
-		if asked := waiter.RetryAfter(); asked > 0 {
+		// directions: retrying sooner than the backoff would, including right
+		// away on a named zero, is still what the server asked for. Max bounds
+		// it like every other delay.
+		if asked, named := waiter.RetryAfter(); named {
 			delay = asked
 		}
 	}
