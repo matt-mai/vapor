@@ -382,14 +382,18 @@ raises the value before the dictionary is allocated, so a payload chooses the
 allocation no matter what the caller configured. Bounding decompressed output does
 not bound that. The check walks the container from the stream footer, validates the
 index, every block header, and the framing between them, and allocates nothing
-proportional to the payload; nothing is decompressed. All three xz readers use it —
-indexes, package members and archive artifacts — so there is one policy rather than
-three copies of a constant.
+proportional to the payload; nothing is decompressed. Blocks are located by walking
+each block's LZMA2 chunk headers, exactly as the decoder does, and a stream whose
+index disagrees with that walk is rejected: trusting the index would let a payload
+embed a small well-formed header inside another block's data and point the index
+past it, so the check would validate one header while the decoder allocated from
+another. All three xz readers use it — indexes, package members and archive
+artifacts — so there is one policy rather than three copies of a constant.
 
 The library has no fix to upgrade to: v0.6 removes the setting and derives the
-window from the stream, which is worse. `TestLibraryIgnoresTheLimit` in
-`internal/xzguard` fails if a future release makes `DictCap` a real ceiling, which
-is the signal to delete the guard.
+window from the stream, which is worse. `TestLibraryIgnoresTheLimit` and
+`TestCheckRejectsABlockTheIndexHides` in `internal/xzguard` fail if a future release
+makes `DictCap` a real ceiling, which is the signal to delete the guard.
 
 ## Maintainer scripts
 
