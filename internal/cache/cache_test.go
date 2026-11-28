@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -149,5 +150,25 @@ func TestStoreRejectsInvalidArguments(t *testing.T) {
 				t.Fatal("Store accepted invalid argument")
 			}
 		})
+	}
+}
+
+// VerifyContext checks the context while it reads the blob, so a canceled caller does
+// not hash the whole file; with a live context it verifies as before.
+func TestVerifyContextStopsOnCanceledContext(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestCache(t)
+	data := []byte("verified cache blob")
+	digest := digestOf(data)
+	if err := c.Store(bytes.NewReader(data), digest, int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.VerifyContext(ctx, digest, int64(len(data))); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyContext error = %v, want context.Canceled", err)
+	}
+	if err := c.VerifyContext(context.Background(), digest, int64(len(data))); err != nil {
+		t.Fatalf("VerifyContext with a live context error = %v, want nil", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -287,5 +288,164 @@ func TestUnbundleRefusesInvalidLimits(t *testing.T) {
 	_, _, err := unbundle(context.Background(), store, bytes.NewReader(raw), BundleLimits{})
 	if err == nil || !strings.Contains(err.Error(), "bundle limits") {
 		t.Fatalf("error = %v, want the limits refused", err)
+	}
+}
+
+// cancelAfterReader cancels ctx once it has served at least after bytes, so the
+// cancellation lands after the tar header (and whatever the threshold covers) is
+// already buffered: the next logical read of the member or of the cached blob
+// observes it, not the between-members check.
+type cancelAfterReader struct {
+	reader io.Reader
+	cancel context.CancelFunc
+	after  int
+	served int
+}
+
+func (r *cancelAfterReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.served += n
+	if r.served >= r.after {
+		r.cancel()
+	}
+	return n, err
+}
+
+// A canceled import stops while a member is staged, not only between members.
+func TestUnbundleStopsMidMemberWhenTheContextIsCancelled(t *testing.T) {
+	t.Parallel()
+	store := testCache(t)
+	entry := realEntry(t, "payload")
+	raw := bundleArchive(t, entry)
+	ctx, cancel := context.WithCancel(context.Background())
+	source := &cancelAfterReader{reader: bytes.NewReader(raw), cancel: cancel, after: 512}
+	added, present, err := unbundle(ctx, store, source, testBundleLimits())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if added != 0 || present != 0 || store.Has(entry.digest) {
+		t.Fatalf("added = %d, present = %d, staged = %v, want nothing staged or counted",
+			added, present, store.Has(entry.digest))
+	}
+}
+
+// paxSparseArchive writes one PAX sparse member: the extended header declares a
+// logical size of 1 MiB while the archive holds a single 512-byte data block, so the
+// tar reader serves most of the member's logical bytes itself without reading the
+// archive stream. The import must still observe a cancellation during those reads.
+func paxSparseArchive(t *testing.T, digest string) []byte {
+	t.Helper()
+	data := bytes.Repeat([]byte("x"), 512)
+	logical := int64(1 << 20)
+
+	var pax bytes.Buffer
+	for _, kv := range [][2]string{
+		{"GNU.sparse.major", "0"},
+		{"GNU.sparse.minor", "1"},
+		{"GNU.sparse.numblocks", "1"},
+		{"GNU.sparse.size", fmt.Sprintf("%d", logical)},
+		{"GNU.sparse.map", "512,512"},
+	} {
+		record := kv[0] + "=" + kv[1] + "\n"
+		length := len(record) + 2
+		for {
+			text := fmt.Sprintf("%d %s", length, record)
+			if len(text) == length {
+				pax.WriteString(text)
+				break
+			}
+			length = len(text)
+		}
+	}
+	records := pax.Bytes()
+
+	var archive bytes.Buffer
+	writeBlock(&archive, "./PaxHeaders.0/sparse", 'x', int64(len(records)))
+	archive.Write(records)
+	archive.Write(make([]byte, (512-len(records)%512)%512))
+	writeBlock(&archive, cacheEntryPath(digest), tar.TypeReg, int64(len(data)))
+	archive.Write(data)
+	archive.Write(make([]byte, 1024))
+	return archive.Bytes()
+}
+
+// writeBlock writes one hand-made 512-byte tar block; the PAX extended header needed
+// here cannot be produced by tar.Writer.
+func writeBlock(buf *bytes.Buffer, name string, typeflag byte, size int64) {
+	var block [512]byte
+	copy(block[0:100], name)
+	copy(block[100:108], tarOctal(0o600, 8))
+	copy(block[108:148], tarZeros(40))
+	copy(block[124:136], tarOctal(size, 12))
+	block[156] = typeflag
+	copy(block[257:263], "ustar\x00")
+	copy(block[263:265], "00")
+	copy(block[329:345], tarZeros(16))
+	copy(block[148:156], "        ")
+	var sum int64
+	for i := range block {
+		sum += int64(block[i])
+	}
+	copy(block[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	buf.Write(block[:])
+}
+
+func tarOctal(value int64, n int) []byte {
+	digits := fmt.Sprintf("%0*o", n-1, value)
+	out := make([]byte, n)
+	copy(out, digits)
+	return out
+}
+
+func tarZeros(n int) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = '0'
+	}
+	out[n-1] = 0
+	return out
+}
+
+// A sparse member's hole bytes never reach the archive stream, so a context check
+// below the tar reader cannot see them; the check on the entry read must stop the
+// staging instead.
+func TestUnbundleStopsMidSparseMemberWhenTheContextIsCancelled(t *testing.T) {
+	t.Parallel()
+	store := testCache(t)
+	digest := strings.Repeat("ab", 32)
+	raw := paxSparseArchive(t, digest)
+	ctx, cancel := context.WithCancel(context.Background())
+	// Everything but the trailing end-of-archive blocks is served before the
+	// cancellation lands; the remaining ~1 MiB of hole bytes is then read from the
+	// tar reader alone.
+	source := &cancelAfterReader{reader: bytes.NewReader(raw), cancel: cancel, after: len(raw) - 1024}
+	added, present, err := unbundle(ctx, store, source, testBundleLimits())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if added != 0 || present != 0 || store.Has(digest) {
+		t.Fatalf("added = %d, present = %d, staged = %v, want nothing staged or counted",
+			added, present, store.Has(digest))
+	}
+}
+
+// A canceled import stops while it verifies a blob the cache already holds, instead of
+// hashing the whole file to report it present.
+func TestUnbundleStopsMidVerifyWhenTheContextIsCancelled(t *testing.T) {
+	t.Parallel()
+	store := testCache(t)
+	entry := realEntry(t, "payload")
+	if err := store.Store(bytes.NewReader(entry.body), entry.digest, int64(len(entry.body))); err != nil {
+		t.Fatal(err)
+	}
+	raw := bundleArchive(t, entry)
+	ctx, cancel := context.WithCancel(context.Background())
+	source := &cancelAfterReader{reader: bytes.NewReader(raw), cancel: cancel, after: 512}
+	added, present, err := unbundle(ctx, store, source, testBundleLimits())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if added != 0 || present != 0 {
+		t.Fatalf("added = %d, present = %d, want the canceled verify counted as neither", added, present)
 	}
 }

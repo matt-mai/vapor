@@ -2,6 +2,7 @@
 package cache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -123,7 +124,7 @@ func (c *Cache) Read(digest string, size int64) ([]byte, error) {
 }
 
 func (c *Cache) read(digest string, size int64) ([]byte, error) {
-	reader, err := c.open(digest, size)
+	reader, err := c.open(context.Background(), digest, size)
 	if err != nil {
 		return nil, err
 	}
@@ -143,6 +144,30 @@ func (c *Cache) Verify(digest string, size int64) error {
 		return err
 	}
 	return reader.Close()
+}
+
+// VerifyContext is Verify with a cancellation check on the verification read, so a
+// caller importing under a context does not hash the whole blob after ctx is done.
+func (c *Cache) VerifyContext(ctx context.Context, digest string, size int64) error {
+	reader, err := c.OpenContext(ctx, digest, size)
+	if err != nil {
+		return err
+	}
+	return reader.Close()
+}
+
+// contextReader fails a read once ctx is done, so a whole-blob verification stops
+// between read calls instead of running to the end of the file.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
 }
 
 // Has reports whether the cache holds a blob for the digest, without reading it.
@@ -212,10 +237,26 @@ func (c *Cache) Open(digest string, size int64) (io.ReadCloser, error) {
 		return nil, errors.New("blob size must not be negative")
 	}
 
-	return c.open(digest, size)
+	return c.open(context.Background(), digest, size)
 }
 
-func (c *Cache) open(digest string, size int64) (io.ReadCloser, error) {
+// OpenContext is Open with a cancellation check on the verification read: hashing the
+// whole blob stops as soon as ctx is done instead of running to the end of the file.
+func (c *Cache) OpenContext(ctx context.Context, digest string, size int64) (io.ReadCloser, error) {
+	if c == nil || c.dir == "" {
+		return nil, errors.New("cache is not initialized")
+	}
+	if err := checkDigest(digest); err != nil {
+		return nil, err
+	}
+	if size < 0 {
+		return nil, errors.New("blob size must not be negative")
+	}
+
+	return c.open(ctx, digest, size)
+}
+
+func (c *Cache) open(ctx context.Context, digest string, size int64) (io.ReadCloser, error) {
 	// O_NONBLOCK prevents a replacement FIFO from blocking before its type is checked.
 	file, err := os.OpenFile(c.blobPath(digest), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -224,7 +265,7 @@ func (c *Cache) open(digest string, size int64) (io.ReadCloser, error) {
 	if err := checkBlob(file, digest, size); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	if err := verifyContent(file, digest, size); err != nil {
+	if err := verifyContent(ctx, file, digest, size); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
@@ -237,9 +278,9 @@ func (c *Cache) open(digest string, size int64) (io.ReadCloser, error) {
 // file positioned at its end. Reading it twice is the price of handing out a byte only
 // after the content is known to be right: a caller streaming into a registry upload
 // session cannot take back what an end-of-file check rejects later.
-func verifyContent(file *os.File, digest string, size int64) error {
+func verifyContent(ctx context.Context, file *os.File, digest string, size int64) error {
 	content := sha256.New()
-	read, err := io.Copy(content, io.LimitReader(file, blobReadLimit(size)))
+	read, err := io.Copy(content, io.LimitReader(contextReader{ctx: ctx, reader: file}, blobReadLimit(size)))
 	if err != nil {
 		return fmt.Errorf("read cache blob %q: %w", digest, err)
 	}

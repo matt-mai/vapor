@@ -170,7 +170,7 @@ func unbundleEntries(ctx context.Context, store *cache.Cache, archive *tar.Reade
 		if done {
 			return added, present, nil
 		}
-		held, err := takeBoundedEntry(store, archive, &budget, digest, size)
+		held, err := takeBoundedEntry(ctx, store, archive, &budget, digest, size)
 		if err != nil {
 			return added, present, err
 		}
@@ -184,11 +184,13 @@ func unbundleEntries(ctx context.Context, store *cache.Cache, archive *tar.Reade
 
 // takeBoundedEntry charges one member against the import's bounds and only then stores
 // it, so a header alone cannot commit disk or work past the bounds.
-func takeBoundedEntry(store *cache.Cache, archive io.Reader, budget *bundleBudget, digest string, size int64) (bool, error) {
+func takeBoundedEntry(ctx context.Context, store *cache.Cache, archive io.Reader,
+	budget *bundleBudget, digest string, size int64,
+) (bool, error) {
 	if err := budget.charge(size); err != nil {
 		return false, err
 	}
-	return takeEntry(store, archive, digest, size)
+	return takeEntry(ctx, store, archive, digest, size)
 }
 
 // bundleBudget carries the running bounds of one import: how many members it has
@@ -285,11 +287,15 @@ func nextBundleEntry(archive *tar.Reader, seen map[string]bool) (string, int64, 
 // takeEntry stores one bundle entry unless the cache holds that blob. A file at the
 // blob's path is not enough: an interrupted write or a damaged disk keeps the name, and
 // only the bundle still has the bytes that make the lock replayable.
-func takeEntry(store *cache.Cache, archive io.Reader, digest string, size int64) (bool, error) {
-	if store.Has(digest) && store.Verify(digest, size) == nil {
+func takeEntry(ctx context.Context, store *cache.Cache, archive io.Reader, digest string, size int64) (bool, error) {
+	if store.Has(digest) && store.VerifyContext(ctx, digest, size) == nil {
 		return true, nil
 	}
-	if err := store.Store(archive, digest, size); err != nil {
+	// The reader sits on top of the tar reader, not beneath it: a sparse member's
+	// logical bytes are served from the reader's own buffer without touching the
+	// archive stream, so only a check on every read of the entry stops a canceled
+	// import mid-member.
+	if err := store.Store(contextReader{ctx: ctx, reader: archive}, digest, size); err != nil {
 		return false, fmt.Errorf("bundle %s: %w", digest, err)
 	}
 	return false, nil
