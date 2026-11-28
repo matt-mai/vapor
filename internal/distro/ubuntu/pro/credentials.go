@@ -137,20 +137,22 @@ func credentialsFromFile(root *os.Root, name string, query credentialsQuery, bud
 	// swapped in after the listing fails here instead of being followed.
 	// O_NONBLOCK keeps the open from blocking on a FIFO or device entry;
 	// it has no effect on the regular files the validation below requires.
-	// Any other open failure (permissions, a vanished entry, resource
-	// exhaustion) is a read error, not a nonmatch: skipping an unreadable
-	// candidate could report "credentials not found" or let a later
-	// candidate supply credentials for an archive it does not match.
+	// An open failure on a regular file (permissions, a vanished entry,
+	// resource exhaustion) is a read error, not a nonmatch: skipping an
+	// unreadable candidate could report "credentials not found" or let a
+	// later candidate supply credentials for an archive it does not match.
 	//nolint:gosec // name is a directory entry name from ReadDir, not caller text.
 	file, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		// A symlink is refused, not followed: it is a nonmatch. Root
 		// reports an escaping link as a synthetic "path escapes" error
-		// rather than ELOOP, so classify with Lstat as well.
+		// rather than ELOOP, so classify with Lstat as well. Any other
+		// non-regular entry (a socket refuses the open with ENXIO) is a
+		// nonmatch like the descriptor check below, not a fatal error.
 		if errors.Is(err, unix.ELOOP) {
 			return Credentials{}, false, nil
 		}
-		if info, lerr := root.Lstat(name); lerr == nil && info.Mode()&fs.ModeSymlink != 0 {
+		if info, lerr := root.Lstat(name); lerr == nil && !info.Mode().IsRegular() {
 			return Credentials{}, false, nil
 		}
 		return Credentials{}, false, errors.New("cannot read pro credentials file")

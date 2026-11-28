@@ -262,6 +262,47 @@ func TestLoadCredentialsSkipsFIFOWithoutBlocking(t *testing.T) {
 	}
 }
 
+func bindSocketFile(t *testing.T, path string) {
+	t.Helper()
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
+		_ = unix.Close(fd)
+		t.Fatal(err)
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadCredentialsSkipsSocketEntry(t *testing.T) {
+	archive := "https://esm.example.com/apps/ubuntu/"
+	dir := t.TempDir()
+	// The socket sorts first so the scan must classify it before reaching
+	// the matching entry. Opening a socket path fails with ENXIO; that
+	// failure must be a nonmatch, not a fatal read error.
+	bindSocketFile(t, filepath.Join(dir, "00-socket.conf"))
+	writeAuthFile(t, dir, "auth.conf", "machine "+archive+" login token password pro-secret\n")
+	credentials, err := LoadCredentials(archive, dir)
+	if err != nil {
+		t.Fatalf("socket entry was fatal: %v", err)
+	}
+	if credentials.Empty() {
+		t.Fatal("credentials not loaded past the socket entry")
+	}
+}
+
+func TestLoadCredentialsSocketAloneReportsNotFound(t *testing.T) {
+	archive := "https://esm.example.com/apps/ubuntu/"
+	dir := t.TempDir()
+	bindSocketFile(t, filepath.Join(dir, "socket.conf"))
+	if _, err := LoadCredentials(archive, dir); !errors.Is(err, ErrCredentialsNotFound) {
+		t.Fatalf("socket-only directory: got %v, want ErrCredentialsNotFound", err)
+	}
+}
+
 func clearCredentialsEnvironment(t *testing.T) {
 	t.Helper()
 	t.Setenv(EnvUsername, "")
