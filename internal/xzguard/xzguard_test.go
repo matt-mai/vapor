@@ -324,6 +324,42 @@ func TestCheckRejectsACountTheIndexCannotHold(t *testing.T) {
 	}
 }
 
+// TestCheckDoesNotAllocateFromTheIndexCount pins the work bound the plausibility
+// check alone does not give: an index body may claim the largest count that
+// fits inside it, but the sizes slice must grow only as records are actually
+// read. The body here is 512 KiB holding no records at all, so allocating from
+// the claimed count would reserve about 2 MiB before a single record — or the
+// checksum — is validated; the test itself never allocates more than the payload
+// it builds.
+func TestCheckDoesNotAllocateFromTheIndexCount(t *testing.T) {
+	const bodyLen = 512 << 10
+	body := make([]byte, bodyLen)
+	body[0] = 0x00
+	copy(body[1:], uvarint(uint64(bodyLen-1)/2))
+	field := binary.LittleEndian.AppendUint32(body, crc32.ChecksumIEEE(body))
+	payload := make([]byte, 0, streamHeaderLen+len(field)+footerLen)
+	payload = append(payload, headerMagic...)
+	payload = append(payload, make([]byte, streamHeaderLen-len(headerMagic))...)
+	payload = append(payload, field...)
+	footer := make([]byte, footerLen)
+	binary.LittleEndian.PutUint32(footer[4:], uint32(len(field)/4-1))
+	footer[9] = 0x00
+	binary.LittleEndian.PutUint32(footer, crc32.ChecksumIEEE(footer[4:10]))
+	footer[10], footer[11] = 'Y', 'Z'
+	payload = append(payload, footer...)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	err := Check(payload, MaxDictionarySize)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("an index whose records are missing passed the check")
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+		t.Fatalf("Check allocated %d bytes to validate a %d byte index", allocated, bodyLen)
+	}
+}
+
 func TestCheckRejectsAZeroLimit(t *testing.T) {
 	if err := Check(compress(t, 8<<20, []byte("x")), 0); err == nil {
 		t.Fatal("a zero limit was accepted")

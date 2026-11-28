@@ -205,11 +205,15 @@ func readIndex(field []byte, span int) ([]int, error) {
 	}
 	// Every record needs at least two bytes — a nonzero unpadded size plus an
 	// uncompressed size — after the indicator, so a count that does not fit in
-	// half the index is a lie worth failing on before it becomes an allocation.
+	// half the index is a lie worth failing on outright.
 	if count > uint64(len(body)-1)/2 { //nolint:gosec // len(body) is at least 1: the field length check above guarantees it.
 		return nil, fmt.Errorf("%w: index claims %d blocks in %d bytes", errCorrupt, count, len(body))
 	}
-	sizes := make([]int, 0, count)
+	// The count is only a claim until the records and the checksum are read, so
+	// the slice grows as records are validated rather than being allocated from
+	// the count up front: a lying count fails on the first record it cannot
+	// produce, having allocated almost nothing.
+	var sizes []int
 	for range count {
 		size, err := readUnpaddedSize(reader, span)
 		if err != nil {
