@@ -40,8 +40,9 @@ const (
 	// hold a lock until the process is interrupted.
 	remoteFetchTimeout = 10 * time.Minute
 	// remoteStoragePollInterval is how often the temporary repository is measured.
-	// The watch only samples while the fetch runs; a final measurement after the
-	// fetch enforces the bound on the finished repository.
+	// The watch only samples while the fetch runs, so it cannot bound peak usage;
+	// a final measurement after the fetch enforces the bound on the finished
+	// repository and fails closed if that measurement itself fails.
 	remoteStoragePollInterval = 250 * time.Millisecond
 )
 
@@ -270,7 +271,13 @@ func fetchRemoteCommit(ctx context.Context, git GitRunner, dir, url, commit stri
 	_, err := git.Run(fetchCtx, maxGitResponseSize, "-C", dir, "fetch", "--quiet", "--depth=1", "--no-tags", url,
 		commit)
 	full := watch.stopAndReport()
-	if !full && repositorySize(dir) > limits.storage {
+	size, sizeErr := repositorySize(dir)
+	if sizeErr != nil {
+		// Fail closed: a measurement that could not run must not read as
+		// "under the limit".
+		return errors.New("catalogue temporary storage could not be measured")
+	}
+	if !full && size > limits.storage {
 		// The watch only samples, so a fetch that outgrew the bound between
 		// polls is caught by measuring the finished repository.
 		full = true
@@ -322,7 +329,11 @@ func (w *storageWatch) run() {
 		case <-w.stop:
 			return
 		case <-ticker.C:
-			w.size = repositorySize(w.dir)
+			// Sampling stays best-effort: the final measurement after the
+			// fetch is the one that must not fail silently.
+			if size, err := repositorySize(w.dir); err == nil {
+				w.size = size
+			}
 			if w.size > w.limit {
 				w.full = true
 				w.cancel()
@@ -339,11 +350,15 @@ func (w *storageWatch) stopAndReport() bool {
 }
 
 // repositorySize sums the regular files below dir. An entry that vanishes mid
-// fetch is skipped rather than failing the measurement.
-func repositorySize(dir string) int64 {
+// fetch is skipped rather than failing the measurement, but a failure to read
+// the root itself is reported so a failed scan cannot read as "under the limit".
+func repositorySize(dir string) (int64, error) {
 	var size int64
-	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if path == dir {
+				return walkErr
+			}
 			return nil //nolint:nilerr // A concurrent removal is not a measurement failure.
 		}
 		if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() {
@@ -351,7 +366,7 @@ func repositorySize(dir string) int64 {
 		}
 		return nil
 	})
-	return size
+	return size, err
 }
 
 func inspectRemoteTree(ctx context.Context, git GitRunner, dir, commit string) error {

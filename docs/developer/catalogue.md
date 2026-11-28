@@ -60,7 +60,10 @@ the tree with `git archive`. The bounds are 1 MiB of ref advertisement, 16 MiB o
 tree inspection and 512 MiB of archive. The fetch itself is bounded too: the
 acquisition has a ten-minute deadline, and the temporary repository is measured
 while it is written, so a transfer larger than 1 GiB cancels the fetch instead of
-filling the disk. A tag or branch is resolved here, once, and the lock stores the
+filling the disk. The repository is measured by sampling it while the fetch runs
+and once more after it finishes; that final measurement fails closed if it cannot
+run. The 1 GiB ceiling is best-effort detection, not a hard quota: sampling can
+miss a short peak between polls, and no filesystem quota backs the bound. A tag or branch is resolved here, once, and the lock stores the
 commit; the build never runs `git` at all.
 
 **Embedded in the binary.** `init` writes a starter that references a catalogue; the

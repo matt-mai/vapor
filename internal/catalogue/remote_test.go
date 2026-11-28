@@ -497,10 +497,43 @@ func TestRepositorySizeIgnoresVanishedEntries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "pack"), make([]byte, 12), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if size := repositorySize(dir); size != 12 {
+	size, err := repositorySize(dir)
+	if err != nil {
+		t.Fatalf("repositorySize: %v", err)
+	}
+	if size != 12 {
 		t.Fatalf("size = %d, want 12", size)
 	}
-	if size := repositorySize(filepath.Join(dir, "missing")); size != 0 {
-		t.Fatalf("size of a missing repository = %d, want 0", size)
+}
+
+// A final measurement that cannot run must fail closed: a missing repository
+// root is an error, not a size of zero that reads as "under the limit".
+func TestRepositorySizeFailsClosedOnUnreadableRoot(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := repositorySize(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("repositorySize of a missing repository = nil error, want a measurement failure")
+	}
+}
+
+// A fetch whose finished repository cannot be measured must be rejected: the
+// storage bound fails closed on a final measurement error instead of treating
+// the failed scan as "under the limit".
+func TestFetchRemoteCommitFailsClosedOnMeasurementError(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	runner := funcGit(func(_ context.Context, _ int64, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		switch {
+		case strings.Contains(command, " fetch "):
+			// Remove the repository so the final measurement cannot run.
+			return nil, os.RemoveAll(args[1])
+		case strings.Contains(command, " rev-parse "):
+			return []byte(commit + "\n"), nil
+		}
+		return nil, nil
+	})
+	limits := remoteLimits{timeout: 10 * time.Second, storage: MaxRemoteRepositorySize, poll: time.Hour}
+	_, err := fetchRemoteArchiveWithLimits(context.Background(), runner, "https://example.com/catalogue", commit, limits)
+	if err == nil || err.Error() != "catalogue temporary storage could not be measured" {
+		t.Fatalf("error = %v, want the fail-closed measurement error", err)
 	}
 }
