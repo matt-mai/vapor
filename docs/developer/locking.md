@@ -120,13 +120,16 @@ so the two may not meet. `vaporize lock` reads the specification before it acqui
 anything and refuses an output that resolves to the spec itself or to any declared
 trust key, CA source, VEX input, artifact `path` or local catalogue. An output inside
 a declared catalogue directory is refused too, because writing into that tree changes
-the next lock's evidence. Publishing a lock over one of these files would not record
+the next lock's evidence — this includes a catalogue rooted at the specification
+directory itself, so in that case the lock must be written outside it with `--output`.
+Publishing a lock over one of these files would not record
 a result; it would delete the input that produced it, and the next lock would either
 fail on a missing file or read a lockfile as a key.
 
-The check runs before acquisition, so a refused path costs no download, and the
-comparison uses `resolvePath`, so a symlinked directory or a `./` in the middle does
-not slip past it.
+The check runs before acquisition, so a refused path costs no download. The output
+path is resolved once with `resolvePath` and that same resolved path is used for both
+the comparison and the final rename, so a symlinked directory or a `./` in the middle
+cannot make the guard and the write see different files.
 
 ## Outdated
 

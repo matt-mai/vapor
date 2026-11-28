@@ -338,6 +338,202 @@ vex:
 	}
 }
 
+// A catalogue rooted at the specification directory snapshots the whole tree, so a
+// lock written anywhere inside it — including the default lock path — would enter the
+// next lock's catalogue digest. No declared input is exempt from the refusal; an
+// output outside the tree still works.
+func TestRun_LockRefusesOutputInsideCatalogueRootedAtSpecDir(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	specDir := filepath.Join(dir, "app")
+	if err := os.MkdirAll(specDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entity := testEntity(t)
+	keyBuffer := writeTestKey(t, specDir, entity)
+	payloadPath := "main/binary-amd64/Packages"
+	debBytes := []byte("package payload")
+	debSum := sha256.Sum256(debBytes)
+	packages := fmt.Sprintf("Package: base-files\nVersion: 26.04\nArchitecture: amd64\nFilename: pool/base-files.deb\nSize: %d\nSHA256: %s\n\n",
+		len(debBytes), hex.EncodeToString(debSum[:]))
+	packagesSum := sha256.Sum256([]byte(packages))
+	release := fmt.Sprintf("Suite: test\nCodename: test\nArchitectures: amd64\nComponents: main\nSHA256:\n %s %d %s\n",
+		hex.EncodeToString(packagesSum[:]), len(packages), payloadPath)
+	var signed bytes.Buffer
+	clearWriter, err := clearsign.Encode(&signed, entity.PrivateKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, writeErr := clearWriter.Write([]byte(release)); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if writeErr := clearWriter.Close(); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	files := map[string][]byte{
+		"/dists/test/InRelease":      signed.Bytes(),
+		"/dists/test/" + payloadPath: []byte(packages),
+		"/pool/base-files.deb":       debBytes,
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, ok := files[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	specPath := filepath.Join(specDir, "image.yaml")
+	text := fmt.Sprintf(`version: 1
+name: rooted
+image: example.invalid/rooted
+distro: ubuntu
+release: "26.04"
+platforms: [linux/amd64]
+contents:
+  catalogues:
+    - name: local
+      path: .
+      archives: {ubuntu: main}
+  slices:
+    - package: base-files
+      slice: data
+  repositories:
+    - name: main
+      suites: [test]
+      components: [main]
+      endpoints:
+        - platforms: [linux/amd64]
+          url: %s
+      trust:
+        keys:
+          - path: keys/test.asc
+            fingerprints: [%s]
+`, server.URL, hex.EncodeToString(entity.PrimaryKey.Fingerprint))
+	if err := os.WriteFile(specPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chisel := fmt.Sprintf(`format: v3
+maintenance:
+  standard: 2026-04-23
+  expanded: 2031-05-29
+  legacy: 2036-04-23
+  end-of-life: 2038-04-27
+archives:
+  ubuntu:
+    version: "26.04"
+    suites: [test]
+    components: [main]
+    priority: 10
+    public-keys: [test]
+public-keys:
+  test:
+    id: "%s"
+    armor: |
+%s
+`, keyID(entity), indentArmor(keyBuffer))
+	if err := os.WriteFile(filepath.Join(specDir, "chisel.yaml"), []byte(chisel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	slicesDir := filepath.Join(specDir, "slices")
+	if err := os.MkdirAll(slicesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sdf := `package: base-files
+archive: ubuntu
+slices:
+  data:
+    contents:
+      /etc/base-files: {text: "fixture\n"}
+`
+	if err := os.WriteFile(filepath.Join(slicesDir, "base-files.yaml"), []byte(sdf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(specDir, alias); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(dir, "cache")
+	// The default output and explicit outputs inside the catalogue tree are refused,
+	// whether spelled directly or through a symlinked directory.
+	runs := make([][]string, 0, 4)
+	runs = append(runs, []string{"lock", "--spec", specPath, "--cache-dir", cacheDir})
+	for _, output := range []string{
+		filepath.Join(specDir, "image.lock.yaml"),
+		filepath.Join(specDir, "nested", "deep.lock.yaml"),
+		filepath.Join(alias, "image.lock.yaml"),
+	} {
+		runs = append(runs, []string{"lock", "--spec", specPath, "--cache-dir", cacheDir, "--output", output})
+	}
+	for _, args := range runs {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
+			!strings.Contains(stderr.String(), "a lock cannot replace its input") {
+			t.Fatalf("args %v: code=%d stdout=%q stderr=%q", args, code, stdout.String(), stderr.String())
+		}
+	}
+	if data, err := os.ReadFile(specPath); err != nil || string(data) != text {
+		t.Fatalf("spec changed: %v %q", err, data)
+	}
+	if _, err := os.Stat(filepath.Join(specDir, "image.lock.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("lock written into the spec-dir-rooted catalogue: %v", err)
+	}
+	// An output outside the declared tree is still allowed and publishes there.
+	outside := filepath.Join(dir, "outside.lock.yaml")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"lock", "--spec", specPath, "--cache-dir", cacheDir,
+		"--output", outside}, &stdout, &stderr); code != 0 {
+		t.Fatalf("outside output code=%d stderr=%q", code, stderr.String())
+	}
+	if data, err := os.ReadFile(outside); err != nil || !strings.Contains(string(data), "version:") {
+		t.Fatalf("outside lock missing: %v %q", err, data)
+	}
+}
+
+// The preflight guard and the final rename act on one resolved path. An output that
+// is a symlink to a file outside the declared inputs resolves to that target, and the
+// rename replaces the target, leaving the symlink itself in place.
+func TestRun_LockPublishesToResolvedOutputPath(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	specPath := filepath.Join(dir, "image.yaml")
+	text := `version: 1
+name: resolved
+image: example.invalid/resolved
+distro: ubuntu
+release: "26.04"
+platforms: [linux/amd64]
+`
+	if err := os.WriteFile(specPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(dir, "elsewhere")
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(targetDir, "lock.yaml")
+	if err := os.WriteFile(target, []byte("previous\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.lock.yaml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"lock", "--spec", specPath, "--cache-dir", filepath.Join(dir, "cache"),
+		"--output", link}, &stdout, &stderr); code != 0 {
+		t.Fatalf("lock code=%d stderr=%q", code, stderr.String())
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("output symlink was replaced: %v %v", info, err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || !strings.Contains(string(data), "version:") {
+		t.Fatalf("resolved target does not hold the lock: %v %q", err, data)
+	}
+}
+
 func TestRun_InspectMissingLock(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer

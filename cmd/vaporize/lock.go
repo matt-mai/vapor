@@ -130,6 +130,9 @@ func (options *lockOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) e
 	if err != nil {
 		return err
 	}
+	// Resolve the output once: the preflight guard and the final rename must act
+	// on the same path, so a symlinked component cannot make them diverge.
+	options.output = resolvePath(options.output)
 	loaded, err := spec.LoadSpec(options.specPath)
 	if err != nil {
 		return err
@@ -283,8 +286,10 @@ func streamAcquired(reporter *ui.Reporter) func(acquire.Acquired, int64) {
 // defaultSpecFile is the specification a command reads when none is named.
 // refuseInputOutput stops the lock from being published over a file the specification
 // declares as a local input. The rename would leave a lockfile where the next lock
-// expects a trust key, CA bundle, VEX document, artifact payload or catalogue, and a
-// lock written inside a declared catalogue tree changes the tree the next lock records.
+// expects a trust key, CA bundle, VEX document, artifact payload or catalogue. A lock
+// written inside a declared catalogue tree also joins that tree, changing what the next
+// lock snapshots, so no declared input is exempt — not even a catalogue rooted at the
+// specification directory itself.
 func (options *lockOptions) refuseInputOutput(specification *spec.Spec) error {
 	output := resolvePath(options.output)
 	specDir := resolvePath(filepath.Dir(options.specPath))
@@ -294,10 +299,7 @@ func (options *lockOptions) refuseInputOutput(specification *spec.Spec) error {
 			return fmt.Errorf("output %q is the declared local input %q; a lock cannot replace its input",
 				options.output, declared)
 		}
-		// A lock written inside a declared catalogue directory joins the tree the next
-		// lock records. The specification directory is exempt: the default lock lives
-		// there, and a catalogue declared as "." would otherwise refuse every default.
-		if input != specDir && strings.HasPrefix(output, input+string(filepath.Separator)) {
+		if strings.HasPrefix(output, input+string(filepath.Separator)) {
 			return fmt.Errorf("output %q is inside the declared local input %q; a lock cannot replace its input",
 				options.output, declared)
 		}
