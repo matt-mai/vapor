@@ -966,3 +966,108 @@ func TestCheck_RejectsExcessiveCopiedDynamicStrings(t *testing.T) {
 		t.Fatalf("error = %v, want no copied-strings limit", err)
 	}
 }
+
+// A section read as it lies has no compression claim, but the parser still reads it
+// in full: the section names are copied out of the name table while the file is
+// parsed, before any post-parse guard runs, and the dynamic section and its string
+// table are read by the preflight itself. A plain size beyond the limit is refused
+// for that reason, not left to a read that fails only after the fact.
+func TestCheck_RejectsUncompressedMetadataBeyondLimit(t *testing.T) {
+	const huge = 1 << 30
+	tests := []struct {
+		name   string
+		object func(t *testing.T) []byte
+	}{
+		{
+			name: "section name table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				// Section 3 is .shstrtab, the last section header of the object.
+				shdr := uint64(len(out)) - 64
+				binary.LittleEndian.PutUint64(out[shdr+32:], huge)
+				return out
+			},
+		},
+		{
+			name: "dynamic section",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}})
+				// Section 1 is .dynamic.
+				shdr := shoffOf(out) + 1*64
+				binary.LittleEndian.PutUint64(out[shdr+32:], huge)
+				return out
+			},
+		},
+		{
+			name: "dynamic string table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}})
+				// Section 2 is .dynstr, which .dynamic links to.
+				shdr := shoffOf(out) + 2*64
+				binary.LittleEndian.PutUint64(out[shdr+32:], huge)
+				return out
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := vfs.New()
+			add(t, tree, "/usr/bin/app", tc.object(t))
+			err := closure.Check(tree, "linux/amd64")
+			if err == nil || !strings.Contains(err.Error(), "uncompressed ELF metadata exceeds the size limit") {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}
+
+// unterminatedStrings rewrites a test object so that every string after the first
+// byte of its dynamic string table runs to the table's end without a terminator,
+// and points every dynamic entry at that first string, so each entry scans the
+// whole table instead of stopping at a NUL.
+func unterminatedStrings(t *testing.T, nameLen int) []byte {
+	t.Helper()
+	out := build(t, elfSpec{needed: []string{strings.Repeat("a", nameLen), "b"}})
+	dynamicOff := sectionOffset(out, 1)
+	// The second DT_NEEDED and the terminating DT_NULL both name the first string.
+	binary.LittleEndian.PutUint64(out[dynamicOff+16+8:], 1)
+	binary.LittleEndian.PutUint64(out[dynamicOff+32:], dynNeeded)
+	binary.LittleEndian.PutUint64(out[dynamicOff+32+8:], 1)
+	dynstrOff := sectionOffset(out, 2)
+	dynstrSize := binary.LittleEndian.Uint64(out[shoffOf(out)+2*64+32:])
+	for i := dynstrOff + 1; i < dynstrOff+dynstrSize; i++ {
+		if out[i] == 0 {
+			out[i] = 'a'
+		}
+	}
+	return out
+}
+
+func shoffOf(out []byte) uint64 { return binary.LittleEndian.Uint64(out[40:]) }
+
+// A dynamic string table whose strings never terminate makes every string entry
+// rescan the table to its end, so the scan work is bounded like the copies rather
+// than trusted: three entries over a full-size table scan far more than the work
+// limit while copying nothing.
+func TestCheck_RejectsExcessiveDynamicStringScan(t *testing.T) {
+	// The string table fills the whole size limit, and all three string entries
+	// point at its first byte, whose string has no terminator any more.
+	tree := vfs.New()
+	add(t, tree, "/usr/bin/app", unterminatedStrings(t, 8<<20-4))
+	err := closure.Check(tree, "linux/amd64")
+	if err == nil || !strings.Contains(err.Error(), "dynamic string scan exceeds the work limit") {
+		t.Fatalf("error = %v", err)
+	}
+
+	// The same shape whose scans stay within the work limit is not refused for
+	// this reason.
+	tree = vfs.New()
+	add(t, tree, "/usr/bin/app", unterminatedStrings(t, 4<<20-4))
+	err = closure.Check(tree, "linux/amd64")
+	if err != nil && strings.Contains(err.Error(), "dynamic string scan exceeds the work limit") {
+		t.Fatalf("error = %v, want no scan-work limit", err)
+	}
+}

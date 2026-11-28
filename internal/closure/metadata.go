@@ -19,12 +19,27 @@ import (
 // failure. No image ships a name table or dynamic string table this large.
 const maxMetadataSize = 8 << 20
 
-// errMetadataLimit is the reason a section's claim is refused.
+// errMetadataLimit is the reason a section's compressed claim is refused.
 var errMetadataLimit = errors.New("compressed ELF metadata exceeds the size limit")
+
+// errMetadataReadLimit is the reason a section read as it lies, without a
+// compression claim, is refused.
+var errMetadataReadLimit = errors.New("uncompressed ELF metadata exceeds the size limit")
 
 // errDynamicStringsLimit is the reason an object is refused when the dynamic strings
 // it would copy together exceed the size limit.
 var errDynamicStringsLimit = errors.New("copied dynamic strings exceed the size limit")
+
+// errDynamicScanLimit is the reason an object is refused when the preflight's search
+// for the end of its dynamic strings would scan more than maxStringScanWork bytes.
+var errDynamicScanLimit = errors.New("dynamic string scan exceeds the work limit")
+
+// maxStringScanWork bounds the total bytes spent looking for the terminator of the
+// dynamic strings. Every string entry scans the table from its own offset, so a
+// table whose strings never terminate makes each entry rescan to the table's end;
+// the total is capped instead of trusted. A table of terminated strings scans at
+// most its copied total plus one byte per entry, which stays well under this.
+const maxStringScanWork = 2 * maxMetadataSize
 
 // zlibMagic begins a legacy-compressed section: "ZLIB" followed by the uncompressed
 // size as a big-endian uint64. debug/elf applies it to sections named .zdebug*.
@@ -154,16 +169,20 @@ func zlibClaimAt(data io.ReaderAt, offset int64) (uint64, bool) {
 	return binary.BigEndian.Uint64(header[4:]), true
 }
 
-// expansion refuses a compressed section whose data claims more than
-// maxMetadataSize uncompressed bytes. Both compression forms are read from the raw
-// bytes, because debug/elf only exposes a claim after it has already expanded the
+// expansion refuses a section whose read debug/elf would make grow past
+// maxMetadataSize bytes. Both compression forms are read from the raw bytes,
+// because debug/elf only exposes a claim after it has already expanded the
 // section. The name is not available here — for the section name table it is the
 // content being checked — and a valid string table begins with a NUL byte, so the
-// magic alone identifies the legacy form. An unreadable header is left for
-// debug/elf to report.
+// magic alone identifies the legacy form. A section read as it lies has no claim,
+// so its own size is the bound. An unreadable header is left for debug/elf to
+// report.
 func (t table) expansion(data io.ReaderAt, section rawSection) error {
 	if section.flags&uint64(elf.SHF_COMPRESSED) != 0 {
 		return t.compressedHeader(data, section)
+	}
+	if section.size > maxMetadataSize {
+		return errMetadataReadLimit
 	}
 	if claim, ok := zlibClaimAt(data, section.offset); ok && claim > maxMetadataSize {
 		return errMetadataLimit
@@ -192,10 +211,11 @@ func (t table) compressedHeader(data io.ReaderAt, section rawSection) error {
 	return nil
 }
 
-// checkNameTableExpansion refuses an object whose section name table claims more than
-// maxMetadataSize uncompressed bytes. debug/elf expands that table while parsing, so
-// the claim is read from the raw section header: once the parsed file exists, the
-// expansion has already happened.
+// checkNameTableExpansion refuses an object whose section name table would be read
+// or expanded past maxMetadataSize bytes. debug/elf copies the section names out of
+// that table while parsing, before any post-parse guard runs, so both its plain
+// size and its compressed claim are bounded here, from the raw section header:
+// once the parsed file exists, the copies have already happened.
 func checkNameTableExpansion(data io.ReaderAt) error {
 	t, ok := readTable(data)
 	if !ok || t.offset == 0 {
@@ -236,11 +256,12 @@ func claimedExpansion(data io.ReaderAt, section *elf.Section) (uint64, bool) {
 }
 
 // checkDynamicExpansion refuses an object whose dynamic section, or the string table
-// it links to, claims more than maxMetadataSize uncompressed bytes, and whose copied
-// dynamic strings would together exceed the same limit. Both compression forms are
-// covered: the SHF_COMPRESSED header the parser reads, and the legacy "ZLIB" header
-// debug/elf applies to .zdebug sections. Parsing reads neither section, so this
-// runs on the parsed file and covers every later read of them.
+// it links to, is read past maxMetadataSize bytes or claims more than that when
+// expanded, and whose copied dynamic strings would together exceed the same limit.
+// Both compression forms are covered: the SHF_COMPRESSED header the parser reads, and
+// the legacy "ZLIB" header debug/elf applies to .zdebug sections. Parsing reads
+// neither section, so this runs on the parsed file and covers every later read of
+// them.
 func checkDynamicExpansion(data io.ReaderAt, file *elf.File) error {
 	dynamic := file.SectionByType(elf.SHT_DYNAMIC)
 	if dynamic == nil {
@@ -253,6 +274,11 @@ func checkDynamicExpansion(data io.ReaderAt, file *elf.File) error {
 	for _, section := range sections {
 		if claimed, ok := claimedExpansion(data, section); ok && claimed > maxMetadataSize {
 			return fmt.Errorf("%s: %w", section.Name, errMetadataLimit)
+		}
+		// A section read as it lies has no claim, so its own size bounds the read
+		// the preflight and every later reader would make of it.
+		if section.Flags&elf.SHF_COMPRESSED == 0 && section.Size > maxMetadataSize {
+			return fmt.Errorf("%s: %w", section.Name, errMetadataReadLimit)
 		}
 	}
 	if len(sections) == 2 {
@@ -272,10 +298,13 @@ func isStringDynTag(tag uint64) bool {
 }
 
 // checkDynamicStrings refuses an object whose copied dynamic strings would together
-// exceed maxMetadataSize. Each section is capped on its own above, but a dynamic
+// exceed maxMetadataSize, or whose search for their ends would scan more than
+// maxStringScanWork bytes. Each section is capped on its own above, but a dynamic
 // section may hold any number of string entries and each one copies a string out of
-// the linked table, so the per-section caps alone do not bound the total. A section
-// that cannot be read is left for the later read of it to report.
+// the linked table, so the per-section caps alone do not bound the total; each entry
+// also scans the table from its own offset, so an unterminated string is rescanned to
+// the table's end once per entry. A section that cannot be read is left for the
+// later read of it to report.
 func checkDynamicStrings(file *elf.File, dynamic, strtab *elf.Section) error {
 	entries, err := dynamic.Data()
 	if err != nil {
@@ -293,35 +322,55 @@ func checkDynamicStrings(file *elf.File, dynamic, strtab *elf.Section) error {
 		return nil
 	}
 	total := 0
+	scanned := 0
 	for len(entries) > 0 {
-		var tag, value uint64
-		if entrySize == 8 {
-			tag = uint64(file.ByteOrder.Uint32(entries[0:4]))
-			value = uint64(file.ByteOrder.Uint32(entries[4:8]))
-		} else {
-			tag = file.ByteOrder.Uint64(entries[0:8])
-			value = file.ByteOrder.Uint64(entries[8:16])
-		}
+		tag, value := dynEntry(file.ByteOrder, file.Class, entries)
 		entries = entries[entrySize:]
 		if !isStringDynTag(tag) {
 			continue
 		}
-		total += copiedStringLen(str, value)
-		if total > maxMetadataSize {
-			return fmt.Errorf("%s: %w", dynamic.Name, errDynamicStringsLimit)
+		var limitErr error
+		total, scanned, limitErr = accountString(str, value, total, scanned)
+		if limitErr != nil {
+			return fmt.Errorf("%s: %w", dynamic.Name, limitErr)
 		}
 	}
 	return nil
 }
 
+// dynEntry reads the tag and value of one dynamic entry of the object's class.
+func dynEntry(order binary.ByteOrder, class elf.Class, entries []byte) (tag, value uint64) {
+	if class == elf.ELFCLASS64 {
+		return order.Uint64(entries[0:8]), order.Uint64(entries[8:16])
+	}
+	return uint64(order.Uint32(entries[0:4])), uint64(order.Uint32(entries[4:8]))
+}
+
+// accountString adds one string entry's copy length and scan work to the running
+// totals and reports the limit the new totals exceed, if any.
+func accountString(table []byte, offset uint64, total, scanned int) (int, int, error) {
+	length, work := copiedStringLen(table, offset)
+	scanned += work
+	if scanned > maxStringScanWork {
+		return 0, 0, errDynamicScanLimit
+	}
+	total += length
+	if total > maxMetadataSize {
+		return 0, 0, errDynamicStringsLimit
+	}
+	return total, scanned, nil
+}
+
 // copiedStringLen is the length of the string a read of the table at the given
-// offset would copy, or zero when it would copy none.
-func copiedStringLen(table []byte, offset uint64) int {
+// offset would copy, or zero when it would copy none, and the bytes the search for
+// its terminator scanned, which runs to the table's end for an unterminated string.
+func copiedStringLen(table []byte, offset uint64) (length, scanned int) {
 	if offset >= uint64(len(table)) {
-		return 0
+		return 0, 0
 	}
-	if end := bytes.IndexByte(table[offset:], 0); end >= 0 {
-		return end
+	rest := table[offset:]
+	if end := bytes.IndexByte(rest, 0); end >= 0 {
+		return end, end + 1
 	}
-	return 0
+	return 0, len(rest)
 }
