@@ -104,6 +104,29 @@ func TestParsePackagesSource(t *testing.T) {
 	}
 }
 
+// A filtered parse retains only the accepted records, so a caller that asks for a
+// handful of selections does not materialize every stanza the index holds.
+func TestParsePackagesFiltered(t *testing.T) {
+	index := deb.Index{Component: "main", Architecture: "amd64"}
+	data := validPackage + "\n" + allPackage + "\n" +
+		strings.ReplaceAll(validPackage, "Package: demo", "Package: third")
+	packages, err := deb.ParsePackagesFiltered([]byte(data), &index, "resolute", func(pkg deb.Package) bool {
+		return pkg.Name == "demo"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packages) != 1 || packages[0].Name != "demo" || packages[0].Version != "1.0-1" {
+		t.Fatalf("filtered packages = %+v", packages)
+	}
+	// A filter that accepts nothing still validates every stanza.
+	if packages, err := deb.ParsePackagesFiltered([]byte(data), &index, "resolute", func(deb.Package) bool {
+		return false
+	}); err != nil || len(packages) != 0 {
+		t.Fatalf("filtered packages = %d, error = %v", len(packages), err)
+	}
+}
+
 func TestParsePackagesPreservesOrder(t *testing.T) {
 	index := deb.Index{Component: "main", Architecture: "amd64"}
 	data := strings.ReplaceAll(validPackage, "Package: demo", "Package: zeta") + "\n" +

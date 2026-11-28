@@ -35,6 +35,27 @@ func TestCatalogCandidateBound(t *testing.T) {
 	}
 }
 
+// The candidate cap is charged as each record is admitted, not after a whole
+// index's candidates were allocated, so the cap fires at the record that crosses
+// it — before that record is decoded — and spans indexes.
+func TestCatalogCandidateBoundChargedDuringInsertion(t *testing.T) {
+	// The third record is malformed; the cap must still win because it is charged
+	// before the record is decoded and inserted.
+	bad := capPackage("cc")
+	bad.Version = "!!"
+	_, err := newCatalog(capIndex(capPackage("aa"), capPackage("bb"), bad), nil,
+		catalogLimits{candidates: 2, providers: 10})
+	if err == nil || !strings.Contains(err.Error(), "exceed 2 candidates") {
+		t.Fatalf("candidate bound error = %v, want the cap to fire during insertion", err)
+	}
+	// The first candidate of the second index crosses the cap.
+	first, second := capIndex(capPackage("aa"), capPackage("bb")), capIndex(capPackage("cc"), capPackage("dd"))
+	_, err = newCatalog([]Index{first[0], second[0]}, nil, catalogLimits{candidates: 3, providers: 10})
+	if err == nil || !strings.Contains(err.Error(), "exceed 3 candidates") {
+		t.Fatalf("candidate bound error = %v, want the cap to span indexes", err)
+	}
+}
+
 // Provider edges are counted as they are added, so a candidate set that stays under
 // the candidate bound cannot multiply into an unbounded virtual-name index.
 func TestCatalogProviderBound(t *testing.T) {

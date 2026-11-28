@@ -114,7 +114,7 @@ func verifyRepository(locked *lock.Repository, blobs BlobStore,
 		return errors.New("release valid-until does not match locked evidence")
 	}
 	for _, entry := range locked.Indexes {
-		candidates, err := verifyIndexEntry(locked, &release.Metadata, blobs, entry)
+		candidates, err := verifyIndexEntry(locked, &release.Metadata, blobs, entry, remaining)
 		if err != nil {
 			return err
 		}
@@ -186,7 +186,11 @@ func verifyDetachedRelease(release []byte, signature *lock.Content, keys []deb.P
 	return deb.VerifyDetachedRelease(release, raw, keys, deb.VerifyOptions{Policy: deb.IgnoreExpiry, Accepted: recorded})
 }
 
-func verifyIndexEntry(locked *lock.Repository, release *deb.Release, blobs BlobStore, entry lock.Index) ([]deb.Package, error) {
+// verifyIndexEntry replays one locked index, retaining only the records the lock
+// asked about: the index is the attacker-controlled input, so replay must not
+// materialize every stanza it holds before filtering.
+func verifyIndexEntry(locked *lock.Repository, release *deb.Release, blobs BlobStore,
+	entry lock.Index, remaining *selections) ([]deb.Package, error) {
 	format, ok := indexFormat(entry.Path, entry.Component, locked.Architecture)
 	if !ok {
 		return nil, fmt.Errorf("index path %q is not canonical", entry.Path)
@@ -214,7 +218,9 @@ func verifyIndexEntry(locked *lock.Repository, release *deb.Release, blobs BlobS
 	if err != nil {
 		return nil, fmt.Errorf("index %q: %w", entry.Path, err)
 	}
-	candidates, err := deb.ParsePackages(decompressed, &index, locked.Suite)
+	candidates, err := deb.ParsePackagesFiltered(decompressed, &index, locked.Suite, func(pkg deb.Package) bool {
+		return remaining.wants(locked.ID, &pkg)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("index %q: %w", entry.Path, err)
 	}

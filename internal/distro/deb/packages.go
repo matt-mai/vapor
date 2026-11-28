@@ -77,25 +77,38 @@ type Package struct {
 // A stanza is decoded and appended as soon as it ends, so a malformed record fails
 // before the rest of the index is decoded rather than after it is retained.
 func ParsePackages(data []byte, index *Index, suite string) ([]Package, error) {
-	return parsePackages(data, index, suite, MaxPackageStanzas)
+	return parsePackages(data, index, suite, MaxPackageStanzas, nil)
+}
+
+// ParsePackagesFiltered decodes a verified Packages index like ParsePackages, but
+// retains only the records keep accepts. Every stanza is still validated and counts
+// toward the stanza bound; only retention is filtered. Replay uses it to hold the
+// locked selections rather than the whole index, so the retained memory follows
+// what the lock asked for instead of what an attacker-controlled index contains.
+func ParsePackagesFiltered(data []byte, index *Index, suite string, keep func(Package) bool) ([]Package, error) {
+	return parsePackages(data, index, suite, MaxPackageStanzas, keep)
 }
 
 // parsePackages is ParsePackages with an explicit stanza bound, so the bound can be
-// reached without building a million-record index.
-func parsePackages(data []byte, index *Index, suite string, maxStanzas int) ([]Package, error) {
+// reached without building a million-record index. A nil keep retains every record.
+func parsePackages(data []byte, index *Index, suite string, maxStanzas int, keep func(Package) bool) ([]Package, error) {
 	if suite == "" || index.Component == "" || index.Architecture == "" {
 		return nil, errors.New("package index origin is incomplete")
 	}
 	var packages []Package
+	decoded := 0
 	err := scanPackageStanzas(data, func(fields map[string]string) error {
-		if len(packages) >= maxStanzas {
+		decoded++
+		if decoded > maxStanzas {
 			return fmt.Errorf("package index exceeds %d stanzas", maxStanzas)
 		}
 		pkg, err := packageFromFields(fields, index, suite)
 		if err != nil {
 			return err
 		}
-		packages = append(packages, pkg)
+		if keep == nil || keep(pkg) {
+			packages = append(packages, pkg)
+		}
 		return nil
 	})
 	if err != nil {

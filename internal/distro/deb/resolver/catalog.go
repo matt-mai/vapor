@@ -108,13 +108,8 @@ func retainIndexes(indexes []Index, platform, architecture string, limit int) (m
 	packages := make(map[string][]*Candidate)
 	retained := 0
 	for i := range indexes {
-		added, err := addIndex(packages, &indexes[i], platform, architecture)
-		if err != nil {
+		if err := addIndex(packages, &indexes[i], platform, architecture, &retained, limit); err != nil {
 			return nil, err
-		}
-		retained += added
-		if retained > limit {
-			return nil, fmt.Errorf("package indexes exceed %d candidates", limit)
 		}
 	}
 	return packages, nil
@@ -131,27 +126,32 @@ func catalogHeader(indexes []Index) (string, string, error) {
 	return platform, architecture, nil
 }
 
-func addIndex(packages map[string][]*Candidate, index *Index, platform, architecture string) (int, error) {
+// addIndex charges the candidate bound as each record is admitted, the way
+// addProvides charges provider edges, so a hostile index is rejected at the cap
+// instead of after a whole index's candidates were allocated and inserted.
+func addIndex(packages map[string][]*Candidate, index *Index, platform, architecture string, retained *int, limit int) error {
 	if index.Repository == "" {
-		return 0, errors.New("candidate index has no repository name")
+		return errors.New("candidate index has no repository name")
 	}
 	if index.Platform != platform || index.Architecture != architecture {
-		return 0, errors.New("candidate indexes must share one platform and native architecture")
+		return errors.New("candidate indexes must share one platform and native architecture")
 	}
-	added := 0
 	for i := range index.Packages {
 		pkg := &index.Packages[i]
 		if !inScope(index.Scope, pkg.Name) {
 			continue
 		}
+		*retained++
+		if *retained > limit {
+			return fmt.Errorf("package indexes exceed %d candidates", limit)
+		}
 		candidate, err := newCandidate(pkg, index.Repository, index.Priority, architecture)
 		if err != nil {
-			return 0, fmt.Errorf("repository %q: %w", index.Repository, err)
+			return fmt.Errorf("repository %q: %w", index.Repository, err)
 		}
 		packages[pkg.Name] = append(packages[pkg.Name], &candidate)
-		added++
 	}
-	return added, nil
+	return nil
 }
 
 // inScope reports whether an index may supply the name. An empty scope admits every
