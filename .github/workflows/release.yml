@@ -9,25 +9,62 @@ permissions:
   contents: read
 
 jobs:
-  # CI already gates every commit on main (the branch ruleset requires the test,
-  # lint and e2e checks), so releasing only has to confirm the tag names a commit
-  # that went through it. A tag can point anywhere, so a commit outside main is
-  # refused: no CI run ever covered it.
+  # This is the only job with write access, so it proves for itself that the exact
+  # tagged commit passed CI instead of assuming a branch ruleset did it. A ruleset
+  # lives outside the repository and can be edited away without a review, and a tag
+  # can point anywhere, so both the main ancestry and the checks of that commit are
+  # read back from GitHub.
   publish:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Reading the ci runs and jobs back needs the actions scope; without it the
+      # release API calls are denied and no release can ship.
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: |
+      - name: Require a successful CI run for the tagged commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          fail() { echo "release refused: $*" >&2; exit 1; }
+
+          # A commit outside main never went through the main branch workflow, so
+          # there is no run to judge.
           git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "$GITHUB_REF_NAME is not on main, so no CI run covers it" >&2
-            exit 1
-          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            fail "$GITHUB_REF_NAME is not on main"
+
+          # Judges the ci workflow by file, not by a name any other workflow could
+          # reuse, and the newest run for this exact commit. A manual dispatch counts
+          # too: a commit that changed only documentation starts no push run.
+          run=$(gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" \
+            --jq 'first(.workflow_runs[]
+              | select(.event == "push" or .event == "workflow_dispatch")
+              | .id) // empty')
+          [ -n "$run" ] || fail "no ci run covers $GITHUB_SHA"
+
+          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+            --jq '"\(.status)/\(.conclusion)"')
+          [ "$state" = completed/success ] ||
+            fail "ci run $run for $GITHUB_SHA is $state; tag a commit whose main run has finished green"
+
+          # The jobs that gate a release. Renaming one, or dropping it from the
+          # workflow, refuses every release until this list is updated.
+          mandatory="lint test e2e-debian"
+          jobs=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
+            --jq '.jobs[] | "\(.name) \(.conclusion)"')
+          for name in $mandatory; do
+            line=$(printf '%s\n' "$jobs" | grep -E "^$name " || true)
+            [ -n "$line" ] || fail "ci run $run has no '$name' job"
+            [ "${line#* }" = success ] ||
+              fail "ci job '$name' concluded '${line#* }' in run $run"
+          done
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

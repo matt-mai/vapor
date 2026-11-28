@@ -69,6 +69,7 @@ jobs:
           bash testdata/e2e/catalogue_test.sh
           bash testdata/e2e/check-filesystem_test.sh
           bash testdata/e2e/check-tarball_test.sh
+          bash testdata/e2e/release-gate_test.sh
       - name: Test the attestation checker against mock statements
         run: python3 testdata/e2e/attestations_test.py
 

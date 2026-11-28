@@ -5,10 +5,43 @@ title: Releases
 # Releases
 
 A release is a git tag on `main`, pushed. The workflow in
-`.github/workflows/release.yml` runs the tests, then GoReleaser builds the
-binaries, writes the archives and checksums, and publishes them as a GitHub
-release. Pull requests are gated separately by `.github/workflows/ci.yml`, which
-runs the lint and race-test jobs without publishing anything.
+`.github/workflows/release.yml` first proves that the exact tagged commit passed
+CI, then GoReleaser builds the binaries, writes the archives and checksums, and
+publishes them as a GitHub release. Pull requests are gated separately by
+`.github/workflows/ci.yml`, which runs the lint and race-test jobs without
+publishing anything.
+
+## What the release workflow verifies
+
+Publishing is the only step with write access, so it does not rely on a GitHub
+ruleset or on the tag having been pushed carefully. Before GoReleaser runs, the
+workflow reads the CI results back from GitHub and refuses the release unless all
+of this holds:
+
+- The tagged commit is an ancestor of `origin/main`.
+- The newest `ci` run for that exact commit, started by a push or by hand, has
+  finished successfully.
+- That run contains a successful `lint`, `test` and `e2e-debian` job.
+
+The three job names are the release gate. Renaming a job in `ci.yml`, or removing
+one, refuses every release until the list inside `release.yml` matches again, so a
+quietly weakened CI cannot ship a release.
+
+A commit whose CI is still running also refuses the release. Wait for the check to
+finish, then move the tag to the same commit and push it again:
+
+```bash
+git tag -f v1.2.3
+git push --force origin v1.2.3
+```
+
+A documentation-only commit starts no CI run on its own, because `ci.yml` ignores
+changes to anything a build does not read. If such a commit ever needs to be
+released, run the `ci` workflow on `main` by hand first, then tag it.
+
+Do not tag an older commit that only had its `lint` and `test` jobs finish. The
+Debian images run on main only, so a commit that never ran them cannot be
+released.
 
 ## What a release contains
 
@@ -39,7 +72,8 @@ The tag push is the only trigger. A tag that does not look like `vX.Y.Z` still
 starts the workflow, so tag deliberately.
 
 The workflow needs no secrets beyond the repository token it is given: it only
-writes a release on the repository it runs in. Every action is pinned by commit
+writes a release on the repository it runs in, and reads its own CI results with
+the same token. Every action is pinned by commit
 SHA and both tool versions are pinned outright, so a release rebuilds with the
 same tools it used before.
 
