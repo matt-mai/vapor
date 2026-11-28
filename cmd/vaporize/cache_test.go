@@ -193,6 +193,48 @@ func TestRun_CacheGCSkipsANamedPipeLock(t *testing.T) {
 	}
 }
 
+// TestRun_CacheGCDiscoversASymlinkedLock links a lock by symlink, the way a shared
+// checkout names the same lock, and plants a symlink to a FIFO beside it. Discovery
+// must follow the link to the regular lock — the lock loader accepts it — while the
+// link to the pipe is skipped without stalling the sweep on the exclusive GC guard.
+func TestRun_CacheGCDiscoversASymlinkedLock(t *testing.T) {
+	workspace := newGCWorkspaceFor(t, t.TempDir())
+	t.Chdir(workspace.dir)
+	garbage := workspace.addGarbageBlob(t, "garbage\n")
+	if err := os.Symlink("image.lock.yaml", filepath.Join(workspace.dir, "linked.lock.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(workspace.dir, "pipe.lock.yaml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("pipe.lock.yaml", filepath.Join(workspace.dir, "pipelink.lock.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run([]string{"cache", "gc", "--cache-dir", workspace.cacheDir, "--apply"}, &stdout, &stderr)
+	}()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "referenced by 2 lock files") {
+			t.Fatalf("stdout = %q", stdout.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("cache gc blocked on a symlinked named pipe lock")
+	}
+	if _, err := os.Lstat(filepath.Join(workspace.cacheDir, "sha256", garbage[:2], garbage)); !os.IsNotExist(err) {
+		t.Fatalf("garbage blob survived --apply: %v", err)
+	}
+	kept := filepath.Join(workspace.cacheDir, "sha256", workspace.digest[:2], workspace.digest)
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("blob referenced through the symlinked lock was deleted: %v", err)
+	}
+}
+
 func TestRun_CacheGCCannotSweepWhileLockPublishes(t *testing.T) {
 	fixture := newBuildFixture(t)
 	t.Chdir(fixture.dir)

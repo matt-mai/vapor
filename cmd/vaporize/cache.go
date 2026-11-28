@@ -464,9 +464,7 @@ func collectLockPaths(args []string) ([]string, error) {
 }
 
 // walkLockPaths lists the locks below the working directory, skipping hidden
-// directories so a checkout's git and tool state is not walked. Only regular
-// files are collected: a named pipe with a lock suffix would otherwise stall the
-// sweep while it holds the exclusive GC guard.
+// directories so a checkout's git and tool state is not walked.
 func walkLockPaths() ([]string, error) {
 	var found []string
 	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, walkErr error) error {
@@ -479,7 +477,7 @@ func walkLockPaths() ([]string, error) {
 			}
 			return nil
 		}
-		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".lock.yaml") {
+		if isLockEntry(path, entry) {
 			found = append(found, filepath.ToSlash(path))
 		}
 		return nil
@@ -488,6 +486,27 @@ func walkLockPaths() ([]string, error) {
 		return nil, fmt.Errorf("find locks: %w", err)
 	}
 	return found, nil
+}
+
+// isLockEntry reports whether a walked entry is a lock to collect: a regular file
+// with the lock suffix, or a symlink whose target is a regular file, because the
+// lock loader opens through symlinks and dropping them would let GC sweep blobs
+// the lock still references. Anything else is skipped, so a named pipe with a
+// lock suffix cannot stall the sweep while it holds the exclusive GC guard. Stat
+// follows the symlink but never opens the target, so a link to a pipe or device
+// is rejected here without blocking.
+func isLockEntry(path string, entry fs.DirEntry) bool {
+	if !strings.HasSuffix(entry.Name(), ".lock.yaml") {
+		return false
+	}
+	if entry.Type().IsRegular() {
+		return true
+	}
+	if entry.Type()&fs.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // markedBlobs is every digest one lock references, plus the number of references the
