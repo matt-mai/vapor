@@ -98,7 +98,7 @@ func TestVerifyLockfile_EmptyArtifact(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded, err := decodeLockfile(data)
+		decoded, err := decodeLockfileWithLimit(data, MaxLockfileSize)
 		if err != nil {
 			t.Fatal(err)
 		}

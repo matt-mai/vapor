@@ -213,10 +213,10 @@ is refused even though both keys are reviewed.
 - No private-key packets.
 - No short fingerprints, no duplicates.
 
-`deb.ParseKeyring` additionally requires exactly one primary key in a snapshot while
+`deb.LoadTrustedKeys` additionally requires exactly one primary key in a snapshot while
 keeping its bound subkeys, because a Debian archive signs with a subkey. A snapshot
 with a second primary key is refused: the shipped bytes must be the reviewed key and
-nothing else. Refusing short IDs is the difference between "the publisher signed this"
+nothing else. The same rule pins the reviewed Debian snapshots the tests check. Refusing short IDs is the difference between "the publisher signed this"
 and "someone with a related key signed this". Catalogue keys are proposed material,
 not trust: including a key in an untrusted catalogue does not make it trusted.
 

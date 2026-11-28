@@ -1,12 +1,15 @@
 package debian_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/ProtonMail/go-crypto/openpgp"
 
 	"github.com/matt-mai/vapor/internal/distro/deb"
 )
@@ -91,17 +94,21 @@ func TestTrustSnapshots(t *testing.T) {
 		for _, snapshot := range snapshots {
 			// Exactly one primary key and no private material, so the shipped
 			// bytes are what was reviewed.
-			key, err := deb.ParseKeyring(snapshot.Data)
+			keys, err := deb.LoadTrustedKeys(snapshot.Data, snapshot.Fingerprints)
 			if err != nil {
 				t.Fatalf("New(%q) snapshot: %v", release, err)
 			}
-			if key.Fingerprint != snapshot.Fingerprints[0] {
-				t.Fatalf("snapshot fingerprint %s, key is %s", snapshot.Fingerprints[0], key.Fingerprint)
+			if len(keys) != 1 || keys[0].Fingerprint != snapshot.Fingerprints[0] {
+				t.Fatalf("snapshot %v kept keys %+v", snapshot.Fingerprints, keys)
+			}
+			entities, err := openpgp.ReadArmoredKeyRing(bytes.NewReader(snapshot.Data))
+			if err != nil || len(entities) != 1 {
+				t.Fatalf("New(%q) snapshot holds %d keys: %v", release, len(entities), err)
 			}
 			// A release is signed by a subkey, so a snapshot without one could
 			// not authenticate anything.
-			if len(key.Entity.Subkeys) == 0 {
-				t.Fatalf("New(%q) key %s kept no signing subkey", release, key.Fingerprint)
+			if len(keys[0].Entity.Subkeys) == 0 {
+				t.Fatalf("New(%q) key %s kept no signing subkey", release, keys[0].Fingerprint)
 			}
 		}
 	}

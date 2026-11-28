@@ -34,7 +34,7 @@ func TestDecodeLockfile_Strict(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			lock, err := decodeLockfile([]byte(tt.content))
+			lock, err := decodeLockfileWithLimit([]byte(tt.content), MaxLockfileSize)
 			if err == nil || lock != nil || !strings.Contains(err.Error(), tt.message) {
 				t.Fatalf("want nil lock and %q error, got %#v, %v", tt.message, lock, err)
 			}
@@ -70,7 +70,7 @@ func TestDecodeLockfile_DuplicateRecords(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeLockfile(data); err == nil {
+			if _, err := decodeLockfileWithLimit(data, MaxLockfileSize); err == nil {
 				t.Fatal("duplicate record accepted")
 			}
 		})
@@ -100,7 +100,7 @@ func TestDecodeLockfile_ReorderedMappings(t *testing.T) {
 		"version: 1",
 		"",
 	}, "\n")
-	decoded, err := decodeLockfile([]byte(reordered))
+	decoded, err := decodeLockfileWithLimit([]byte(reordered), MaxLockfileSize)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -30,14 +30,11 @@ type RepositoryPolicy interface {
 	PackageScope(name string) []string
 }
 
-// Repositories authenticates cached repository evidence and checks that the
-// locked package selections match it. It does not read package archives, fetch,
-// resolve or evaluate freshness.
-func Repositories(lockfile *lock.Lockfile, blobs BlobStore) error {
-	return RepositoriesWithPolicy(lockfile, blobs, nil)
-}
-
-// RepositoriesWithPolicy replays the release matching rules used at acquisition.
+// RepositoriesWithPolicy authenticates cached repository evidence and checks that the
+// locked package selections match it, replaying the release matching rules used at
+// acquisition. A nil policy matches the signed Suite without component prefixes and
+// admits every name. It does not read package archives, fetch, resolve or evaluate
+// freshness.
 func RepositoriesWithPolicy(lockfile *lock.Lockfile, blobs BlobStore,
 	policy RepositoryPolicy,
 ) error {

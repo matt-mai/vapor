@@ -74,9 +74,9 @@ another is worse than no lock.
 
 ## Audit
 
-`locking.Audit` proves the lock can be built from what is in the cache, without the
-network. It does this by replaying the evidence and then opening every blob the lock
-references.
+`locking.AuditWithPolicy` proves the lock can be built from what is in the cache,
+without the network. It does this by replaying the evidence and then opening every blob
+the lock references.
 
 `locking.Blobs` lists every cache entry a lock references, and the audit reads exactly
 that list: it is the single enumeration of "what this lock needs". `vaporize cache gc`

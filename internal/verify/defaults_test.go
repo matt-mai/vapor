@@ -80,7 +80,7 @@ public-keys:
 	if _, openErr := builder.Open(t.Context(), inputs); openErr != nil {
 		t.Fatalf("build refused the locked Apps key: %v", openErr)
 	}
-	if evidenceErr := verify.Repositories(locked, signed.cache); evidenceErr != nil {
+	if evidenceErr := verify.RepositoriesWithPolicy(locked, signed.cache, nil); evidenceErr != nil {
 		t.Fatalf("offline evidence: %v", evidenceErr)
 	}
 

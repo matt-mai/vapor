@@ -367,19 +367,19 @@ func TestVerifyRepositoriesAuthenticatesPackageSelections(t *testing.T) {
 	signed.lock.Slices = []lock.Slice{{
 		Package: "demo", Version: "1.0-1", Architecture: "amd64", Repository: repo, Content: content,
 	}}
-	if err := verify.Repositories(signed.lock, signed.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err != nil {
 		t.Fatalf("matching selections rejected: %v", err)
 	}
 
 	const missing = "payload is not present in its authenticated repository index"
 	signed.lock.Packages[0].Content.Size++
-	if err := verify.Repositories(signed.lock, signed.cache); err == nil ||
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil ||
 		!strings.Contains(err.Error(), `package "demo": `+missing) {
 		t.Fatalf("expected whole package evidence rejection, got %v", err)
 	}
 	signed.lock.Packages[0].Content = content
 	signed.lock.Slices[0].Content.SHA256 = strings.Repeat("b", 64)
-	if err := verify.Repositories(signed.lock, signed.cache); err == nil ||
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil ||
 		!strings.Contains(err.Error(), `slice "demo": `+missing) {
 		t.Fatalf("expected slice evidence rejection, got %v", err)
 	}
@@ -401,20 +401,20 @@ func TestVerifyRepositoriesAuthenticatesSourcePackage(t *testing.T) {
 		Package: "demo", Version: "1.0-1", Architecture: "amd64", Source: "demo-src",
 		Repository: repo, Content: content,
 	}}
-	if err := verify.Repositories(signed.lock, signed.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err != nil {
 		t.Fatalf("matching selections rejected: %v", err)
 	}
 
 	// The payload still matches, so only the source name can name the fault.
 	const wrongSource = "source \"other-src\" does not match its authenticated repository index"
 	signed.lock.Packages[0].Source = "other-src"
-	if err := verify.Repositories(signed.lock, signed.cache); err == nil ||
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil ||
 		!strings.Contains(err.Error(), `package "demo": `+wrongSource) {
 		t.Fatalf("expected whole package source rejection, got %v", err)
 	}
 	signed.lock.Packages[0].Source = "demo-src"
 	signed.lock.Slices[0].Source = ""
-	if err := verify.Repositories(signed.lock, signed.cache); err == nil ||
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil ||
 		!strings.Contains(err.Error(), `slice "demo": source "" does not match`) {
 		t.Fatalf("expected slice source rejection, got %v", err)
 	}
@@ -453,7 +453,7 @@ func TestVerifyRepositoriesChecksFinalIndexAfterMatchingSelections(t *testing.T)
 			second.Indexes = []lock.Index{index, last}
 			signed.lock.Repositories = []lock.Repository{repository, second}
 
-			err := verify.Repositories(signed.lock, signed.cache)
+			err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil)
 			if test.name == "valid" && err != nil {
 				t.Fatal(err)
 			}
@@ -467,7 +467,7 @@ func TestVerifyRepositoriesChecksFinalIndexAfterMatchingSelections(t *testing.T)
 func TestVerifyRepositoriesInRelease(t *testing.T) {
 	first, _ := keys(t)
 	signed := newFixture(t, fixtureOptions{signer: first})
-	if err := verify.Repositories(signed.lock, signed.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -475,7 +475,7 @@ func TestVerifyRepositoriesInRelease(t *testing.T) {
 func TestVerifyRepositoriesDetachedRelease(t *testing.T) {
 	first, _ := keys(t)
 	signed := newFixture(t, fixtureOptions{format: deb.ReleaseFormatDetached, signer: first})
-	if err := verify.Repositories(signed.lock, signed.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -483,7 +483,7 @@ func TestVerifyRepositoriesDetachedRelease(t *testing.T) {
 func TestVerifyRepositoriesReplaysOldExpiry(t *testing.T) {
 	first, _ := keys(t)
 	signed := newFixture(t, fixtureOptions{signer: first, validity: "Thu, 01 Jan 2004 00:00:00 UTC"})
-	if err := verify.Repositories(signed.lock, signed.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err != nil {
 		t.Fatalf("old valid lock did not replay: %v", err)
 	}
 }
@@ -500,7 +500,7 @@ func TestVerifyRepositoriesReplaysExpiredSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := newFixture(t, fixtureOptions{signer: entity, signerConfig: config})
-	if err := verify.Repositories(f.lock, f.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(f.lock, f.cache, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -513,7 +513,7 @@ func TestVerifyRepositoriesKeepsRecordedSigner(t *testing.T) {
 	signed := newFixture(t, fixtureOptions{
 		signer: first, countersign: second, prepend: true, recorded: []string{fingerprint(first)},
 	})
-	if err := verify.Repositories(signed.lock, signed.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -538,7 +538,7 @@ func TestVerifyRepositoriesKeepsExpiredRecordedSigner(t *testing.T) {
 		signer: expired, countersign: valid, prepend: true, signerConfig: config,
 		recorded: []string{fingerprint(expired)},
 	})
-	if err := verify.Repositories(signed.lock, signed.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err != nil {
 		t.Fatalf("expired recorded signer did not replay: %v", err)
 	}
 }
@@ -558,7 +558,7 @@ func TestVerifyRepositoriesRejectsTamperedEvidence(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			signed := newFixture(t, fixtureOptions{signer: first})
 			tamperBlob(t, signed.dir, tt.blob(signed))
-			if err := verify.Repositories(signed.lock, signed.cache); err == nil {
+			if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil {
 				t.Fatal("tampered evidence accepted")
 			}
 		})
@@ -568,7 +568,7 @@ func TestVerifyRepositoriesRejectsTamperedEvidence(t *testing.T) {
 func TestVerifyRepositoriesRejectsWrongSigner(t *testing.T) {
 	first, second := keys(t)
 	signed := newFixture(t, fixtureOptions{trusted: first, signer: second})
-	if err := verify.Repositories(signed.lock, signed.cache); err == nil ||
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil ||
 		!strings.Contains(err.Error(), "signature") {
 		t.Fatalf("wrong signer: %v", err)
 	}
@@ -596,7 +596,7 @@ func TestVerifyRepositoriesRejectsMismatchedLock(t *testing.T) {
 				signed = newFixture(t, fixtureOptions{format: deb.ReleaseFormatDetached, signer: first})
 			}
 			tt.mutate(signed)
-			if err := verify.Repositories(signed.lock, signed.cache); err == nil {
+			if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil {
 				t.Fatal("mismatched lock accepted")
 			}
 		})
@@ -624,7 +624,7 @@ func TestVerifyRepositoriesRedactsBlobErrors(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := verify.Repositories(signed.lock, test.store)
+			err := verify.RepositoriesWithPolicy(signed.lock, test.store, nil)
 			if err == nil {
 				t.Fatal("blob error accepted")
 			}
@@ -648,7 +648,7 @@ func TestVerifyRepositoriesRedactsCachePath(t *testing.T) {
 	if err := os.Remove(filepath.Join(signed.dir, "sha256", digest[:2], digest)); err != nil {
 		t.Fatal(err)
 	}
-	err := verify.Repositories(signed.lock, signed.cache)
+	err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil)
 	if err == nil {
 		t.Fatal("missing blob accepted")
 	}
@@ -687,7 +687,7 @@ func TestVerifyRepositoriesEmptyLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verify.Repositories(&lock.Lockfile{}, blobs); err != nil {
+	if err := verify.RepositoriesWithPolicy(&lock.Lockfile{}, blobs, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -696,7 +696,7 @@ func TestVerifyRepositoriesRejectsOversizedEvidence(t *testing.T) {
 	first, _ := keys(t)
 	signed := newFixture(t, fixtureOptions{signer: first})
 	signed.lock.Repositories[0].Release.Size = deb.MaxReleaseSize + 1
-	if err := verify.Repositories(signed.lock, signed.cache); err == nil ||
+	if err := verify.RepositoriesWithPolicy(signed.lock, signed.cache, nil); err == nil ||
 		!strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("oversized release: %v", err)
 	}
@@ -705,10 +705,10 @@ func TestVerifyRepositoriesRejectsOversizedEvidence(t *testing.T) {
 func TestVerifyRepositoriesRejectsNilArguments(t *testing.T) {
 	first, _ := keys(t)
 	signed := newFixture(t, fixtureOptions{signer: first})
-	if err := verify.Repositories(nil, signed.cache); err == nil {
+	if err := verify.RepositoriesWithPolicy(nil, signed.cache, nil); err == nil {
 		t.Fatal("nil lock accepted")
 	}
-	if err := verify.Repositories(signed.lock, nil); err == nil {
+	if err := verify.RepositoriesWithPolicy(signed.lock, nil, nil); err == nil {
 		t.Fatal("nil store accepted")
 	}
 }
@@ -785,7 +785,7 @@ func TestVerifyRepositoriesUsesProviderMatching(t *testing.T) {
 	if err := verify.RepositoriesWithPolicy(fixture.lock, fixture.cache, replayPolicy{}); err == nil {
 		t.Fatal("exact suite matching accepted a release that signs stable")
 	}
-	if err := verify.Repositories(fixture.lock, fixture.cache); err == nil {
+	if err := verify.RepositoriesWithPolicy(fixture.lock, fixture.cache, nil); err == nil {
 		t.Fatal("the default policy accepted a release that signs stable")
 	}
 }
@@ -809,7 +809,7 @@ func TestVerifyRepositoriesDefaultMatchingIsExact(t *testing.T) {
 	t.Parallel()
 	signer, _ := keys(t)
 	fixture := newFixture(t, fixtureOptions{signer: signer, suite: "trixie"})
-	if err := verify.Repositories(fixture.lock, fixture.cache); err != nil {
+	if err := verify.RepositoriesWithPolicy(fixture.lock, fixture.cache, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The Ubuntu rules demand the exact signed suite and no codename match, which this

@@ -76,7 +76,7 @@ func TestLockfile_CanonicalRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s encode: %v", encode.name, err)
 			}
-			decoded, err := decodeLockfile(first)
+			decoded, err := decodeLockfileWithLimit(first, MaxLockfileSize)
 			if err != nil {
 				t.Fatalf("%s decode: %v", encode.name, err)
 			}
@@ -87,7 +87,7 @@ func TestLockfile_CanonicalRoundTrip(t *testing.T) {
 			if !bytes.Equal(first, second) {
 				t.Fatalf("%s round trip changed bytes:\nfirst:  %s\nsecond: %s", encode.name, first, second)
 			}
-			decodedAgain, err := decodeLockfile(second)
+			decodedAgain, err := decodeLockfileWithLimit(second, MaxLockfileSize)
 			if err != nil {
 				t.Fatalf("%s second decode: %v", encode.name, err)
 			}
@@ -149,7 +149,7 @@ func TestCanonicalLockfile_SortsAndPreserves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoded, err := decodeLockfile(encoded)
+	decoded, err := decodeLockfileWithLimit(encoded, MaxLockfileSize)
 	if err != nil {
 		t.Fatal(err)
 	}

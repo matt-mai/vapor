@@ -40,7 +40,7 @@ func TestDecodeLockfile_RequiredNestedFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			decoded, err := decodeLockfile(input)
+			decoded, err := decodeLockfileWithLimit(input, MaxLockfileSize)
 			if decoded != nil || err == nil || !strings.Contains(err.Error(), `required field "`+parts[len(parts)-1]+`"`) {
 				t.Fatalf("missing %s: lock=%v err=%v", path, decoded, err)
 			}
@@ -71,7 +71,7 @@ func TestDecodeLockfile_ExplicitZeroFields(t *testing.T) {
 	t.Parallel()
 	_, lock := validMultiPlatformLock(t)
 	lock.Artifacts[0].Size = 0
-	decoded, err := decodeLockfile(mustCanonicalYAML(t, lock))
+	decoded, err := decodeLockfileWithLimit(mustCanonicalYAML(t, lock), MaxLockfileSize)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,14 +11,9 @@ import (
 	"github.com/matt-mai/vapor/internal/verify"
 )
 
-// Audit verifies every recorded repository and payload blob in the cache using the
-// default release matching. A canceled context stops the audit before it finishes.
-func Audit(ctx context.Context, lockfile *lock.Lockfile, store BlobStore) (Stats, error) {
-	return AuditWithPolicy(ctx, lockfile, store, nil)
-}
-
-// AuditWithPolicy is Audit under a provider's release matching rules, so a lock
-// acquired with authenticated codenames is audited the same way.
+// AuditWithPolicy verifies every recorded repository and payload blob in the cache
+// under a provider's release matching rules, so a lock acquired with authenticated
+// codenames is audited the same way. A nil policy uses the default matching.
 func AuditWithPolicy(ctx context.Context, lockfile *lock.Lockfile, store BlobStore,
 	policy verify.RepositoryPolicy,
 ) (Stats, error) {

@@ -120,7 +120,8 @@ that a script wrote.
 ## The adversarial suite
 
 `AdversarialCases` is a frozen table of attacks and the failure each must produce. It
-is a contract published in the code, and the tests run every case.
+lives in `internal/mutation/export_test.go`, is a contract published in the code, and
+the tests run every case.
 
 | Attack | Expected failure |
 | --- | --- |

@@ -13,20 +13,6 @@ import (
 	"time"
 )
 
-// RunScript runs one script in a sandboxed worker process. The worker has no host
-// filesystem and no network, an address-space and CPU limit, and is killed when
-// ctx ends or the wall-clock bound expires.
-//
-// A failure of any kind returns an error and no result: the caller must treat the
-// script as having changed nothing.
-func RunScript(ctx context.Context, request *ScriptRequest, limits SandboxLimits) (*ScriptResult, error) {
-	indexed := *request
-	indexed.FileIndex = indexFiles(request.Files)
-	return runScript(ctx, &indexed, &limits, func(name string) (*bytes.Reader, error) {
-		return bytes.NewReader(request.Files[name]), nil
-	})
-}
-
 func indexFiles(files map[string][]byte) []fileMetadata {
 	index := make([]fileMetadata, 0, len(files))
 	for _, name := range slices.Sorted(maps.Keys(files)) {

@@ -42,10 +42,6 @@ func loadLockfileWithLimit(path string, maxSize int) (*Lockfile, error) {
 	return lock, nil
 }
 
-func decodeLockfile(data []byte) (*Lockfile, error) {
-	return decodeLockfileWithLimit(data, MaxLockfileSize)
-}
-
 func decodeLockfileWithLimit(data []byte, maxSize int) (*Lockfile, error) {
 	if err := checkLockfileSizeLimit(len(data), maxSize); err != nil {
 		return nil, err

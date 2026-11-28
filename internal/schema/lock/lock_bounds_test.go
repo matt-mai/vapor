@@ -63,12 +63,12 @@ func TestDecodeLockfile_LargeClosure(t *testing.T) {
 		lock.Slices[0].Closure[i] = fmt.Sprintf("slice-%05d", i)
 	}
 	data := mustCanonicalYAML(t, lock)
-	decoded, err := decodeLockfile(data)
+	decoded, err := decodeLockfileWithLimit(data, MaxLockfileSize)
 	if err != nil || len(decoded.Slices[0].Closure) != count {
 		t.Fatalf("large closure: %v", err)
 	}
 	lock.Slices[0].Closure[count-1] = lock.Slices[0].Closure[0]
-	if decoded, err := decodeLockfile(mustCanonicalYAML(t, lock)); err == nil || decoded != nil {
+	if decoded, err := decodeLockfileWithLimit(mustCanonicalYAML(t, lock), MaxLockfileSize); err == nil || decoded != nil {
 		t.Fatal("duplicate at end of large closure accepted")
 	}
 }
