@@ -39,11 +39,8 @@ func (l *Layout) WriteDirectory(ctx context.Context, dst string, source BlobSour
 	// One rename publishes the tree: the destination is either absent or it is the
 	// complete layout, and a path that appeared during staging fails the export
 	// instead of being replaced. A canceled context after staging does not publish.
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return errors.Join(ctxErr, os.RemoveAll(staging))
-	}
-	if err := renameNoReplace(staging, dst); err != nil {
-		return errors.Join(fmt.Errorf("publish layout directory: %w", err), os.RemoveAll(staging))
+	if err := publishExport(ctx, staging, dst, "layout directory"); err != nil {
+		return errors.Join(err, os.RemoveAll(staging))
 	}
 	return nil
 }
@@ -103,6 +100,18 @@ func writeLayoutFile(root string, entry *layoutEntry, source BlobSource) error {
 	return nil
 }
 
+// publishExport checks for cancellation immediately before the rename that makes a
+// staged export visible, so a context canceled at the last moment cannot publish.
+func publishExport(ctx context.Context, staged, dst, kind string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := renameNoReplace(staged, dst); err != nil {
+		return fmt.Errorf("publish %s: %w", kind, err)
+	}
+	return nil
+}
+
 func checkNewDestination(dst, kind string) error {
 	if dst == "" {
 		return fmt.Errorf("%s destination must not be empty", kind)
@@ -153,8 +162,8 @@ func (l *Layout) WriteTarball(ctx context.Context, dst string, source BlobSource
 	if err := closeTarball(ctx, file, tempPath); err != nil {
 		return err
 	}
-	if err := renameNoReplace(tempPath, dst); err != nil {
-		return fmt.Errorf("publish tarball: %w", err)
+	if err := publishExport(ctx, tempPath, dst, "tarball"); err != nil {
+		return err
 	}
 	published = true
 	return nil
