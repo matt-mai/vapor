@@ -818,7 +818,12 @@ def check_attachment(layout: str, descriptor: Descriptor, wanted: list[str],
     if descriptor.get("artifactType") != layer_type:
         fail("%s: artifactType is %r, want %r"
              % (digest, descriptor.get("artifactType"), layer_type))
-    manifest = cast(Manifest, load(blob(layout, digest), "manifest " + digest))
+    # The index commits to the manifest by digest, so the blob on disk has to hash
+    # to it before anything inside it is trusted.
+    manifest_bytes = blob(layout, digest)
+    if "sha256:" + hashlib.sha256(manifest_bytes).hexdigest() != digest:
+        fail("%s: the attachment manifest does not hash to the index digest" % digest)
+    manifest = cast(Manifest, load(manifest_bytes, "manifest " + digest))
     layers = manifest["layers"]
     if len(layers) != 1:
         fail("%s: %d layers, want exactly one statement" % (digest, len(layers)))

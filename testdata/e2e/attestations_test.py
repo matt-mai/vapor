@@ -35,6 +35,60 @@ class SpdxChecksumsTest(unittest.TestCase):
                 attestations.check_spdx_against_image("unused", {"digest": "spdx"}, predicate, "manifest", "linux/amd64")
 
 
+class AttachmentManifestDigestTest(unittest.TestCase):
+    """The index commits to each attachment manifest by digest, and the checker has
+    to verify the blob on disk against that digest before trusting its contents."""
+
+    @staticmethod
+    def write_blob(layout, body):
+        hexdigest = hashlib.sha256(body).hexdigest()
+        blobs = Path(layout) / "blobs" / "sha256"
+        blobs.mkdir(parents=True, exist_ok=True)
+        (blobs / hexdigest).write_bytes(body)
+        return "sha256:" + hexdigest
+
+    @classmethod
+    def attachment(cls, layout):
+        """Write one valid unsigned VEX attachment and return its descriptor."""
+        image = "ab" * 32
+        statement = json.dumps({
+            "_type": attestations.STATEMENT,
+            "predicateType": attestations.PREDICATES["vex"],
+            "subject": [{"digest": {"sha256": image}}],
+            "predicate": {},
+        }).encode()
+        payload_digest = cls.write_blob(layout, statement)
+        manifest = json.dumps({
+            "subject": {"digest": "sha256:" + image},
+            "layers": [{"mediaType": attestations.IN_TOTO, "digest": payload_digest}],
+        }).encode()
+        manifest_digest = cls.write_blob(layout, manifest)
+        return {"digest": manifest_digest, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "artifactType": attestations.IN_TOTO,
+                "annotations": {attestations.TITLE: "linux/amd64 vex"}}
+
+    def test_a_manifest_that_does_not_hash_to_the_index_digest_fails(self):
+        with tempfile.TemporaryDirectory() as layout:
+            descriptor = self.attachment(layout)
+            # A blob exists at the path the descriptor names, but its bytes hash to
+            # the real manifest digest, not to the one the index claims.
+            wrong = "00" * 32
+            (Path(layout) / "blobs" / "sha256" / wrong).write_bytes(
+                json.dumps({"layers": []}).encode())
+            tampered = dict(descriptor, digest="sha256:" + wrong)
+            with self.assertRaisesRegex(SystemExit, "does not hash to the index digest"):
+                attestations.check_attachment(layout, tampered, ["vex"], None)
+
+    def test_a_manifest_that_hashes_to_the_index_digest_is_checked(self):
+        with tempfile.TemporaryDirectory() as layout:
+            descriptor = self.attachment(layout)
+            kind, subject, _payload, digest = attestations.check_attachment(
+                layout, descriptor, ["vex"], None)
+            self.assertEqual(kind, "vex")
+            self.assertEqual(subject, "sha256:" + "ab" * 32)
+            self.assertEqual(digest, descriptor["digest"])
+
+
 class ElementKindTest(unittest.TestCase):
     def test_a_vendored_module_is_recognised(self):
         element = {"comment": attestations.MODULE_COMMENT}
