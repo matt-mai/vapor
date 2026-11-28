@@ -189,6 +189,32 @@ func TestApply_KeepsACopyrightLinkChain(t *testing.T) {
 	}
 }
 
+// A link on the way to the target survives too, even when it is a documentation
+// directory rather than a hop in the notice's own chain. Removing it removes the only
+// path from the notice to its text, which is a dangling notice all the same.
+func TestApply_KeepsADirectoryLinkOnThePathToACopyrightTarget(t *testing.T) {
+	tree := mergedTree(t)
+	if err := tree.Dir("/usr/share/doc/app", vfs.Attrs{Mode: 0o755, Origin: packageOrigin}); err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	addFile(t, tree, "/usr/share/doc/other/NOTICE", 0o644, packageOrigin)
+	if err := tree.Symlink("/usr/share/doc/upstream", "other", vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := tree.Symlink("/usr/share/doc/app/copyright", "../upstream/NOTICE",
+		vfs.Attrs{Origin: packageOrigin}); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := hardening.Apply(tree, enabled()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, p := range []string{"/usr/share/doc/app/copyright", "/usr/share/doc/upstream", "/usr/share/doc/other/NOTICE"} {
+		if !exists(tree, p) {
+			t.Fatalf("%s was removed, leaving the notice dangling", p)
+		}
+	}
+}
+
 // A notice whose target the image never had stays a dangling link: hardening is not
 // allowed to invent content, and the link validator accepts a missing target.
 func TestApply_KeepsADanglingCopyrightLink(t *testing.T) {

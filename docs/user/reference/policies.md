@@ -48,8 +48,9 @@ Multi-call binaries such as `busybox`, other interpreters, other package manager
 and anything not on the list stay in the image.
 
 `strip-docs` keeps one thing: each package's
-`/usr/share/doc/<package>/copyright`, which holds its license. Everything else
-under the three documentation directories goes, including
+`/usr/share/doc/<package>/copyright`, which holds its license. A notice is often a
+link, so the content it leads to and every link on the way there are kept with it.
+Everything else under the three documentation directories goes, including
 `/usr/share/common-licenses` when a package puts it there.
 
 ### Package sources

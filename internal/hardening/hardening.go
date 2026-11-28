@@ -214,7 +214,7 @@ func protectChain(tree *vfs.Tree, candidates map[string]string, link, target str
 		}
 		// The final component is kept rather than resolved: an intermediate hop is
 		// itself a link, and it has to survive too.
-		resolved, err := resolveAncestors(tree, property)
+		resolved, err := keepTraversedLinks(tree, candidates, property)
 		if err != nil {
 			return fmt.Errorf("hardening.%s: %s: %w", stripDocs, link, err)
 		}
@@ -259,6 +259,77 @@ func addInventory(tree *vfs.Tree, candidates map[string]string, names []string, 
 		}
 	}
 	return nil
+}
+
+// keepTraversedLinks keeps every link on the way to a clean path p, because a
+// directory link between the root and a retained notice is as load-bearing as the
+// notice itself. It returns p with its ancestors resolved and its final component
+// unresolved, so a symlink at p is removed as a link rather than followed. A missing
+// ancestor ends the walk: nothing below it can exist, so no further link is on the
+// path.
+func keepTraversedLinks(tree *vfs.Tree, candidates map[string]string, p string) (string, error) {
+	walk := linkWalk{tree: tree, candidates: candidates, parts: splitPath(p), current: "/", budget: len(tree.Entries()) + 1}
+	for len(walk.parts) > 0 {
+		if err := walk.step(); err != nil {
+			return "", fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	return walk.current, nil
+}
+
+// linkWalk resolves a path one component at a time, keeping each link it follows so
+// removing the notice's own target cannot cut the path to it. It resolves like
+// Tree.Resolve: an absolute target restarts at the root and missing components are
+// kept literally.
+type linkWalk struct {
+	tree       *vfs.Tree
+	candidates map[string]string
+	parts      []string
+	current    string
+	budget     int
+}
+
+func (w *linkWalk) step() error {
+	part := w.parts[0]
+	w.parts = w.parts[1:]
+	next := path.Join(w.current, part)
+	entry, exists := w.tree.Lookup(next)
+	if !exists || len(w.parts) == 0 {
+		w.current = path.Join(append([]string{next}, w.parts...)...)
+		w.parts = nil
+		return nil
+	}
+	switch entry.Kind {
+	case vfs.Dir:
+		w.current = next
+		return nil
+	case vfs.Symlink:
+		return w.follow(next, entry.Target)
+	default:
+		return fmt.Errorf("path passes through non-directory %q", next)
+	}
+}
+
+func (w *linkWalk) follow(link, target string) error {
+	w.budget--
+	if w.budget < 0 {
+		return fmt.Errorf("path traverses too many links at %q", link)
+	}
+	delete(w.candidates, link)
+	if path.IsAbs(target) {
+		w.current = "/"
+	}
+	w.parts = append(splitPath(target), w.parts...)
+	return nil
+}
+
+// splitPath splits a clean absolute path into components, with the root as none.
+func splitPath(p string) []string {
+	clean := path.Clean(p)
+	if clean == "/" {
+		return nil
+	}
+	return strings.Split(strings.TrimPrefix(clean, "/"), "/")
 }
 
 // resolveAncestors resolves the parent of p and keeps the final component, so a
