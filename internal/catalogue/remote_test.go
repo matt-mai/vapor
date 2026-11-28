@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matt-mai/vapor/internal/cache"
 )
@@ -386,4 +387,93 @@ func runGit(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, output)
 	}
 	return string(output)
+}
+
+// A fetch that outgrows the temporary repository bound must be aborted instead
+// of running to completion: the tree bound only checks what the archive contains
+// after the bytes are already on disk.
+func TestFetchRemoteCommitAbortsOnStorageBound(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	var fetchCtxErr error
+	runner := funcGit(func(ctx context.Context, _ int64, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		switch {
+		case strings.Contains(command, " fetch "):
+			// Stand in for a remote that keeps sending: write past the bound and
+			// wait for the watcher to cancel the context.
+			pack := filepath.Join(args[1], "objects", "pack")
+			if err := os.MkdirAll(pack, 0o755); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(pack, "big.pack"), make([]byte, 4096), 0o644); err != nil {
+				return nil, err
+			}
+			<-ctx.Done()
+			fetchCtxErr = ctx.Err()
+			return nil, ctx.Err()
+		case strings.Contains(command, " rev-parse "):
+			return []byte(commit + "\n"), nil
+		}
+		return nil, nil
+	})
+	limits := remoteLimits{timeout: 10 * time.Second, storage: 1 << 10, poll: time.Millisecond}
+	_, err := fetchRemoteArchiveWithLimits(context.Background(), runner, "https://example.com/catalogue", commit, limits)
+	if err == nil || err.Error() != "catalogue fetch exceeded the temporary storage limit" {
+		t.Fatalf("error = %v, want the storage bound", err)
+	}
+	if !errors.Is(fetchCtxErr, context.Canceled) {
+		t.Fatalf("fetch context = %v, want a cancellation from the storage watch", fetchCtxErr)
+	}
+}
+
+func TestFetchRemoteCommitAcceptsRepositoryAtTheBound(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	runner := funcGit(func(_ context.Context, _ int64, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		switch {
+		case strings.Contains(command, " fetch "):
+			pack := filepath.Join(args[1], "objects", "pack")
+			if err := os.MkdirAll(pack, 0o755); err != nil {
+				return nil, err
+			}
+			return nil, os.WriteFile(filepath.Join(pack, "small.pack"), make([]byte, 1<<10), 0o644)
+		case strings.Contains(command, " ls-tree "):
+			return nil, nil
+		case strings.Contains(command, " rev-parse "):
+			return []byte(commit + "\n"), nil
+		}
+		return nil, nil
+	})
+	limits := remoteLimits{timeout: 10 * time.Second, storage: 1 << 10, poll: time.Millisecond}
+	if _, err := fetchRemoteArchiveWithLimits(context.Background(), runner, "https://example.com/catalogue", commit,
+		limits); err != nil {
+		t.Fatalf("repository at the bound rejected: %v", err)
+	}
+}
+
+func TestResolveRemoteDeadlineIsReportedAsATimeout(t *testing.T) {
+	branch := "main"
+	blocking := funcGit(func(ctx context.Context, _ int64, _ ...string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	limits := remoteLimits{timeout: 20 * time.Millisecond, storage: MaxRemoteRepositorySize, poll: time.Millisecond}
+	_, err := resolveRemoteWithLimits(context.Background(), blocking,
+		RemoteSource{URL: "https://example.com/catalogue", Branch: &branch}, newTestCache(t), limits)
+	if err == nil || err.Error() != "catalogue acquisition timed out" {
+		t.Fatalf("error = %v, want the acquisition timeout", err)
+	}
+}
+
+func TestRepositorySizeIgnoresVanishedEntries(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pack"), make([]byte, 12), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if size := repositorySize(dir); size != 12 {
+		t.Fatalf("size = %d, want 12", size)
+	}
+	if size := repositorySize(filepath.Join(dir, "missing")); size != 0 {
+		t.Fatalf("size of a missing repository = %d, want 0", size)
+	}
 }
