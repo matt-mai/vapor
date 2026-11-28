@@ -3,6 +3,7 @@ package closure
 import (
 	"bytes"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -38,7 +39,7 @@ type chain struct {
 // one is checked on its own.
 func inheritRpaths(tree *vfs.Tree, t target, objects map[string]*bytes.Reader) (map[string]chain, []error) {
 	result := make(map[string]chain, len(objects))
-	roots := loaderRoots(objects)
+	roots := loaderRoots(tree, objects)
 	failures := make([]error, 0, len(roots))
 	for _, root := range roots {
 		failures = append(failures, walkRoot(tree, t, root, objects, result)...)
@@ -124,20 +125,30 @@ func checkChain(tree *vfs.Tree, t target, from, p string, dirs inherited,
 	if err != nil {
 		return nil
 	}
+	var failures []error
 	for _, name := range needed {
-		if _, ok := resolveNeeded(tree, name, search); !ok {
-			return fmt.Errorf("%s: needs %s, which is not found by the search path reaching it from %s",
-				p, name, from)
+		resolved, found, loadErr := dependency(tree, t, name, search)
+		if !found {
+			failures = append(failures, fmt.Errorf("%s: needs %s, which is not found by the search path reaching it from %s",
+				p, name, from))
+		} else if loadErr != nil {
+			failures = append(failures, fmt.Errorf("%s: needs %s (%s): %w", p, name, resolved, loadErr))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
-// loaderRoots returns the objects the loader starts from: those with a program
-// interpreter. A library nothing reaches is never loaded, so it inherits nothing.
-func loaderRoots(objects map[string]*bytes.Reader) []string {
+// loaderRoots returns the objects the loader starts from: executable files with a
+// program interpreter. A library nothing reaches is never loaded, so it inherits
+// nothing, and a non-executable file with an interpreter is a fixture the loader
+// never runs.
+func loaderRoots(tree *vfs.Tree, objects map[string]*bytes.Reader) []string {
 	var roots []string
 	for _, p := range sortedPaths(objects) {
+		entry, ok := tree.Lookup(p)
+		if !ok || entry.Mode&0o111 == 0 {
+			continue
+		}
 		file, err := parse(objects[p])
 		if err != nil {
 			continue

@@ -153,9 +153,10 @@ What it deliberately does not do:
 - It does not follow computed `dlopen` paths, so a target built from concatenated
   strings is invisible.
 - It does not treat every file with an ELF header as an object. Only files the loader
-  can reach, for the target platform, are checked. Distribution packages ship ELF test
-  fixtures for other machines and deliberately malformed objects, and reporting those
-  as image defects would make the check useless.
+  can reach, for the target platform, are checked, and a chain starts only at a file
+  the loader can execute. Distribution packages ship ELF test fixtures for other
+  machines and deliberately malformed objects, and reporting those as image defects
+  would make the check useless.
 - It collects all failures before returning, in path order, so one unreadable file does
   not hide the rest.
 
