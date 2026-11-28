@@ -254,10 +254,12 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 		[]byte("Metadata-Version: 2.1\nName: pip\nVersion: 26.3\n"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip-26.3.dist-info/RECORD",
 		[]byte("pip/__init__.py,sha256=x,10\npip/_internal/comma%2Cname.py,sha256=y,11\n"+
+			"\"pip/_internal/quoted,name.py\",sha256=q,14\n"+
 			"../../../bin/pip,sha256=z,12\npip-26.3.dist-info/METADATA,,\n"),
 		vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/__init__.py", []byte("pip"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File(site+"/pip/_internal/comma,name.py", []byte("x"), vfs.Attrs{Mode: 0o644}))
+	must(tree.File(site+"/pip/_internal/quoted,name.py", []byte("q"), vfs.Attrs{Mode: 0o644}))
 	must(tree.File("/usr/bin/pip", []byte("#!/usr/bin/python3"), vfs.Attrs{Mode: 0o755}))
 	must(tree.File(site+"/requests-2.32.3.dist-info/METADATA",
 		[]byte("Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n"),
@@ -277,6 +279,7 @@ func TestSBOMPythonFilesComeFromRECORD(t *testing.T) {
 	for _, want := range []string{
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip---init--.py",
 		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-comma-name.py",
+		"SPDXRef-File--usr-lib-python3.13-site-packages-pip--internal-quoted-name.py",
 		"SPDXRef-File--usr-bin-pip",
 	} {
 		if !pip[want] {

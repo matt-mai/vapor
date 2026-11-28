@@ -1,6 +1,8 @@
 package attest
 
 import (
+	"bytes"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -616,9 +618,9 @@ func pythonFiles(tree *vfs.Tree, manifest string, _ moduleName, entries []vfs.En
 }
 
 // pythonRecord reads the paths an installed distribution's RECORD names, as tree paths.
-// Each line's first field is a path relative to the directory the distribution was
-// installed into; the field is escaped with URL quotes, and %2F stands in for a separator
-// because a comma separates the fields.
+// RECORD is CSV: each line's first field is a path relative to the directory the
+// distribution was installed into, and a path holding a comma arrives as a quoted field,
+// so the fields must be read as CSV rather than cut at the first comma.
 func pythonRecord(tree *vfs.Tree, metadata string) map[string]bool {
 	recorded := map[string]bool{}
 	record := path.Join(metadata, "RECORD")
@@ -638,12 +640,17 @@ func pythonRecord(tree *vfs.Tree, metadata string) map[string]bool {
 		return recorded
 	}
 	installed := path.Dir(metadata)
-	for line := range strings.SplitSeq(string(data), "\n") {
-		name, _, _ := strings.Cut(strings.TrimRight(line, "\r"), ",")
-		if name == "" {
+	csvReader := csv.NewReader(bytes.NewReader(data))
+	csvReader.FieldsPerRecord = -1
+	for {
+		fields, err := csvReader.Read()
+		if err != nil {
+			break
+		}
+		if len(fields) == 0 || fields[0] == "" {
 			continue
 		}
-		recorded[path.Join(installed, unrecordPath(name))] = true
+		recorded[path.Join(installed, unrecordPath(fields[0]))] = true
 	}
 	return recorded
 }
