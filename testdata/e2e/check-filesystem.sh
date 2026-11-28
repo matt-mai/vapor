@@ -7,16 +7,25 @@ shift 5
 fail() { echo "$*" >&2; exit 1; }
 
 # Every engine call is bounded, so a wedged engine fails the run instead of hanging it.
+# A wedged call can ignore timeout's TERM, so -k makes the bound absolute.
 command -v timeout >/dev/null 2>&1 || fail "missing timeout: every engine call is bounded with it"
-limit=(timeout "${E2E_RUN_TIMEOUT:-120}")
+limit=(timeout -k "${E2E_KILL_GRACE:-10}" "${E2E_RUN_TIMEOUT:-120}")
 
 tmp=$(mktemp -d)
 container=
-trap 'if [ -n "$container" ]; then "${limit[@]}" "$engine" rm -f "$container" >/dev/null || true; fi; rm -rf "$tmp"' EXIT
+# remove_container drops the container this check created, unless E2E_KEEP_CONTAINERS
+# asks for it to be left in place for inspection.
+remove_container() {
+    [ -n "$container" ] || return 0
+    if [ "${E2E_KEEP_CONTAINERS:-0}" != 1 ]; then
+        "${limit[@]}" "$engine" rm -f "$container" >/dev/null || true
+        container=
+    fi
+}
+trap 'remove_container; rm -rf "$tmp"' EXIT
 container=$("${limit[@]}" "$engine" create --platform "$platform" "$image")
 "${limit[@]}" "$engine" export "$container" > "$tmp/root.tar" || fail "cannot export the image filesystem"
-"${limit[@]}" "$engine" rm -f "$container" >/dev/null
-container=
+remove_container
 tar -tf "$tmp/root.tar" > "$tmp/members" || fail "cannot list the image filesystem"
 sed -E 's@^(\./)+@@; s@^/+@@; s@/+$@@' "$tmp/members" > "$tmp/paths"
 

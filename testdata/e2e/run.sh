@@ -18,7 +18,7 @@
 #
 # Progress goes to the terminal and, when E2E_LOG names a file, to that file as
 # well, so a long run can be watched from another shell. Set E2E_KEEP_CONTAINERS=1
-# to leave a failed container in place for inspection.
+# to leave the failed run's containers in place for inspection.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -53,12 +53,14 @@ command -v uv >/dev/null 2>&1 || {
 
 # Every engine call is bounded. A wedged engine, or a server that never answers,
 # has to fail the run rather than leave it hanging until something else kills it.
+# A wedged call can also ignore timeout's TERM, so -k makes the bound absolute: the
+# call is killed once the grace has passed.
 command -v timeout >/dev/null 2>&1 || {
     echo "missing timeout: this check bounds every container call with it" >&2
     exit 1
 }
-run_limit=(timeout "${E2E_RUN_TIMEOUT:-120}")
-image_limit=(timeout "${E2E_IMAGE_TIMEOUT:-600}")
+run_limit=(timeout -k "${E2E_KILL_GRACE:-10}" "${E2E_RUN_TIMEOUT:-120}")
+image_limit=(timeout -k "${E2E_KILL_GRACE:-10}" "${E2E_IMAGE_TIMEOUT:-600}")
 
 log() {
     printf '\n=== %s (%s)\n' "$*" "$(date +%H:%M:%S)" | tee -a "${E2E_LOG:-/dev/null}"
@@ -74,6 +76,15 @@ fail() {
 # remove a container this run started, and one that was never created is never removed.
 cid_dir=
 catalogue_stage=
+cid_seq=0
+# next_cidfile points cidfile at a fresh id-file path in this run's own directory.
+# Every container the run starts, foreground or detached, gets one, so cleanup can
+# only ever remove a container this run started. It has to run in the caller's shell:
+# inside a command substitution the counter increment would be lost.
+next_cidfile() {
+    cid_seq=$((cid_seq + 1))
+    cidfile="$cid_dir/run-$cid_seq"
+}
 # stop_container removes the container whose id is in the file, if that file still
 # names one: a container that exited on its own (--rm) takes its id file with it.
 stop_container() {
@@ -484,13 +495,16 @@ check_image() {
     # A runtime image carries no shell, so the only check it can make about itself is
     # the interpreter it ships. A trailing command is appended to the entrypoint, so
     # --entrypoint is what makes this about the packaged interpreter rather than the
-    # application.
+    # application. Foreground runs record their id like the detached one and carry no
+    # --rm: the engine would remove the container even when the run failed, which
+    # cleanup could neither see nor keep under E2E_KEEP_CONTAINERS.
     if [ "$mode" = serve ]; then
         if [[ " $python_images " == *" $name "* ]]; then
             log "$name: interpreter and standard library ($platform)"
             local out
+            next_cidfile
             out=$(
-                "${run_limit[@]}" "$engine" run --rm --platform "$platform" \
+                "${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
                     --entrypoint /usr/bin/python3 "$image" \
                     -c 'import json, http.server, ssl; print("python ok")'
             ) || fail "$name: the packaged interpreter did not run ($platform)"
@@ -500,7 +514,8 @@ check_image() {
             # runner starts every container without --user, so the uid printed here is
             # the one the image itself asks for.
             log "$name: runs as a non-root user ($platform)"
-            out=$("${run_limit[@]}" "$engine" run --rm --platform "$platform" \
+            next_cidfile
+            out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
                 --entrypoint /usr/bin/python3 "$image" -c 'import os; print(os.getuid())') ||
                 fail "$name: the non-root check did not run ($platform)"
             case "$out" in
@@ -513,7 +528,8 @@ check_image() {
             # and has to verify a server that root signed, while a context trusting an
             # unrelated certificate has to reject the same server.
             log "$name: trust bundle ($platform)"
-            out=$("${run_limit[@]}" "$engine" run --rm --platform "$platform" \
+            next_cidfile
+            out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
                 --entrypoint /usr/bin/python3 "$image" /app/tls.py) ||
                 fail "$name: the trust bundle check failed ($platform)"
             [ "$out" = "tls ok" ] || fail "$name: the trust bundle check printed '$out' ($platform)"
@@ -523,7 +539,8 @@ check_image() {
             # read. A client that loads the bundle by default has to find many real
             # roots in it, which one placeholder certificate would not satisfy.
             log "$name: default trust bundle ($platform)"
-            out=$("${run_limit[@]}" "$engine" run --rm --platform "$platform" \
+            next_cidfile
+            out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
                 --entrypoint /usr/bin/python3 "$image" \
                 -c 'import ssl; print(len(ssl.create_default_context().get_ca_certs()))') ||
                 fail "$name: the default trust bundle check failed ($platform)"
@@ -533,7 +550,8 @@ check_image() {
             # An unknown flag verifies startup without opening a port.
             log "$name: startup ($platform)"
             local code=0
-            "${run_limit[@]}" "$engine" run --rm --platform "$platform" \
+            next_cidfile
+            "${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
                 --entrypoint /usr/bin/server "$image" --not-a-flag || code=$?
             [ "$code" = 2 ] || fail "$name: an unknown flag exited $code, want 2 ($platform)"
         fi
@@ -571,7 +589,8 @@ check_image() {
             ;;
         build)
             log "$name: running the build inside the container ($platform)"
-            "${run_limit[@]}" "$engine" run --rm --platform "$platform" "$image"
+            next_cidfile
+            "${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" "$image"
             ;;
     esac
 }

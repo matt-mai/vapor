@@ -59,10 +59,11 @@ store and run the imported image's own command without pulling or using the netw
 This is separate from the OCI-directory workload. Run
 `bash testdata/e2e/check-tarball_test.sh` to test the check with a mock engine.
 
-Every engine call is bounded with `timeout`, and a call that outlasts its bound fails the
-run. A failed or interrupted run removes the containers it started by the id the engine
-wrote for each one, so two runs can never collide and a container this run did not start
-is never touched. `E2E_KEEP_CONTAINERS=1` leaves the failed containers in place for
+Every engine call is bounded with `timeout -k`, so a call that outlasts its bound fails
+the run even when it ignores the signal. A failed or interrupted run removes the
+containers it started — foreground and detached alike — by the id the engine wrote for
+each one, so two runs can never collide and a container this run did not start is never
+touched. `E2E_KEEP_CONTAINERS=1` leaves the failed run's containers in place for
 inspection instead. Run `bash testdata/e2e/cleanup_test.sh` to test this with a mock
 engine.
 

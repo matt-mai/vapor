@@ -1,7 +1,8 @@
 #!/bin/bash
 # Check that the runner removes only containers this run created, honours
-# E2E_KEEP_CONTAINERS, and never hangs or removes a container that was not created.
-# A mock engine stands in for Podman; no image is built and nothing touches the network.
+# E2E_KEEP_CONTAINERS, bounds every engine call with a kill grace, and never hangs
+# or removes a container that was not created. A mock engine stands in for Podman;
+# no image is built and nothing touches the network.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -69,6 +70,19 @@ chmod +x "$target"
 SH
 printf '#!/bin/bash\nexit 0\n' > "$tmp/bin/uv"
 
+# timeout is mocked too: it logs the bound it was given and then runs the command, so
+# the test can see that every engine call is bounded with a kill grace (-k).
+cat > "$tmp/bin/timeout" <<'SH'
+#!/bin/bash
+echo "timeout $*" >> "$ENGINE_LOG"
+if [ "$1" = -k ]; then
+    shift 3
+else
+    shift 1
+fi
+exec "$@"
+SH
+
 # The mock engine logs every call. It writes the container id the way Podman does, so
 # the runner can only name containers it actually started.
 cat > "$tmp/bin/podman" <<'SH'
@@ -83,6 +97,7 @@ case "$1" in
     rm) exit 0 ;;
     run)
         shift
+        all=$*
         cidfile= detached=0 ready=0
         while [ $# -gt 0 ]; do
             case "$1" in
@@ -94,16 +109,41 @@ case "$1" in
         done
         if [ "$detached" = 1 ]; then
             [ "${RUN_FAILS:-0}" = 1 ] && exit 125
+            if [ -n "${HANG_RUN:-}" ]; then
+                # A wedged engine can ignore TERM; only the kill grace stops it.
+                trap '' TERM
+                exec sleep 30
+            fi
             printf 'serving-container\n' > "$cidfile"
             exit 0
         fi
+        # A foreground run records its id the same way, so cleanup owns it too.
+        [ -n "$cidfile" ] && printf 'foreground-container\n' > "$cidfile"
+        case " $all " in
+            *'python ok'*) echo 'python ok' ;;
+            *'getuid'*) echo 1 ;;
+            *'tls.py'*) echo 'tls ok' ;;
+        esac
         [ "$ready" = 1 ] && exit 2
         exit 0
         ;;
     *) exit 1 ;;
 esac
 SH
-printf '#!/bin/bash\nexit 22\n' > "$tmp/bin/curl"
+# The CA bundle download succeeds; the server itself never answers.
+cat > "$tmp/bin/curl" <<'SH'
+#!/bin/bash
+case " $* " in
+    *cacert.pem*)
+        while [ $# -gt 0 ]; do
+            [ "$1" = -o ] && { printf 'mock bundle\n' > "$2"; exit 0; }
+            shift
+        done
+        exit 0
+        ;;
+esac
+exit 22
+SH
 printf '#!/bin/bash\necho 1\n' > "$tmp/bin/seq"
 printf '#!/bin/bash\n:\n' > "$tmp/bin/sleep"
 chmod +x "$tmp/bin/"*
@@ -125,14 +165,31 @@ run_engine() {
     }
 }
 
-# A failed run removes the container it started by the id the engine reported, and
-# leaves no staging directory behind.
+# A failed run removes the containers it started, detached and foreground alike, by
+# the ids the engine reported, and leaves no staging directory behind.
 run_engine
 grep -Fxq 'rm -f serving-container' "$ENGINE_LOG" || {
-    echo 'the failed run did not remove the container it started' >&2
+    echo 'the failed run did not remove the detached container it started' >&2
     cat "$ENGINE_LOG" >&2
     exit 1
 }
+grep -Fxq 'rm -f foreground-container' "$ENGINE_LOG" || {
+    echo 'the failed run did not remove the foreground container it started' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}
+# Every engine call went through timeout with a kill grace, so a call that ignores
+# TERM still dies instead of hanging the run.
+grep -q '^timeout -k ' "$ENGINE_LOG" || {
+    echo 'no engine call was bounded through timeout at all' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}
+if grep '^timeout ' "$ENGINE_LOG" | grep -qv -- '-k '; then
+    echo 'an engine call was bounded without a kill grace' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
 if grep -Fq 'vapor-e2e-' "$ENGINE_LOG" || [ -n "$(ls -d "$tmp/testdata/e2e/.work/containers."* 2>/dev/null)" ]; then
     echo 'cleanup removed a fixed container name or left the id directory behind' >&2
     cat "$ENGINE_LOG" >&2
@@ -146,18 +203,67 @@ if env RUN_FAILS=1 bash "$tmp/testdata/e2e/run.sh" runtime-artifact > "$tmp/outp
     echo 'the runner passed although the engine refused to start the server' >&2
     exit 1
 fi
-# check-filesystem.sh creates and removes its own container, which is correct; any
-# other removal here names a container the run never got.
-if grep -F 'rm -f' "$ENGINE_LOG" | grep -Fqv 'created-container'; then
+# check-filesystem.sh creates and removes its own container and the foreground checks
+# record theirs, both of which is correct; any other removal here names a container
+# the run never got.
+if grep -F 'rm -f' "$ENGINE_LOG" | grep -Fqv -e 'created-container' -e 'foreground-container'; then
     echo 'a container that was never created was removed anyway' >&2
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
 
-# E2E_KEEP_CONTAINERS leaves the container for inspection, through the same path.
+# E2E_KEEP_CONTAINERS leaves the containers for inspection, through the same path.
 run_engine env E2E_KEEP_CONTAINERS=1
-if grep -Fq 'rm -f serving-container' "$ENGINE_LOG"; then
-    echo 'E2E_KEEP_CONTAINERS still removed the container' >&2
+if grep -Fq 'rm -f serving-container' "$ENGINE_LOG" ||
+    grep -Fq 'rm -f foreground-container' "$ENGINE_LOG"; then
+    echo 'E2E_KEEP_CONTAINERS still removed a container' >&2
     cat "$ENGINE_LOG" >&2
     exit 1
 fi
+
+# An image with several foreground checks starts several containers: each gets its own
+# id file, and cleanup removes every one of them.
+: > "$ENGINE_LOG"
+if bash "$tmp/testdata/e2e/run.sh" runtime-packages > "$tmp/output" 2>&1; then
+    echo 'the runner passed without ever reaching the failure' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fq 'the server did not answer' "$tmp/output" || {
+    echo 'the runner stopped somewhere other than the missing server' >&2
+    cat "$tmp/output" >&2
+    exit 1
+}
+for n in 1 2 3; do
+    grep -Eq -- "--cidfile .*/run-$n " "$ENGINE_LOG" || {
+        echo "foreground run $n did not get an id file of its own" >&2
+        cat "$ENGINE_LOG" >&2
+        exit 1
+    }
+done
+if [ "$(grep -Fxc 'rm -f foreground-container' "$ENGINE_LOG")" != 3 ]; then
+    echo 'cleanup did not remove each foreground container it started' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
+
+# An engine call that ignores TERM is still bounded: the kill grace stops it, so a
+# wedged start fails the run instead of hanging it.
+: > "$ENGINE_LOG"
+started=$SECONDS
+if env E2E_RUN_TIMEOUT=1 E2E_KILL_GRACE=1 HANG_RUN=1 \
+    bash "$tmp/testdata/e2e/run.sh" runtime-artifact > "$tmp/output" 2>&1; then
+    echo 'the runner passed although the engine never answered' >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+if ((SECONDS - started > 10)); then
+    echo "a TERM-ignoring engine call was not killed: it took $((SECONDS - started))s to fail" >&2
+    cat "$tmp/output" >&2
+    exit 1
+fi
+grep -Fxq 'rm -f foreground-container' "$ENGINE_LOG" || {
+    echo 'the interrupted run did not remove the foreground container it started' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}

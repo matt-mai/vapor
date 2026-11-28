@@ -4,11 +4,12 @@
 set -euo pipefail
 
 # A wedged engine has to fail this check instead of hanging the run that called it.
+# A wedged call can ignore timeout's TERM, so -k makes the bound absolute.
 command -v timeout >/dev/null 2>&1 || {
     echo 'missing timeout: every engine call is bounded with it' >&2
     exit 1
 }
-limit=(timeout "${E2E_IMAGE_TIMEOUT:-600}")
+limit=(timeout -k "${E2E_KILL_GRACE:-10}" "${E2E_IMAGE_TIMEOUT:-600}")
 
 archive=$1
 entrypoint=$2
@@ -18,6 +19,10 @@ store=$(mktemp -d)
 podman=(podman --root "$store/graph" --runroot "$store/run" --tmpdir "$store/tmp" --storage-driver vfs)
 image=
 cleanup() {
+    # E2E_KEEP_CONTAINERS leaves the container and its store in place for inspection.
+    if [ "${E2E_KEEP_CONTAINERS:-0}" = 1 ]; then
+        return 0
+    fi
     if [ -s "$store/container" ]; then
         "${limit[@]}" "${podman[@]}" rm --force --ignore --cidfile "$store/container" >/dev/null || true
     fi

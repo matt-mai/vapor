@@ -4,7 +4,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-export ARCHIVE="$tmp/root.tar"
+export ARCHIVE="$tmp/root.tar" ENGINE_LOG="$tmp/engine.log"
 mkdir -p "$tmp/root/etc/removed" "$tmp/root/usr/bin"
 printf 'expected bundle\n' > "$tmp/root/etc/bundle"
 touch "$tmp/root/etc/removed/child" "$tmp/root/usr/bin/sh"
@@ -12,7 +12,7 @@ cat > "$tmp/engine" <<'SH'
 #!/bin/bash
 case "$1" in
     create) echo fake-container ;;
-    rm) ;;
+    rm) echo "rm $*" >> "$ENGINE_LOG" ;;
     export) cat "$ARCHIVE" ;;
     *) exit 1 ;;
 esac
@@ -42,3 +42,20 @@ reject 'survived' build '/etc/removed absent'
 tar -cf "$ARCHIVE" -C "$tmp/root" ./etc/removed/child ./usr/bin/sh
 reject 'survived' build '/etc/removed absent'
 reject 'present in a hardened runtime image' serve
+
+# The helper removes the container it created, unless E2E_KEEP_CONTAINERS keeps it.
+tar -cf "$ARCHIVE" -C "$tmp/root" ./etc/bundle
+: > "$ENGINE_LOG"
+check serve '/etc/bundle starts:expected'
+grep -Fq 'rm -f fake-container' "$ENGINE_LOG" || {
+    echo 'the helper did not remove the container it created' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+}
+: > "$ENGINE_LOG"
+E2E_KEEP_CONTAINERS=1 check serve '/etc/bundle starts:expected'
+if grep -Fq 'rm -f fake-container' "$ENGINE_LOG"; then
+    echo 'E2E_KEEP_CONTAINERS still removed the container' >&2
+    cat "$ENGINE_LOG" >&2
+    exit 1
+fi
