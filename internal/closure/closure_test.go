@@ -27,6 +27,8 @@ const (
 	dynRunpath = 29
 	dynFlags1  = 0x6ffffffb
 	dynNull    = 0
+
+	shfCompressed = 0x800
 )
 
 var origin = vfs.Origin{Package: "pkg", Slice: "pkg_slice", Path: "slices/pkg.yaml"}
@@ -715,5 +717,53 @@ func TestCheck_EachExecutableSearchesItsOwnChain(t *testing.T) {
 	want := "/custom/libz.so.3: needs liby.so.2"
 	if err == nil || !strings.Contains(err.Error(), want) {
 		t.Fatalf("error = %v, want %q", err, want)
+	}
+}
+
+// A compressed section states its own uncompressed size, so a small file can ask the
+// parser for gigabytes. Refusing the claim keeps that an error in the image, where
+// letting debug/elf believe it would end the process instead.
+func TestCheck_RejectsCompressedMetadataBeyondLimit(t *testing.T) {
+	// A section whose header claims this much expands to more than any image needs.
+	const huge = 1 << 30
+	tests := []struct {
+		name   string
+		object func(t *testing.T) []byte
+	}{
+		{
+			name: "section name table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{})
+				// Section 3 is .shstrtab; claim it as compressed and oversized.
+				shdr := uint64(len(out)) - 64
+				binary.LittleEndian.PutUint64(out[shdr+8:], shfCompressed)
+				binary.LittleEndian.PutUint64(out[shdr+32:], huge)
+				return out
+			},
+		},
+		{
+			name: "dynamic string table",
+			object: func(t *testing.T) []byte {
+				t.Helper()
+				out := build(t, elfSpec{needed: []string{"libc.so.6"}})
+				// Section 2 is .dynstr, which .dynamic links to.
+				shoff := binary.LittleEndian.Uint64(out[40:])
+				shdr := shoff + 2*64
+				binary.LittleEndian.PutUint64(out[shdr+8:], shfCompressed)
+				binary.LittleEndian.PutUint64(out[shdr+32:], huge)
+				return out
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := vfs.New()
+			add(t, tree, "/usr/bin/app", tc.object(t))
+			err := closure.Check(tree, "linux/amd64")
+			if err == nil || !strings.Contains(err.Error(), "compressed ELF metadata exceeds the size limit") {
+				t.Fatalf("error = %v", err)
+			}
+		})
 	}
 }

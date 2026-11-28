@@ -105,15 +105,22 @@ func importedLibraries(file *elf.File) ([]string, error) {
 
 // parse reports a panic from debug/elf as a failure, because that package is not
 // hardened against hostile input and package bytes are still untrusted content.
+// Metadata expansion is bounded before and after the parse, because a claim debug/elf
+// believes and then allocates cannot be recovered from.
 func parse(data io.ReaderAt) (file *elf.File, err error) {
-	file, err = guard(func() (*elf.File, error) {
+	return guard(func() (*elf.File, error) {
+		if limitErr := checkNameTableExpansion(data); limitErr != nil {
+			return nil, fmt.Errorf("unparsable ELF content: %w", limitErr)
+		}
 		parsed, parseErr := elf.NewFile(data)
 		if parseErr != nil {
 			return nil, fmt.Errorf("unparsable ELF content: %w", parseErr)
 		}
+		if limitErr := checkDynamicExpansion(parsed); limitErr != nil {
+			return nil, fmt.Errorf("unparsable ELF content: %w", limitErr)
+		}
 		return parsed, nil
 	})
-	return file, err
 }
 
 // guard runs one debug/elf operation and reports a panic as a failure.
