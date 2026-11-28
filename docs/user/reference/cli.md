@@ -174,7 +174,10 @@ Every build produces a provenance document for each platform image, and an SPDX
 document unless the specification turns the SBOM off. `--oci-dir` includes the
 statements, which wrap those documents. A loadable `--tarball` contains the image but
 not the statements. `--attestations-dir` writes the documents themselves, without the
-wrapper, as plain JSON files named `<image>-<platform>-<format>.json`.
+wrapper, as plain JSON files named `<image>-<platform>-<format>.json`, with every byte
+of the image name outside `[a-z0-9._]` percent-escaped (`example.invalid/app` becomes
+`example.invalid%2Fapp`). Several images can share one directory; a build removes only
+the files it could have written for its own image.
 
 By default, `--push` uploads the image and statements by digest before it writes any
 tags. If the registry does not support the Referrers API, the command fails without

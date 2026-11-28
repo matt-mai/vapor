@@ -116,8 +116,9 @@ by `sbom.enabled`, which covers the SPDX document only.
 An SLSA statement already is an in-toto statement, so the build attaches it unchanged:
 no second wrapper is added around `buildDefinition`/`runDetails`. Its subject is the
 platform manifest. The predicate on its own is the provenance document:
-`--attestations-dir` writes that to `<image>-<platform>-provenance.json`, and
-`--sign-key` wraps the attached statement in a signed DSSE envelope. See
+`--attestations-dir` writes that to `<image>-<platform>-provenance.json`, with the
+image name percent-escaped. With `--sign-key` the attached statement is wrapped in a
+signed DSSE envelope. See
 [attachment](attest.md#attachment-topology).
 
 ## Working on this package

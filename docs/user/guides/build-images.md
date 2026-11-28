@@ -77,13 +77,17 @@ wrapper:
 
 ```bash
 vaporize build --oci-dir out/image --attestations-dir out/attestations
-ls out/attestations   # example.invalid-app-linux-amd64-provenance.json, …-spdx.json
-grype sbom:out/attestations/example.invalid-app-linux-amd64-spdx.json
+ls out/attestations   # example.invalid%2Fapp-linux-amd64-provenance.json, …-spdx.json
+grype sbom:out/attestations/example.invalid%2Fapp-linux-amd64-spdx.json
 ```
 
-A scanner reads these files directly. The copies inside the image are wrapped in a
-statement that names the image digest, which is what a verifier needs and what a
-scanner cannot read.
+A scanner reads these files directly. The image name in a file name is percent-escaped
+so that two images can never write the same file: a slash, a colon and the escape
+character itself become `%2F`, `%3A` and `%25`. You can build several images into one
+directory; a build only replaces and removes the files of its own image.
+
+The copies inside the image are wrapped in a statement that names the image digest,
+which is what a verifier needs and what a scanner cannot read.
 
 Vapor only writes to destinations that are free to use. It builds the output next
 to the destination and moves it into place when it is complete, so a failed build
