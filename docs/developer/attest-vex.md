@@ -160,7 +160,7 @@ tree shows:
 - A path that cannot be resolved fails the claim. "Could not check" never becomes
   "not there".
 - With the `vex.check-absent-paths` switch on, a `not_affected` claim that names no path
-  fails, which is the default and is described in [VEX in the specification](../user/reference/spec.md).
+  fails, which is the default and is described in [VEX in the specification](../user/reference/spec.md#vex).
 - With the switch off, the claim is published with the note "The absent paths of this
   claim were not checked against the image", so the waiver is visible in the payload
   rather than implied.

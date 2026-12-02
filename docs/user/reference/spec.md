@@ -67,7 +67,8 @@ added.
 
 An SPDX document is attached to every platform image when `sbom` is left on, and a
 provenance statement and a VEX statement whether it is on or off. VEX claims are only
-published after they match the finished image. See [what works today](status.md).
+published after they match the finished image; see [vex](#vex) and
+[what works today](status.md).
 
 ## Identity fields
 
@@ -174,6 +175,88 @@ vaporize: operation failed: container.entrypoint /bin/sh is not in the image; ha
 ```
 
 A relative name is looked up on `PATH` at run time and is accepted without a check.
+
+## vex
+
+`vex` says what the image claims about known vulnerabilities. Vapor never looks a
+vulnerability up online: every claim is either written out under `assertions` or
+imported from a local OpenVEX document listed under `inputs`.
+
+```yaml
+vex:
+  check-absent-paths: true
+  inputs: [vex/review.json]
+  assertions:
+    - vulnerability: CVE-2099-12345
+      package: example-library
+      status: not_affected
+      justification: vulnerable_code_not_present
+      statement: The vulnerable code is not compiled into this build.
+      absent-paths: [/usr/bin/example]
+    - vulnerability: GHSA-example
+      artifact: server
+      status: affected
+      statement: Update to a server build that carries the fix.
+```
+
+### inputs
+
+Each entry is the path of a local file holding one OpenVEX v0.2.0 document,
+relative to the specification file: clean, slash-separated, no `..`, no absolute
+path, no backslash. Listing the same path twice is refused. Locking records every
+input in the lock with its SHA256 and size, and builds read only those locked
+bytes, so a file changed after locking fails the build. One document per file, and
+only OpenVEX v0.2.0; anything else is refused.
+
+### assertions
+
+Each assertion is one claim about one package or one artifact:
+
+| Field           | Rules                                                                                                          |
+| --------------- | -------------------------------------------------------------------------------------------------------------- |
+| `vulnerability` | Required. A single-line identifier such as `CVE-…` or `GHSA-…`, without surrounding whitespace.                |
+| `package`       | Exactly one of `package` and `artifact` is required. `package` names a package from `contents.packages`.      |
+| `artifact`      | `artifact` names an artifact from `contents.artifacts`.                                                       |
+| `status`        | One of the four statuses below.                                                                                |
+| `justification` | Only for `not_affected`, and required there. One of the five labels below.                                    |
+| `statement`     | Required. One sentence a reader can act on.                                                                    |
+| `absent-paths`  | Only for `not_affected`: clean absolute image paths such as `/usr/bin/example`, no duplicates.                 |
+
+The same vulnerability claimed twice for the same package or artifact is refused.
+
+`status` is one of:
+
+- `not_affected` — the vulnerability does not apply to this image. Needs a
+  `justification`, and by default `absent-paths` the image must not contain.
+- `affected` — it does apply. `statement` says what a reader has to do about it.
+- `fixed` — a fixed version is already in the image.
+- `under_investigation` — still being reviewed.
+
+`justification` is one of `component_not_present`,
+`vulnerable_code_not_present`, `vulnerable_code_not_in_execute_path`,
+`vulnerable_code_cannot_be_controlled_by_adversary` and
+`inline_mitigations_already_exist`.
+
+### check-absent-paths
+
+Defaults to `true`. With it on, a `not_affected` claim must name at least one path
+in `absent-paths`, and before the claim is published every named path is checked
+against the finished image: a path that exists — even through a symlink — or that
+cannot be resolved fails the build. With it off, a `not_affected` claim may leave
+`absent-paths` out, and the published statement says the paths were not checked.
+
+### What the build does with the claims
+
+- A claim is resolved per platform against the lock. Naming a package or artifact
+  the image does not contain fails the build rather than dropping the claim
+  quietly, and a claim imported from a file that disagrees with an inline claim
+  about the same vulnerability stops the build.
+- `not_affected` claims are published only after their absent paths match the
+  finished image. In the published statement a package is named by its package URL,
+  the same identifier the SPDX document uses, so a scanner can match the two.
+- Every platform at least one claim applies to gets one OpenVEX statement attached
+  to its image; a platform no claim applies to gets none. `vaporize vex` writes the
+  same statements to files, see [the CLI reference](cli.md#vaporize-vex).
 
 ## YAML rules
 
