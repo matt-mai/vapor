@@ -7,7 +7,7 @@ require (
 	github.com/google/go-containerregistry v0.22.1
 	github.com/klauspost/compress v1.20.5
 	github.com/spf13/cobra v1.10.2
-	github.com/ulikunitz/xz v0.5.17
+	github.com/ulikunitz/xz v0.5.18
 	go.starlark.net v0.0.0-20250417143717-f57e51f710eb
 	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
