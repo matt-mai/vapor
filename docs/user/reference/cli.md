@@ -168,8 +168,10 @@ Reads the lock, assembles each platform and prints the image digest.
 Every build produces a provenance document for each platform image, and an SPDX
 document unless the specification turns the SBOM off. `--oci-dir` includes the
 statements, which wrap those documents. A loadable `--tarball` contains the image but
-not the statements. `--attestations-dir` writes the documents themselves, without the
-wrapper, as plain JSON files in a directory per image: `example.org/app` on
+not the statements. Neither form reaches an engine's image store until you load it, see
+[load it into a local image store](../guides/build-images.md#load-it-into-a-local-image-store).
+`--attestations-dir` writes the documents themselves, without the wrapper, as plain JSON
+files in a directory per image: `example.org/app` on
 `linux/amd64` becomes `<dir>/example.org%2Fapp/linux-amd64-spdx.json`. The `/` and `:`
 of the image name are percent-encoded, so two images never share a directory; a name
 too long for a directory entry is shortened with a digest suffix, and a symlink at an

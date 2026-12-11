@@ -106,6 +106,47 @@ To export a second time, choose another path or delete the earlier layout or tar
 first. A replaced attestation file is replaced in one step, so a reader never sees a
 half-written statement.
 
+## Load it into a local image store
+
+Vapor writes an image to a layout or a tarball. Getting it into Docker or Podman is one
+more command:
+
+```bash
+vaporize build --tarball out/image.tar
+podman load -i out/image.tar        # Loaded image: localhost/v1:latest
+```
+
+Podman reads that archive as it is, because it is a standard OCI layout in one file. To
+choose the name yourself, copy from a layout directory instead:
+
+```bash
+vaporize build --oci-dir out/image
+skopeo copy oci:out/image:v1 containers-storage:example.org/app:v1
+```
+
+Docker expects a docker-archive rather than an OCI layout, so it reads the same directory
+through the daemon:
+
+```bash
+skopeo copy oci:out/image:v1 docker-daemon:example.org/app:v1
+```
+
+The `:v1` after the directory is the tag `--oci-dir` wrote, and `skopeo` needs it: a
+layout can hold several entries. `--oci-dir` records every tag from the specification,
+while `--tarball` carries only the first. The directory also includes the attestation
+statements, which the loadable tarball leaves out.
+
+A loaded tarball takes its name from that tag, not from the image name, so a
+specification tagged `v1` arrives as `localhost/v1:latest`. Name the image with
+`skopeo copy` as above, or tag it afterwards:
+
+```bash
+podman tag localhost/v1:latest example.org/app:v1
+```
+
+Loading stays a separate step on purpose. A build needs no container engine, no daemon and
+no root, so it runs where none of them exist.
+
 ## Push to a registry
 
 ```bash

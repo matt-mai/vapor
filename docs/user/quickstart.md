@@ -174,9 +174,10 @@ The server runs as user `65532`, so the image starts without root and holds no
 shell or package manager.
 
 The specification declares `tags: [v1]`, so the loaded image is named
-`localhost/v1:latest`. The digest `vaporize build` printed describes the whole
-index, which is what the tarball carries; the engine unwraps it to the single
-platform image inside.
+`localhost/v1:latest`. To give it the name from the specification instead, see
+[load it into a local image store](guides/build-images.md#load-it-into-a-local-image-store).
+The digest `vaporize build` printed describes the whole index, which is what the
+tarball carries; the engine unwraps it to the single platform image inside.
 
 ## Step 5: build it again
 
