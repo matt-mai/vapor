@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -68,8 +69,10 @@ func newBuildCommand() *cobra.Command {
 	command.Flags().StringVar(&options.specPath, "spec", "", "image specification path")
 	command.Flags().StringVar(&options.lockPath, "lock", "", "lock file path")
 	command.Flags().StringVar(&options.cacheDir, "cache-dir", "", "verified input cache directory")
-	command.Flags().StringVar(&options.ociDir, "oci-dir", "", "write an OCI image layout to a new directory")
-	command.Flags().StringVar(&options.tarball, "tarball", "", "write an OCI image layout tarball to a new file")
+	command.Flags().StringVar(&options.ociDir, "oci-dir", "",
+		"write an OCI image layout to this directory")
+	command.Flags().StringVar(&options.tarball, "tarball", "",
+		"write an OCI image layout tarball to this file")
 	command.Flags().BoolVar(&options.push, "push", false,
 		"publish the image under the declared tags and upload its attestations")
 	command.Flags().BoolVar(&options.imageOnly, "image-only", false,
@@ -93,7 +96,10 @@ func (options *buildOptions) resolve(args []string) error {
 	if options.imageOnly && !options.push {
 		return errors.New("--image-only requires --push")
 	}
-	return options.resolveSinks()
+	if err := options.resolveSinks(); err != nil {
+		return err
+	}
+	return options.refuseInputSinks()
 }
 
 // resolvePaths fills the input paths from the argument, the flag or the default.
@@ -113,6 +119,75 @@ func (options *buildOptions) resolveSinks() error {
 	}
 	if options.ociDir != "" && options.ociDir == options.attestationsDir {
 		return errors.New("--oci-dir and --attestations-dir must name different destinations")
+	}
+	if options.ociDir != "" && options.attestationsDir != "" {
+		dir := resolvePath(options.ociDir)
+		if strings.HasPrefix(resolvePath(options.attestationsDir), dir+string(filepath.Separator)) {
+			return errors.New("--oci-dir must not replace the directory --attestations-dir writes into")
+		}
+	}
+	return nil
+}
+
+// exportSink is one output the build writes, and what an export may replace there.
+type exportSink struct {
+	path      string
+	flag      string
+	directory bool
+}
+
+// inputSource is a file the build reads, named as a reader would say it.
+type inputSource struct {
+	path string
+	name string
+}
+
+// refuseInputSinks refuses an export that would replace a file the build read, or a
+// directory holding one. An export replaces what it finds, so this is what keeps a build
+// from destroying its own inputs.
+func (options *buildOptions) refuseInputSinks() error {
+	sources := options.inputSources()
+	for _, sink := range []exportSink{
+		{options.ociDir, "--oci-dir", true},
+		{options.tarball, "--tarball", false},
+	} {
+		if err := refuseSink(sink, sources); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (options *buildOptions) inputSources() []inputSource {
+	sources := make([]inputSource, 0, 3)
+	for _, source := range []inputSource{
+		{options.specPath, "the specification"},
+		{options.lockPath, "the lock file"},
+		{options.signKey, "the signing key"},
+	} {
+		if source.path != "" {
+			sources = append(sources, source)
+		}
+	}
+	return sources
+}
+
+// refuseSink refuses one destination that would replace an input, or a directory a
+// directory export would delete along with what it holds.
+func refuseSink(sink exportSink, sources []inputSource) error {
+	if sink.path == "" {
+		return nil
+	}
+	output := resolvePath(sink.path)
+	for _, source := range sources {
+		input := resolvePath(source.path)
+		if output == input {
+			return fmt.Errorf("%s %q would replace %s", sink.flag, sink.path, source.name)
+		}
+		if sink.directory && strings.HasPrefix(input, output+string(filepath.Separator)) {
+			return fmt.Errorf("%s %q would replace a directory holding %s",
+				sink.flag, sink.path, source.name)
+		}
 	}
 	return nil
 }

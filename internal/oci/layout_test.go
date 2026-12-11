@@ -446,23 +446,24 @@ func TestLayout_RefusesAnEmptyDestination(t *testing.T) {
 	}
 }
 
-func TestWriteDirectory_RefusesAnEmptyDirectoryOrSymlink(t *testing.T) {
+func TestWriteDirectory_ReplacesAnEmptyDirectoryAndRefusesASymlink(t *testing.T) {
 	layout, store := layoutFixture(t)
 	dir := t.TempDir()
+	if err := layout.WriteDirectory(context.Background(), dir, store); err != nil {
+		t.Fatalf("export over an empty directory: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "index.json")); err != nil {
+		t.Fatalf("empty directory was not replaced: %v", err)
+	}
 	link := filepath.Join(t.TempDir(), "linked")
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{dir, link, link + string(os.PathSeparator)} {
-		if err := layout.WriteDirectory(context.Background(), path, store); err == nil || !strings.Contains(err.Error(), "already exists") {
-			t.Fatalf("export to %s = %v, want occupied path error", path, err)
-		}
+	if err := layout.WriteDirectory(context.Background(), link, store); err == nil {
+		t.Fatal("exported through a symlink")
 	}
 	if target, err := os.Readlink(link); err != nil || target != dir {
 		t.Fatalf("destination link changed: %q %v", target, err)
-	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("empty directory changed: %v %v", entries, err)
 	}
 }
 
@@ -472,7 +473,9 @@ func (f sourceFunc) Open(digest string, size int64) (io.ReadCloser, error) {
 	return f(digest, size)
 }
 
-func TestWriteDirectory_RefusesAPathOccupiedDuringStaging(t *testing.T) {
+// A destination that appears while the export is staged is held to the same rule as one
+// that was there from the start: replaceable paths are replaced, anything else is refused.
+func TestWriteDirectory_RefusesAnUnrelatedDestinationThatAppearedDuringStaging(t *testing.T) {
 	layout, store := layoutFixture(t)
 	parent := t.TempDir()
 	dst := filepath.Join(parent, "image")
@@ -480,20 +483,43 @@ func TestWriteDirectory_RefusesAPathOccupiedDuringStaging(t *testing.T) {
 		if err := os.MkdirAll(dst, 0o700); err != nil {
 			return nil, err
 		}
+		if err := os.WriteFile(filepath.Join(dst, "notes.txt"), []byte("precious\n"), 0o600); err != nil {
+			return nil, err
+		}
 		return store.Open(digest, size)
 	})
-	if err := layout.WriteDirectory(t.Context(), dst, source); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("staged export = %v, want occupied path error", err)
+	if err := layout.WriteDirectory(t.Context(), dst, source); err == nil {
+		t.Fatal("exported over a directory holding unrelated files")
 	}
-	if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
-		t.Fatalf("destination is not empty: %v %v", entries, err)
+	if body, err := os.ReadFile(filepath.Join(dst, "notes.txt")); err != nil || string(body) != "precious\n" {
+		t.Fatalf("unrelated file changed: %q %v", body, err)
 	}
 	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 1 || entries[0].Name() != "image" {
 		t.Fatalf("failed export left unexpected entries: %v %v", entries, err)
 	}
 }
 
-func TestWriteTarball_RefusesAPathOccupiedDuringStaging(t *testing.T) {
+// A previous export is replaced in place, leaving neither the staged directory nor the
+// tree it replaced behind.
+func TestWriteDirectory_ReplacesAPreviousExport(t *testing.T) {
+	layout, store := layoutFixture(t)
+	parent := t.TempDir()
+	dst := filepath.Join(parent, "image")
+	for run := 1; run <= 2; run++ {
+		if err := layout.WriteDirectory(t.Context(), dst, store); err != nil {
+			t.Fatalf("export %d: %v", run, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dst, "index.json")); err != nil {
+			t.Fatalf("export %d left no layout: %v", run, err)
+		}
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "image" {
+		t.Fatalf("replaced export left entries behind: %v %v", entries, err)
+	}
+}
+
+func TestWriteTarball_ReplacesAPathOccupiedDuringStaging(t *testing.T) {
 	layout, store := layoutFixture(t)
 	parent := t.TempDir()
 	dst := filepath.Join(parent, "image.tar")
@@ -503,14 +529,42 @@ func TestWriteTarball_RefusesAPathOccupiedDuringStaging(t *testing.T) {
 		}
 		return store.Open(digest, size)
 	})
-	if err := layout.WriteTarball(t.Context(), dst, source, nil); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("staged export = %v, want occupied path error", err)
+	if err := layout.WriteTarball(t.Context(), dst, source, nil); err != nil {
+		t.Fatalf("export over a file that appeared during staging: %v", err)
 	}
-	if body, err := os.ReadFile(dst); err != nil || string(body) != "keep\n" {
-		t.Fatalf("destination content changed: %q %v", body, err)
+	if body, err := os.ReadFile(dst); err != nil || string(body) == "keep\n" {
+		t.Fatalf("destination was not replaced: %q %v", body, err)
 	}
 	if entries, err := os.ReadDir(parent); err != nil || len(entries) != 1 || entries[0].Name() != "image.tar" {
-		t.Fatalf("failed export left unexpected entries: %v %v", entries, err)
+		t.Fatalf("export left unexpected entries: %v %v", entries, err)
+	}
+}
+
+// A previous archive is replaced in place, leaving no temporary file behind.
+func TestWriteTarball_ReplacesAPreviousArchive(t *testing.T) {
+	layout, store := layoutFixture(t)
+	parent := t.TempDir()
+	dst := filepath.Join(parent, "image.tar")
+	var first []byte
+	for run := 1; run <= 2; run++ {
+		if err := layout.WriteTarball(t.Context(), dst, store, nil); err != nil {
+			t.Fatalf("export %d: %v", run, err)
+		}
+		body, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run == 1 {
+			first = body
+			continue
+		}
+		if !bytes.Equal(body, first) {
+			t.Fatal("replaced archive differs from the first export")
+		}
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "image.tar" {
+		t.Fatalf("replaced export left entries behind: %v %v", entries, err)
 	}
 }
 

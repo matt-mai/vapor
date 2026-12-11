@@ -90,21 +90,24 @@ A scanner reads these files directly. The copies inside the image are wrapped in
 statement that names the image digest, which is what a verifier needs and what a
 scanner cannot read.
 
-Vapor only writes to destinations that are free to use. It builds the output next
-to the destination and moves it into place when it is complete, so a failed build
-never leaves a half-written layout.
+Vapor builds the output next to the destination and moves it into place when it is
+complete, so a failed build never leaves a half-written layout, and the export you had
+before stays readable.
 
-| Output      | Destination                                       | Result              |
-| ----------- | ------------------------------------------------- | ------------------- |
-| `--oci-dir` | A path that does not exist yet                    | Created             |
-| `--oci-dir` | An existing path, including an empty directory    | Refused             |
-| `--attestations-dir` | An existing path                          | Reused, files replaced |
-| `--tarball` | A path that does not exist yet | Created |
-| `--tarball` | A symlink, directory or other file type           | Refused             |
+| Output      | Destination                                                    | Result                 |
+| ----------- | -------------------------------------------------------------- | ---------------------- |
+| `--oci-dir` | A path that does not exist yet                                 | Created                |
+| `--oci-dir` | An empty directory, or a layout a previous build wrote         | Replaced               |
+| `--oci-dir` | A directory holding anything else                              | Refused                |
+| `--attestations-dir` | An existing path                                      | Reused, files replaced |
+| `--tarball` | A path that does not exist yet, or a regular file              | Created or replaced    |
+| `--tarball` | A symlink, directory or other file type                        | Refused                |
 
-To export a second time, choose another path or delete the earlier layout or tarball
-first. A replaced attestation file is replaced in one step, so a reader never sees a
-half-written statement.
+A second export replaces the first, so a repeated build needs no cleanup in between.
+Nothing outside an export is touched: a destination that would replace the
+specification, the lock file or the signing key is refused, and so is a layout directory
+that holds one of them. A replaced attestation file is replaced in one step, so a reader
+never sees a half-written statement.
 
 ## Load it into a local image store
 

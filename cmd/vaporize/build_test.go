@@ -349,23 +349,59 @@ func TestRun_BuildRefusesTarballOverAnInput(t *testing.T) {
 	if err := os.Symlink(fixture.dir, alias); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{fixture.specPath, fixture.lockPath, keyPath} {
-		t.Run(filepath.Base(path), func(t *testing.T) {
-			before, err := os.ReadFile(path)
+	for _, input := range []struct{ path, named string }{
+		{fixture.specPath, "the specification"},
+		{fixture.lockPath, "the lock file"},
+		{keyPath, "the signing key"},
+	} {
+		t.Run(filepath.Base(input.path), func(t *testing.T) {
+			before, err := os.ReadFile(input.path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var stdout, stderr bytes.Buffer
-			dst := filepath.Join(alias, filepath.Base(path))
+			dst := filepath.Join(alias, filepath.Base(input.path))
 			args := append(fixture.args("build"), "--tarball", dst, "--sign-key", keyPath)
 			if code := run(args, &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
-				!strings.Contains(stderr.String(), "already exists; choose a new path") {
+				!strings.Contains(stderr.String(), "would replace "+input.named) {
 				t.Fatalf("build code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 			}
-			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+			if after, err := os.ReadFile(input.path); err != nil || !bytes.Equal(before, after) {
 				t.Fatalf("input changed: %v", err)
 			}
 		})
+	}
+}
+
+// A layout directory holding an input is refused too: replacing it would delete the file
+// the build just read.
+func TestRun_BuildRefusesALayoutHoldingAnInput(t *testing.T) {
+	t.Parallel()
+	fixture := newBuildFixture(t)
+	var stdout, stderr bytes.Buffer
+	if code := run(fixture.args("lock"), &stdout, &stderr); code != 0 {
+		t.Fatalf("lock code=%d stderr=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(append(fixture.args("build"), "--oci-dir", fixture.dir), &stdout, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "would replace a directory holding the specification") {
+		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+// The directory export refuses a path that holds the statements the same run writes,
+// because replacing it would delete them.
+func TestRun_BuildRefusesAnOciDirHoldingTheAttestationsDir(t *testing.T) {
+	t.Parallel()
+	fixture := newBuildFixture(t)
+	var stdout, stderr bytes.Buffer
+	ociDir := filepath.Join(fixture.dir, "out")
+	args := append(fixture.args("build"), "--oci-dir", ociDir,
+		"--attestations-dir", filepath.Join(ociDir, "statements"))
+	if code := run(args, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "must not replace the directory --attestations-dir writes into") {
+		t.Fatalf("build code=%d stderr=%q", code, stderr.String())
 	}
 }
 
@@ -381,7 +417,9 @@ func TestRun_BuildRefusesDuplicateSinks(t *testing.T) {
 	}
 }
 
-func TestRun_BuildKeepsThePreviousLayoutWhenExportFails(t *testing.T) {
+// A second build to the same paths replaces the layout the first one wrote, so a repeated
+// command needs no cleanup in between.
+func TestRun_BuildReplacesAPreviousLayout(t *testing.T) {
 	t.Parallel()
 	fixture := newBuildFixture(t)
 	var stdout, stderr bytes.Buffer
@@ -389,22 +427,31 @@ func TestRun_BuildKeepsThePreviousLayoutWhenExportFails(t *testing.T) {
 		t.Fatalf("lock code=%d stderr=%q", code, stderr.String())
 	}
 	ociDir := filepath.Join(fixture.dir, "out")
-	if code := run(append(fixture.args("build"), "--oci-dir", ociDir), &stdout, &stderr); code != 0 {
-		t.Fatalf("first build code=%d stderr=%q", code, stderr.String())
+	for attempt := 1; attempt <= 2; attempt++ {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(append(fixture.args("build"), "--oci-dir", ociDir), &stdout, &stderr); code != 0 {
+			t.Fatalf("build %d code=%d stderr=%q", attempt, code, stderr.String())
+		}
+		if _, err := os.Lstat(filepath.Join(ociDir, "index.json")); err != nil {
+			t.Fatalf("build %d left no layout: %v", attempt, err)
+		}
 	}
-	before, err := os.ReadFile(filepath.Join(ociDir, "index.json"))
+	entries, err := os.ReadDir(fixture.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stdout.Reset()
-	stderr.Reset()
-	if code := run(append(fixture.args("build"), "--oci-dir", ociDir), &stdout, &stderr); code != 1 || stdout.Len() != 0 ||
-		!strings.Contains(stderr.String(), "already exists; choose a new path") {
-		t.Fatalf("occupied build code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	layouts := 0
+	for _, entry := range entries {
+		if entry.Name() == "out" {
+			layouts++
+		}
+		if strings.HasPrefix(entry.Name(), ".vapor-") {
+			t.Fatalf("replaced export left %q behind", entry.Name())
+		}
 	}
-	after, err := os.ReadFile(filepath.Join(ociDir, "index.json"))
-	if err != nil || !bytes.Equal(before, after) {
-		t.Fatalf("previous layout changed: %v", err)
+	if layouts != 1 {
+		t.Fatalf("layout directories = %d, want 1", layouts)
 	}
 }
 

@@ -157,8 +157,8 @@ Reads the lock, assembles each platform and prints the image digest.
 | `--spec`       | `image.yaml`    | Specification path.                                                                       |
 | `--lock`       | derived         | Lock path. Default: the spec path with `.lock.yaml`, so `app.yaml` gives `app.lock.yaml`. |
 | `--cache-dir`  | your user cache | Where verified bytes are stored. `vapor` inside it.                                       |
-| `--oci-dir`    | none            | Write an OCI layout to this new directory.                                                |
-| `--tarball`    | none            | Write an OCI archive to this file.                                                        |
+| `--oci-dir`    | none            | Write an OCI layout to this directory, replacing a previous export.                       |
+| `--tarball`    | none            | Write an OCI archive to this file, replacing a previous export.                           |
 | `--push`       | off             | Publish the image and its attestations under the declared repository and tags.             |
 | `--image-only` | off             | Skip registry attestations. Requires `--push`; local outputs are unchanged.               |
 | `-j`, `--jobs` | `0`             | Platforms built at once; `0` means all of them.                                           |
@@ -187,10 +187,14 @@ write could not be confirmed and lists any earlier tags confirmed on the new dig
 
 `--oci-dir`, `--tarball` and `--attestations-dir` may be given together, but never two
 of them with the same path.
-`--oci-dir` and `--tarball` need new paths. They do not replace anything, even if
-another process creates the path during the build. `--attestations-dir` can replace
-existing statement files of the image being built, and removes a statement of that
-image the build no longer writes. It never removes or replaces a file of another image. A negative `--jobs` is refused.
+An export replaces the one before it: `--tarball` overwrites a regular file, and
+`--oci-dir` replaces an empty directory or a layout it wrote before. Any other
+destination is refused rather than deleted, and so is a path that would replace the
+specification, the lock file, the signing key, or a directory holding one of them.
+`--oci-dir` must also not hold the directory `--attestations-dir` writes into.
+`--attestations-dir` can replace existing statement files of the image being built, and
+removes a statement of that image the build no longer writes. It never removes or
+replaces a file of another image. A negative `--jobs` is refused.
 
 `--push` needs at least one tag in the specification. It requires HTTPS for the
 registry, authentication servers and any redirects.

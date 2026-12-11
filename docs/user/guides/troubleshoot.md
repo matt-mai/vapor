@@ -232,17 +232,26 @@ there, or choose a different path.
 ## Export errors
 
 ```text
-vaporize: operation failed: write OCI layout: layout destination "out" already exists; choose a new path
+vaporize: operation failed: write OCI layout: layout directory destination "out" is not a previous export; choose an empty or new path
 ```
 
-`--oci-dir` writes to a new path only. Delete the earlier output, or choose another
-name.
+`--oci-dir` replaces an empty directory or a layout it wrote before. A directory holding
+anything else is left alone rather than deleted. Choose another path, or move what is in
+that directory first.
 
 ```text
-vaporize: operation failed: write tarball: tarball destination "out.tar" already exists; choose a new path
+vaporize: operation failed: write tarball: tarball destination "out.tar" is not a regular file
 ```
 
-`--tarball` writes to a new file only. Choose another name or move the earlier archive.
+`--tarball` replaces a regular file. A directory, symlink or other entry at that path is
+refused, so name a file.
+
+```text
+vaporize: operation failed: --tarball "image.yaml" would replace the specification
+```
+
+An export never replaces a file the build read. Choose a path away from the
+specification, the lock file and the signing key.
 
 ```text
 vaporize: operation failed: --push requires at least one tag in the specification

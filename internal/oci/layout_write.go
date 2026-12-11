@@ -13,7 +13,8 @@ import (
 	"strings"
 )
 
-// WriteDirectory stages the layout beside dst and publishes it at a new path.
+// WriteDirectory stages the layout beside dst and publishes it, replacing the layout a
+// previous export left there.
 func (l *Layout) WriteDirectory(ctx context.Context, dst string, source BlobSource) error {
 	if ctx == nil {
 		return errors.New("layout context must not be nil")
@@ -29,17 +30,16 @@ func (l *Layout) WriteDirectory(ctx context.Context, dst string, source BlobSour
 	if err != nil {
 		return err
 	}
-	if destErr := checkNewDestination(dst, "layout"); destErr != nil {
+	if destErr := checkReplaceableDestination(dst, layoutExport); destErr != nil {
 		return destErr
 	}
 	staging, err := stageLayout(ctx, dst, entries, source)
 	if err != nil {
 		return err
 	}
-	// One rename publishes the tree: the destination is either absent or it is the
-	// complete layout, and a path that appeared during staging fails the export
-	// instead of being replaced. A canceled context after staging does not publish.
-	if err := publishExport(ctx, staging, dst, "layout directory"); err != nil {
+	// One rename publishes the tree, so the destination is either the previous layout or
+	// the complete new one. A canceled context after staging does not publish.
+	if err := publishExport(ctx, staging, dst, layoutExport); err != nil {
 		return errors.Join(err, os.RemoveAll(staging))
 	}
 	return nil
@@ -100,35 +100,111 @@ func writeLayoutFile(root string, entry *layoutEntry, source BlobSource) error {
 	return nil
 }
 
-// publishExport checks for cancellation immediately before the rename that makes a
-// staged export visible, so a context canceled at the last moment cannot publish.
-func publishExport(ctx context.Context, staged, dst, kind string) error {
+// exportKind names a staged export, which decides what a destination may be.
+type exportKind struct {
+	name      string
+	directory bool
+}
+
+var (
+	layoutExport  = exportKind{name: "layout directory", directory: true}
+	tarballExport = exportKind{name: "tarball", directory: false}
+)
+
+// publishExport makes a staged export visible at dst, replacing the export already there.
+// The previous tree is moved aside first, so every instant shows either the export a reader
+// already had or the new one, and a failed publish puts the previous one back. A
+// destination that is not replaceable fails the export instead of being overwritten.
+func publishExport(ctx context.Context, staged, dst string, kind exportKind) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := renameNoReplace(staged, dst); err != nil {
-		return fmt.Errorf("publish %s: %w", kind, err)
+	if err := checkReplaceableDestination(dst, kind); err != nil {
+		return err
+	}
+	_, statErr := os.Lstat(dst)
+	if errors.Is(statErr, os.ErrNotExist) {
+		if err := renameNoReplace(staged, dst); err != nil {
+			return fmt.Errorf("publish %s: %w", kind.name, err)
+		}
+		return nil
+	}
+	if statErr != nil {
+		return fmt.Errorf("inspect %s destination: %w", kind.name, statErr)
+	}
+	aside := staged + ".replaced"
+	if err := os.Rename(dst, aside); err != nil {
+		return fmt.Errorf("publish %s: %w", kind.name, err)
+	}
+	if err := os.Rename(staged, dst); err != nil {
+		return errors.Join(fmt.Errorf("publish %s: %w", kind.name, err), restoreExport(aside, dst))
+	}
+	if err := os.RemoveAll(aside); err != nil {
+		return fmt.Errorf("remove the replaced %s at %q: %w", kind.name, aside, err)
 	}
 	return nil
 }
 
-func checkNewDestination(dst, kind string) error {
+// restoreExport puts a destination that was moved aside back, so a failed publish leaves
+// the export a reader already had where it was.
+func restoreExport(aside, dst string) error {
+	if err := os.Rename(aside, dst); err != nil {
+		return fmt.Errorf("restore the previous export at %q: %w", dst, err)
+	}
+	return nil
+}
+
+// checkReplaceableDestination accepts a path an export may publish over: a previous export
+// of the same kind, an empty directory for a layout, or nothing at all. Anything else is
+// refused, so an export never removes files it did not write.
+func checkReplaceableDestination(dst string, kind exportKind) error {
 	if dst == "" {
-		return fmt.Errorf("%s destination must not be empty", kind)
+		return fmt.Errorf("%s destination must not be empty", kind.name)
 	}
-	_, err := os.Lstat(dst)
-	if err == nil {
-		return fmt.Errorf("%s destination %q already exists; choose a new path", kind, dst)
+	info, err := os.Lstat(dst)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect %s destination: %w", kind, err)
+	if err != nil {
+		return fmt.Errorf("inspect %s destination: %w", kind.name, err)
+	}
+	if kind.directory {
+		if !info.IsDir() {
+			return fmt.Errorf("%s destination %q is not a directory", kind.name, dst)
+		}
+		return checkPreviousLayout(dst, kind)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s destination %q is not a regular file", kind.name, dst)
 	}
 	return nil
 }
 
-// WriteTarball stages an uncompressed layout archive beside dst and publishes it
-// at a new path. progress observes the bytes written so far and may be nil; it is
-// called after each blob is copied, so a caller can draw a bar without polling.
+// checkPreviousLayout accepts a directory an export may replace: an empty one, or the
+// layout a previous export wrote. A directory holding anything else is refused, because
+// replacing it would delete files this tool did not write.
+func checkPreviousLayout(dst string, kind exportKind) error {
+	entries, err := os.ReadDir(dst)
+	if err != nil {
+		return fmt.Errorf("read %s destination: %w", kind.name, err)
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	for _, required := range []string{"oci-layout", "index.json"} {
+		info, statErr := os.Lstat(filepath.Join(dst, required))
+		if statErr != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("%s destination %q is not a previous export; choose an empty or new path",
+				kind.name, dst)
+		}
+	}
+	return nil
+}
+
+// WriteTarball stages an uncompressed layout archive beside dst and publishes it,
+// replacing the archive a previous export left there. progress observes the bytes written
+// so far and may be nil; it is called after each blob is copied, so a caller can draw a bar
+// without polling.
 func (l *Layout) WriteTarball(ctx context.Context, dst string, source BlobSource,
 	progress func(written, total int64),
 ) error {
@@ -142,7 +218,7 @@ func (l *Layout) WriteTarball(ctx context.Context, dst string, source BlobSource
 	if err != nil {
 		return err
 	}
-	if destErr := checkNewDestination(dst, "tarball"); destErr != nil {
+	if destErr := checkReplaceableDestination(dst, tarballExport); destErr != nil {
 		return destErr
 	}
 	file, err := os.CreateTemp(filepath.Dir(dst), ".vapor-tarball-*")
@@ -162,7 +238,7 @@ func (l *Layout) WriteTarball(ctx context.Context, dst string, source BlobSource
 	if err := closeTarball(ctx, file, tempPath); err != nil {
 		return err
 	}
-	if err := publishExport(ctx, tempPath, dst, "tarball"); err != nil {
+	if err := publishExport(ctx, tempPath, dst, tarballExport); err != nil {
 		return err
 	}
 	published = true

@@ -21,7 +21,7 @@ func TestPublishExport_ChecksCancellationImmediatelyBeforeRename(t *testing.T) {
 	dst := filepath.Join(parent, "published")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := publishExport(ctx, staged, dst, "tarball"); err == nil {
+	if err := publishExport(ctx, staged, dst, tarballExport); err == nil {
 		t.Fatal("published a staged export with a canceled context")
 	}
 	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
@@ -38,7 +38,7 @@ func TestPublishExport_PublishesWithALiveContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(parent, "published")
-	if err := publishExport(t.Context(), staged, dst, "tarball"); err != nil {
+	if err := publishExport(t.Context(), staged, dst, tarballExport); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	if _, err := os.Lstat(dst); err != nil {

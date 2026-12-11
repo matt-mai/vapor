@@ -150,10 +150,20 @@ Both stage first and publish second:
 Staging is not ceremony. A layout written directly into the destination would leave a
 half-written `index.json` that a later tool would read as a real index.
 
-Publication is one `rename`, which is what makes it atomic: the destination is either
-absent or a complete layout, never a mixture. The destination must not exist when the
-export starts, and a path that appears during staging fails the export rather than
-being replaced, so an export never destroys content it did not create.
+Publication is one `rename`, which is what makes it atomic: the destination is either the
+complete new export or the export that was there before, never a mixture. An export
+replaces what it finds, so the destination decides what may be replaced:
+
+- a tarball replaces a regular file and refuses a directory, a symlink or any other entry;
+- a layout replaces an empty directory or a previous layout, recognised by `oci-layout` and
+  `index.json` at its root, and refuses any other directory, so replacing it cannot delete
+  files the export never wrote.
+
+Replacing takes two renames: the previous tree is moved aside, the staged export is moved
+in, and the tree that was moved aside is removed. A failed publish moves the previous
+export back, so a build that cannot publish leaves the export a reader already had. The
+build command also refuses a destination that would replace the specification, the lock or
+the signing key, or a directory holding one.
 
 Both sinks take a context and check it before every entry and once more before the
 rename. A canceled export removes its staging directory or temporary file and leaves
