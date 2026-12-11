@@ -17,7 +17,7 @@ Everything needed is in this directory:
 
 ## Hard rules
 
-- Never weaken validation to make a claim pass: do not set `check-absent-paths: false`, do not invent paths, do not claim `not_affected` without evidence. If a finding cannot be evidenced either way, use `under_investigation`.
+- Never invent a path to make a claim look checked. A `not_affected` claim that names no `absent-paths` is published with a note and a warning, so write the justification you can defend. If a finding cannot be evidenced either way, use `under_investigation`.
 - Never push, publish or commit. Editing `image.yaml` and the `vex.inputs` files, then running `vaporize lock` and `vaporize vex`, is the whole job.
 - A claim applies to every declared platform at once, and a claim naming a package or artifact the lock does not hold on a platform fails the build. Only claim about products present on all declared platforms.
 - `vex.inputs` files are managed too: extend the matching document with new claims, remove stale statements, and remove the file from `inputs` when no statements remain (an OpenVEX document must contain at least one statement).
@@ -27,7 +27,7 @@ Everything needed is in this directory:
 
 ### 1. Orient
 
-- Find the project directory holding `image.yaml` (ask the user if unclear) and read it. Note `platforms` (default `linux/amd64`), `contents.packages`, `contents.slices` (each names a `package`), `contents.artifacts` (each has `name` and `sbom: {name, version}`), and any existing `vex` block (`inputs`, `check-absent-paths`, `assertions`).
+- Find the project directory holding `image.yaml` (ask the user if unclear) and read it. Note `platforms` (default `linux/amd64`), `contents.packages`, `contents.slices` (each names a `package`), `contents.artifacts` (each has `name` and `sbom: {name, version}`), and any existing `vex` block (`inputs`, `assertions`).
 - Ensure `vaporize` is on PATH. Ensure grype is installed (`reference/grype.md`); its first run downloads the vulnerability database, so network is needed.
 - If `image.lock.yaml` is missing, run `vaporize lock`. If no build output exists yet, build: `vaporize build --oci-dir out/image --attestations-dir out/attestations` (add `--tarball out/image.tar` if you also want one archive). Output paths must not exist already and must differ from each other; use fresh paths or remove old ones. The first lock downloads inputs; builds afterwards are offline and read only the lock plus the verified cache.
 
@@ -48,16 +48,19 @@ For each grype match:
 
 1. **Product**: map the match's purl/name to a `contents.packages` or `contents.slices` package, or a `contents.artifacts` entry. If the product is not in the spec, find out if it is a false positive (grype misidentified it) or a missing spec entry (the lock does not hold it). If the product is missing, return this information to the user and do not write a claim about it.
 2. **Version applicability**: compare the locked version against the advisory's affected ranges (OSV, NVD) and the distro tracker for the spec's `distro` + `release` (Ubuntu CVE pages, Debian security tracker). Distro backports are the most common false positive: the distro may have patched the CVE inside the locked version even though upstream ranges still list it.
-3. **Architecture**: check the advisory for architecture constraints. A claim covers all platforms at once, so write `not_affected` only if the finding applies to none of the declared platforms; if it applies to only some, use `affected` or `under_investigation` and name the platforms in the statement.
+3. **Platform applicability**: check whether the advisory is about another operating system (a Windows or macOS-only flaw), another architecture (a 32-bit-only overflow), or a distribution and release the spec does not build. The spec fixes one `distro` and `release` and lists its `platforms`, so a finding about another one never reaches this image. A claim covers every declared platform at once: when the flaw reaches none of them, write `not_affected` and say why in `statement`; when it reaches some, write `affected` or `under_investigation` and name the platforms.
 4. **Affected path/file**: unpack the platform's rootfs (see `reference/vapor-primer.md`) and check whether the file the advisory names is present, resolving symlinks — a symlink pointing at a present file means present. If the vulnerable file is absent, that is evidence for `not_affected` and gives you `absent-paths` candidates.
 5. **Research online**: OSV, NVD, GitHub Security Advisories, the distro security tracker for the spec's distro and release, and the upstream project's advisories/changelog for artifacts (`reference/grype.md`).
 
 Decision per finding:
 
 - `fixed` — the lock already holds a fixed version.
-- `not_affected` — evidence shows it does not apply (distro tracker says not-affected/ignored for this release, vulnerable code or file absent, architecture excludes every declared platform). Requires a `justification`, and with the default `check-absent-paths: true` a nonempty `absent-paths` list whose entries you verified absent in every platform's rootfs.
+- `not_affected` — the finding does not reach this image. Any one of these reasons is enough on its own: the distro tracker says not-affected or ignored for this release; the advisory covers another operating system, architecture, distribution or release than the spec builds; the vulnerable code or file is not shipped; the code path is not reachable in this image. Requires a `justification` that matches the reason, and a `statement` that states it in one sentence, including a platform mismatch ("This advisory covers Windows builds only; the image is Debian 13."). When the reason is content being absent, add an `absent-paths` list you verified in every platform's rootfs: every path named is checked, and a claim that names none is published with a note and a warning.
 - `affected` — it applies and is unfixed; `statement` says what a reader must do.
-- `under_investigation` — research is inconclusive.
+- `under_investigation` — the last resort, for research that neither confirms nor rules the finding out. A finding ruled out by operating system, architecture, release, version range, unreachable code or a distro backport belongs in a claim.
+
+The justification states which reason the claim rests on:
+`vulnerable_code_not_present` or `component_not_present` when the vulnerable content is not shipped, `vulnerable_code_not_in_execute_path` when it ships but nothing in the image runs it, `vulnerable_code_cannot_be_controlled_by_adversary` when the trigger cannot be supplied, `inline_mitigations_already_exist` when the build or configuration removes the effect.
 
 ### 5. Audit the existing claims
 
@@ -68,8 +71,8 @@ Decision per finding:
 ### 6. Write the claims
 
 - New claims go into a `vex.inputs` document when inputs exist (strict OpenVEX rules in `reference/openvex-inputs.md`; copy product purls verbatim from the platform SPDX SBOMs). When no inputs exist, write them inline under `vex.assertions` (`reference/vex-spec.md`).
-- Every claim needs a `statement`. `not_affected` needs a `justification` and, with the default checking on, nonempty verified `absent-paths`. The other statuses must not carry `justification` or `absent-paths`.
-- Absence-based `not_affected` claims belong inline: an imported statement carries no paths, and a `not_affected` claim that only an imported document makes is refused while checking is on. Pair an imported `not_affected` with an inline assertion for the same product that names the paths.
+- Every claim needs a `statement`. `not_affected` needs a `justification`, and verified `absent-paths` whenever the claim rests on missing content. The other statuses must not carry `justification` or `absent-paths`.
+- An imported statement carries no paths, so it publishes with the note that nothing in the image confirms it, without a warning. That is fine for an argument about reachability or mitigation. A claim that rests on content being absent needs the paths, so write it inline in `vex.assertions` or accept the note.
 - Edit `image.yaml` (and input files) with minimal diffs in the existing style.
 
 ### 7. Verify

@@ -33,7 +33,7 @@ func TestLoadSpec_CoreAndDefaults(t *testing.T) {
 		Distro: "ubuntu", Release: "26.04", Platforms: []string{"linux/amd64"},
 		Hardening: Hardening{StripDocs: new(true), StripShells: new(true), StripAptDpkg: new(true), RemoveSUIDSGID: new(true), KeepPackageSources: new(false)},
 		Contents:  Contents{SlicesEngine: SliceEngine{MaxSteps: new(100_000)}},
-		SBOM:      SBOM{Enabled: new(true)}, VEX: VEX{CheckAbsentPaths: new(true)},
+		SBOM:      SBOM{Enabled: new(true)},
 	}
 	for _, suffix := range []string{"", "container: {}\n", "# comment\n...\n"} {
 		t.Run(suffix, func(t *testing.T) {

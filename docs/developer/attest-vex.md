@@ -147,23 +147,25 @@ and the same bytes.
 
 ## Evidence before publication
 
-Nothing is published until the claims match the finished filesystem. A `not_affected`
-claim is the one status Vapor can check from the image itself, so it is held to what the
-tree shows:
+Nothing is published until the claims match the finished filesystem. An absent path is
+the only part of a `not_affected` claim an image can confirm, so naming one is what puts a
+claim under the check. There is no switch: what the claim names decides, and a claim that
+names nothing is published on its own word.
 
 - The check runs once the claims have been merged, and it runs once per product of a
   merged claim: evidence named by any source counts for that product, and a product no
-  source gave evidence for is refused rather than passing on another product's paths.
+  source gave evidence for is not lent another product's paths.
 - Every path the claim names as absent is resolved and then looked up. A claim whose
   path is in the image fails, and so does one that reaches it through a symlink, because
   a link is not a missing file.
 - A path that cannot be resolved fails the claim. "Could not check" never becomes
   "not there".
-- With the `vex.check-absent-paths` switch on, a `not_affected` claim that names no path
-  fails, which is the default and is described in [VEX in the specification](../user/reference/spec.md#vex).
-- With the switch off, the claim is published with the note "The absent paths of this
-  claim were not checked against the image", so the waiver is visible in the payload
-  rather than implied.
+- A `not_affected` claim that names no path is published with the note "This claim names
+  no absent path, so nothing in the image confirms it", so an unconfirmed claim is visible
+  in the payload rather than implied.
+- `build` and `vex` warn about each `not_affected` claim that names no path, because a
+  payload nobody opens is not a diagnostic. An imported statement carries no paths by
+  construction, so it always publishes with the note and never warns.
 - A path on any other status is refused. Absence only means something for a claim about
   content that is not there, and a reader would take a path on a `fixed` claim for a
   check.
@@ -186,7 +188,7 @@ The payload is an OpenVEX v0.2.0 document with one statement per merged claim:
 | `statements[].products[].@id` | the package URL, nothing else |
 | `statements[].status` | the status, unchanged |
 | `statements[].justification` | only for `not_affected` |
-| `statements[].status_notes` | every note the merged claims carried, and the waiver note when the absence check was off |
+| `statements[].status_notes` | every note the merged claims carried, and the note about a product no source gave evidence for |
 | `statements[].action_statement` | the claim's `statement` text, when the status is `affected` |
 | `statements[].impact_statement` | the claim's `statement` text, for every other status |
 
@@ -226,7 +228,6 @@ Rendering a document adds the evidence rules:
 
 - An absent path the image holds, one that cannot be resolved, and one on a status that
   cannot mean absence.
-- A `not_affected` claim without any absent path while checking is on.
 - A missing image name, platform, subject digest or finished tree: a document without
   them would identify nothing.
 

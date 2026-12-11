@@ -64,11 +64,11 @@ rule below is refused. Keep the JSON valid and minimal — only fields from the 
 }
 ```
 
-## Important pairing rule
+## What an imported claim cannot carry
 
-An imported statement carries no image paths. While `check-absent-paths` is on (the
-default), a `not_affected` claim that only an imported document makes is refused, because
-it has no absent paths to check. So absence-based `not_affected` claims belong inline in
-`vex.assertions` (with verified `absent-paths`); pair an imported `not_affected` statement
-with an inline assertion about the same product that names the paths. Imported documents
-are the natural home for `affected`, `fixed` and `under_investigation` claims.
+An imported statement carries no image paths, so a `not_affected` statement always
+publishes with the note that nothing in the image confirms it. That suits an argument about
+reachability or mitigation. When the claim rests on content being absent, write it inline in
+`vex.assertions` with verified `absent-paths`, where the check runs against the finished
+image. Imported documents are the natural home for `affected`, `fixed` and
+`under_investigation` claims.

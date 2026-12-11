@@ -269,9 +269,9 @@ func TestCoalesce_ChecksTheEvidenceOfMatchingClaims(t *testing.T) {
 }
 
 // TestCoalesce_ChecksEachProductAlone checks that merging does not lend one product the
-// evidence named for another: an imported statement names no paths, so a product only it
-// covers has nothing to check and is refused, even though a claim about another product
-// merged into the same statement does name a path.
+// evidence named for another: the path named for one product is the evidence of that
+// product only, so a product the import alone covers carries no evidence and the claim
+// says so.
 func TestCoalesce_ChecksEachProductAlone(t *testing.T) {
 	inline := attest.Claim{Vulnerability: "CVE-2026-0032",
 		Status: attestation.StatusNotAffected, Justification: "vulnerable_code_not_present",
@@ -283,25 +283,19 @@ func TestCoalesce_ChecksEachProductAlone(t *testing.T) {
 		"import first": {imported, inline},
 		"import last":  {inline, imported},
 	} {
-		_, err := attest.Coalesce(claims, evidenceFor(t))
-		if err == nil {
-			t.Fatalf("%s: a claim about b was published without evidence", name)
+		merged, err := attest.Coalesce(claims, evidenceFor(t))
+		if err != nil {
+			t.Fatalf("%s: Coalesce: %v", name, err)
 		}
-		if !strings.Contains(err.Error(), "no absent path shows why") {
-			t.Fatalf("%s: %v", name, err)
+		if len(merged) != 1 || len(merged[0].Products) != 2 {
+			t.Fatalf("%s: merged = %+v", name, merged)
 		}
-	}
-
-	// With the check switched off the claim is published, and the note says the evidence
-	// was not checked, so a reader can tell it apart from a checked claim.
-	merged, err := attest.Coalesce([]attest.Claim{inline, imported},
-		attest.Evidence{Tree: evidenceFor(t).Tree})
-	if err != nil {
-		t.Fatalf("Coalesce unchecked: %v", err)
-	}
-	if len(merged) != 1 || len(merged[0].Products) != 2 ||
-		!strings.Contains(merged[0].Notes, attest.VEXWaiver) {
-		t.Fatalf("merged = %+v", merged)
+		if absent := merged[0].Absent; len(absent) != 1 || absent[0] != "/usr/bin/gone" {
+			t.Fatalf("%s: absent = %v, want the path of product a", name, absent)
+		}
+		if !strings.Contains(merged[0].Notes, attest.VEXUnchecked) {
+			t.Fatalf("%s: notes = %q, want the note about product b", name, merged[0].Notes)
+		}
 	}
 }
 

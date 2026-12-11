@@ -89,7 +89,6 @@ contents:
   artifacts: [{name: server, ...}]                    # claimed via `artifact: server`
 vex:
   inputs: [vex/review.json]     # local OpenVEX v0.2.0 documents, see reference/openvex-inputs.md
-  check-absent-paths: true      # default true
   assertions: [...]             # inline claims, see reference/vex-spec.md
 ```
 

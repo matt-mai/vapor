@@ -16,9 +16,9 @@ import (
 const (
 	vexAuthor    = "vaporize"
 	vexNamespace = "https://mattnet.de/vapor/vex/"
-	// VEXWaiver is written into a claim whose absent paths were not checked, so a reader
-	// sees that the claim rests on nothing this build verified.
-	VEXWaiver = "The absent paths of this claim were not checked against the image."
+	// VEXUnchecked is written into a claim that names no absent path, so a reader sees
+	// that nothing in this image confirms it.
+	VEXUnchecked = "This claim names no absent path, so nothing in the image confirms it."
 )
 
 // ErrNoClaims reports that nothing a document could state applies to this platform. An
@@ -195,13 +195,13 @@ func (input *VEXInput) lockCPE(url string) string {
 
 // evidence is what this input can check a claim against.
 func (input *VEXInput) evidence() Evidence {
-	return Evidence{Tree: input.Tree, AbsentChecks: input.AbsentChecks}
+	return Evidence{Tree: input.Tree}
 }
 
-// Evidence holds a not_affected claim to what the finished image can show. Vapor
-// publishes "not affected" only when the claim names the paths that would hold the
-// vulnerable code and none of them is in the image; anything else would be the claim's
-// word alone, which is what a scanner already has.
+// Evidence holds a not_affected claim to what the finished image can show. Every path a
+// claim names is looked up, so naming one is what puts a claim under the check; a claim
+// that names none is published with a note instead, because nothing but its own
+// justification supports it.
 //
 // Evidence is not part of what a claim says. Two claims can therefore state the same
 // thing while one of them names the paths that prove it, and an imported statement,
@@ -212,9 +212,6 @@ func (input *VEXInput) evidence() Evidence {
 type Evidence struct {
 	// Tree is the finished filesystem the absent paths are looked up in.
 	Tree *vfs.Tree
-	// AbsentChecks is the specification's switch for the check. With it off, a
-	// not_affected claim without paths is published with a note instead.
-	AbsentChecks bool
 }
 
 // Check refuses a claim the image cannot support, and notes a claim that was published
@@ -228,11 +225,7 @@ func (evidence Evidence) Check(claim *Claim) error {
 		return nil
 	}
 	if len(claim.Absent) == 0 {
-		if evidence.AbsentChecks {
-			return fmt.Errorf("attest: %s is claimed not_affected for %s, but no absent path "+
-				"shows why", claim.Vulnerability, strings.Join(claim.Products, ", "))
-		}
-		claim.Notes = joinNotes(claim.Notes, VEXWaiver)
+		claim.Notes = joinNotes(claim.Notes, VEXUnchecked)
 		return nil
 	}
 	if evidence.Tree == nil {

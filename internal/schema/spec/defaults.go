@@ -17,7 +17,7 @@ func ApplyDefaults(spec *Spec) {
 	if spec.Platforms == nil {
 		spec.Platforms = []string{"linux/amd64"}
 	}
-	attestation.ApplyDefaults(&spec.SBOM, &spec.VEX)
+	attestation.ApplyDefaults(&spec.SBOM)
 	applyRepositoryDefaults(spec)
 	applyArtifactDefaults(spec)
 	applyCatalogueDefaults(spec)

@@ -156,10 +156,10 @@ func TestRun_VEXRefusesAClaimTheLockCannotResolve(t *testing.T) {
 	}
 }
 
-// TestRun_VEXRefusesAnImportedAbsenceWithoutEvidence checks the fail-closed rule through
-// the command: an imported not_affected claim carries no path of its own, so nothing
-// shows why it holds and no statement is written.
-func TestRun_VEXRefusesAnImportedAbsenceWithoutEvidence(t *testing.T) {
+// TestRun_VEXPublishesAnImportedClaimWithoutEvidence checks that an imported document is
+// published as it stands: the statement carries no image path, so the payload says that
+// nothing in the image confirms it.
+func TestRun_VEXPublishesAnImportedClaimWithoutEvidence(t *testing.T) {
 	t.Parallel()
 	document := `{"@context": "https://openvex.dev/ns/v0.2.0",
 	"@id": "https://example.invalid/vex/2026-11-20.json",
@@ -172,20 +172,13 @@ func TestRun_VEXRefusesAnImportedAbsenceWithoutEvidence(t *testing.T) {
 	"justification": "vulnerable_code_not_present"}]}`
 	fixture := newVEXFixture(t, "  inputs: [vex/review.json]\n",
 		[]vexInput{{name: "vex/review.json", body: document}})
-	output := t.TempDir()
-	stdout, stderr, code := fixture.lockAndVEX(t, output)
-	if code != 1 || stdout != "" {
-		t.Fatalf("vex code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	stdout, stderr, code := fixture.lockAndVEX(t, t.TempDir())
+	if code != 0 {
+		t.Fatalf("vex code=%d stderr=%q", code, stderr)
 	}
-	if !strings.Contains(stderr, "no absent path shows why") {
-		t.Fatalf("stderr = %q", stderr)
-	}
-	entries, err := os.ReadDir(output)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("a refused claim still wrote %d files", len(entries))
+	statement := vexStatements(t, strings.TrimSpace(stdout))[0]
+	if notes, _ := statement["status_notes"].(string); !strings.Contains(notes, "nothing in the image confirms it") {
+		t.Fatalf("status_notes = %v", statement["status_notes"])
 	}
 }
 
@@ -213,27 +206,27 @@ func TestRun_VEXChecksTheFinishedImage(t *testing.T) {
 	}
 }
 
-// TestRun_VEXDisabledCheckIsAVisibleWaiver checks the switch through the command: the
-// claim is published, and the payload says that nothing checked it.
-func TestRun_VEXDisabledCheckIsAVisibleWaiver(t *testing.T) {
+// TestRun_VEXWarnsAboutAClaimWithNoEvidence checks that a claim published on its own word
+// is never silent: the command warns and the payload carries the note.
+func TestRun_VEXWarnsAboutAClaimWithNoEvidence(t *testing.T) {
 	t.Parallel()
-	fixture := newVEXFixture(t, `  check-absent-paths: false
-  assertions:
+	fixture := newVEXFixture(t, `  assertions:
     - vulnerability: CVE-2026-1004
       package: base-files
       status: not_affected
       justification: component_not_present
       statement: The component is not included
 `, nil)
-	output := t.TempDir()
-	stdout, stderr, code := fixture.lockAndVEX(t, output)
+	stdout, stderr, code := fixture.lockAndVEX(t, t.TempDir())
 	if code != 0 {
 		t.Fatalf("vex code=%d stderr=%q", code, stderr)
 	}
-	statements := vexStatements(t, strings.TrimSpace(stdout))
-	notes, _ := statements[0]["status_notes"].(string)
-	if !strings.Contains(notes, "were not checked") {
-		t.Fatalf("status_notes = %v", statements[0]["status_notes"])
+	if !strings.Contains(stderr, "CVE-2026-1004 is claimed not_affected with no absent paths") {
+		t.Fatalf("stderr = %q, want a warning about the claim", stderr)
+	}
+	statement := vexStatements(t, strings.TrimSpace(stdout))[0]
+	if notes, _ := statement["status_notes"].(string); !strings.Contains(notes, "nothing in the image confirms it") {
+		t.Fatalf("status_notes = %v", statement["status_notes"])
 	}
 }
 

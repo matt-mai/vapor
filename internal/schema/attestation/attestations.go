@@ -8,9 +8,8 @@ type SBOM struct {
 
 // VEX declares local inputs and explicit claims, never a live vulnerability lookup.
 type VEX struct {
-	Inputs           []string       `yaml:"inputs" json:"inputs"`
-	CheckAbsentPaths *bool          `yaml:"check-absent-paths" json:"check-absent-paths"`
-	Assertions       []VEXAssertion `yaml:"assertions" json:"assertions"`
+	Inputs     []string       `yaml:"inputs" json:"inputs"`
+	Assertions []VEXAssertion `yaml:"assertions" json:"assertions"`
 }
 
 // VEXAssertion targets a locked package or artifact on every image platform.
@@ -24,12 +23,9 @@ type VEXAssertion struct {
 	AbsentPaths   []string `yaml:"absent-paths" json:"absent-paths"`
 }
 
-// ApplyDefaults enables SBOM and VEX checks.
-func ApplyDefaults(sbom *SBOM, vex *VEX) {
+// ApplyDefaults enables SBOM generation.
+func ApplyDefaults(sbom *SBOM) {
 	if sbom.Enabled == nil {
 		sbom.Enabled = new(true)
-	}
-	if vex.CheckAbsentPaths == nil {
-		vex.CheckAbsentPaths = new(true)
 	}
 }

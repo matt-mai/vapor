@@ -28,7 +28,6 @@ func TestSpecDigest_MeaningfulEdits(t *testing.T) {
 		"absence evidence":             func(s *Spec) { s.VEX.Assertions[0].AbsentPaths[0] = "/other/path" },
 		"SBOM false vs default":        func(s *Spec) { s.SBOM.Enabled = nil },
 		"hardening false vs default":   func(s *Spec) { s.Hardening.StripDocs = nil },
-		"VEX false vs default":         func(s *Spec) { s.VEX.CheckAbsentPaths = new(false) },
 		"large integer":                func(s *Spec) { s.Contents.SlicesEngine.MaxSteps = new(9007199254740992) },
 		"explicit timezone vs omitted": func(s *Spec) { s.Filesystem.Timezone = nil },
 	} {
@@ -54,7 +53,6 @@ func TestSpecDigest_ProgrammaticValidation(t *testing.T) {
 		"image platforms":          func(s *Spec) { s.Platforms = []string{} },
 		"repository scope":         func(s *Spec) { s.Contents.Repositories[0].Platforms = []string{} },
 		"artifact scope":           func(s *Spec) { s.Contents.Artifacts[0].Platforms = []string{} },
-		"missing evidence":         func(s *Spec) { s.VEX.Assertions[0].AbsentPaths = nil },
 		"forbidden empty evidence": func(s *Spec) { s.VEX.Assertions[1].AbsentPaths = []string{} },
 		"absolute catalogue":       func(s *Spec) { s.Contents.Catalogues[1].Path = new("/host/catalogue") },
 		"absolute key":             func(s *Spec) { s.Contents.Repositories[0].Trust.Keys[0].Path = "/host/key" },

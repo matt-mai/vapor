@@ -27,7 +27,7 @@ func Validate(vex VEX) error {
 	claims := make(map[[3]string]bool)
 	for i := range vex.Assertions {
 		claim := &vex.Assertions[i]
-		if err := validateVEXAssertion(claim, vex.CheckAbsentPaths); err != nil {
+		if err := validateVEXAssertion(claim); err != nil {
 			return fmt.Errorf("vex.assertions[%d]: %w", i, err)
 		}
 		key := vexClaimKey(claim)
@@ -55,7 +55,7 @@ func containsControl(value string) bool {
 	})
 }
 
-func validateVEXAssertion(claim *VEXAssertion, check *bool) error {
+func validateVEXAssertion(claim *VEXAssertion) error {
 	if strings.TrimSpace(claim.Vulnerability) == "" || strings.TrimSpace(claim.Vulnerability) != claim.Vulnerability ||
 		containsControl(claim.Vulnerability) {
 		return errors.New("vulnerability must be a nonblank single-line identifier without surrounding whitespace")
@@ -73,7 +73,7 @@ func validateVEXAssertion(claim *VEXAssertion, check *bool) error {
 	if strings.TrimSpace(claim.Statement) == "" {
 		return errors.New("statement must be nonblank")
 	}
-	return validateVEXStatus(claim, check)
+	return validateVEXStatus(claim)
 }
 
 // VEX status labels, as the VEX working group defines them.
@@ -106,9 +106,9 @@ func IsVEXJustification(justification string) bool {
 	return slices.Contains(justifications, justification)
 }
 
-func validateVEXStatus(claim *VEXAssertion, check *bool) error {
+func validateVEXStatus(claim *VEXAssertion) error {
 	if claim.Status == StatusNotAffected {
-		return validateNotAffected(claim, check)
+		return validateNotAffected(claim)
 	}
 	switch claim.Status {
 	case StatusAffected, StatusFixed, StatusUnderInvestigation:
@@ -121,15 +121,12 @@ func validateVEXStatus(claim *VEXAssertion, check *bool) error {
 	return nil
 }
 
-func validateNotAffected(claim *VEXAssertion, check *bool) error {
+func validateNotAffected(claim *VEXAssertion) error {
 	if claim.Justification == nil {
 		return errors.New("not_affected requires justification")
 	}
 	if !IsVEXJustification(*claim.Justification) {
-		return errors.New("unsupported VEX justification")
-	}
-	if check == nil || (*check && len(claim.AbsentPaths) == 0) {
-		return errors.New("not_affected requires nonempty absent-paths when checking is enabled")
+		return fmt.Errorf("unsupported VEX justification %q", *claim.Justification)
 	}
 	seen := make(map[string]bool)
 	for i, entry := range claim.AbsentPaths {

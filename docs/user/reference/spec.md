@@ -184,7 +184,6 @@ imported from a local OpenVEX document listed under `inputs`.
 
 ```yaml
 vex:
-  check-absent-paths: true
   inputs: [vex/review.json]
   assertions:
     - vulnerability: CVE-2099-12345
@@ -220,30 +219,34 @@ Each assertion is one claim about one package or one artifact:
 | `status`        | One of the four statuses below.                                                                                |
 | `justification` | Only for `not_affected`, and required there. One of the five labels below.                                    |
 | `statement`     | Required. One sentence a reader can act on.                                                                    |
-| `absent-paths`  | Only for `not_affected`: clean absolute image paths such as `/usr/bin/example`, no duplicates.                 |
+| `absent-paths`  | Only for `not_affected`: clean absolute image paths such as `/usr/bin/example`, no duplicates. Every path named is checked against the finished image. |
 
 The same vulnerability claimed twice for the same package or artifact is refused.
 
 `status` is one of:
 
 - `not_affected` — the vulnerability does not apply to this image. Needs a
-  `justification`, and by default `absent-paths` the image must not contain.
+  `justification`, and `absent-paths` when the claim rests on content being absent.
 - `affected` — it does apply. `statement` says what a reader has to do about it.
 - `fixed` — a fixed version is already in the image.
 - `under_investigation` — still being reviewed.
 
-`justification` is one of `component_not_present`,
-`vulnerable_code_not_present`, `vulnerable_code_not_in_execute_path`,
+`justification` is one of `component_not_present`, `vulnerable_code_not_present`,
+`vulnerable_code_not_in_execute_path`,
 `vulnerable_code_cannot_be_controlled_by_adversary` and
 `inline_mitigations_already_exist`.
 
-### check-absent-paths
+### absent-paths and the check
 
-Defaults to `true`. With it on, a `not_affected` claim must name at least one path
-in `absent-paths`, and before the claim is published every named path is checked
-against the finished image: a path that exists — even through a symlink — or that
-cannot be resolved fails the build. With it off, a `not_affected` claim may leave
-`absent-paths` out, and the published statement says the paths were not checked.
+Naming a path is what puts a claim under the check: before the claim is published,
+every path in `absent-paths` is looked up in the finished image, and a path that
+exists — even through a symlink — or that cannot be resolved fails the build.
+
+A claim that names no path is still published. Its statement then says nothing in
+the image confirms it, and `vaporize` prints a warning naming the vulnerability, so a
+claim resting on its own word is never silent. The other three justifications are
+arguments about reachability or mitigation that no path can support, so they are
+normally written without `absent-paths`.
 
 ### What the build does with the claims
 
@@ -251,9 +254,10 @@ cannot be resolved fails the build. With it off, a `not_affected` claim may leav
   the image does not contain fails the build rather than dropping the claim
   quietly, and a claim imported from a file that disagrees with an inline claim
   about the same vulnerability stops the build.
-- `not_affected` claims are published only after their absent paths match the
-  finished image. In the published statement a package is named by its package URL,
-  the same identifier the SPDX document uses, so a scanner can match the two.
+- The absent paths of a `not_affected` claim are checked against the finished image
+  before it is published, and a claim that names none says so in the published
+  statement. In the published statement a package is named by its package URL, the
+  same identifier the SPDX document uses, so a scanner can match the two.
 - Every platform at least one claim applies to gets one OpenVEX statement attached
   to its image; a platform no claim applies to gets none. `vaporize vex` writes the
   same statements to files, see [the CLI reference](cli.md#vaporize-vex).

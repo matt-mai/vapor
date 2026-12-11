@@ -47,10 +47,6 @@ type VEXInput struct {
 	Name    string
 	Subject string
 	Tree    *vfs.Tree
-	// AbsentChecks is the specification's switch for the absent-path check. When it is
-	// off, a not_affected claim without paths is published with a note instead of being
-	// refused, so a reader can tell an unchecked claim from a checked one.
-	AbsentChecks bool
 
 	Platform string
 	// Distro and Release are the distribution the image is built for. A record from a

@@ -6,6 +6,22 @@ import (
 	"testing"
 )
 
+// TestLoadSpec_NotAffectedNeedsNoEvidence checks that no justification is refused for
+// want of a path: a claim that names one has it checked, and a claim that names none is
+// published with a note.
+func TestLoadSpec_NotAffectedNeedsNoEvidence(t *testing.T) {
+	t.Parallel()
+	for _, justification := range []string{"component_not_present", "vulnerable_code_not_present",
+		"vulnerable_code_not_in_execute_path", "vulnerable_code_cannot_be_controlled_by_adversary",
+		"inline_mitigations_already_exist"} {
+		spec, err := loadText(t, minimalSpec+"vex: {assertions: [{vulnerability: ID, package: sample, "+
+			"status: not_affected, justification: "+justification+", statement: Reviewed}]}\n")
+		if err != nil || spec == nil {
+			t.Fatalf("%s: %v", justification, err)
+		}
+	}
+}
+
 func TestLoadSpec_AttestationRejections(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ name, suffix string }{
@@ -13,8 +29,7 @@ func TestLoadSpec_AttestationRejections(t *testing.T) {
 		{"SBOM null", "sbom: {enabled: null}"},
 		{"SBOM format", "sbom: {format: spdx}"},
 		{"duplicate flag", "sbom: {enabled: true, enabled: false}"},
-		{"check string", "vex: {check-absent-paths: 'true'}"},
-		{"check null", "vex: {check-absent-paths: null}"},
+		{"removed check field", "vex: {check-absent-paths: false}"},
 		{"input scalar", "vex: {inputs: review.json}"},
 		{"input unclean", "vex: {inputs: [a/../review.json]}"},
 		{"input empty", "vex: {inputs: ['']}"},
@@ -42,8 +57,6 @@ func TestLoadSpec_AttestationRejections(t *testing.T) {
 		})
 	}
 	for _, change := range []struct{ from, to string }{
-		{"      absent-paths: [/usr/bin/example]\n", ""},
-		{"[/usr/bin/example]", "[]"},
 		{"[/usr/bin/example]", "[/]"},
 		{"[/usr/bin/example]", "[relative]"},
 		{"[/usr/bin/example]", "[/a/../b]"},

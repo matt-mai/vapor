@@ -99,11 +99,11 @@ func TestSpecDigest_OptionalEmptyAndExplicitDefaults(t *testing.T) {
 		t.Fatal("optional nil/empty or explicit default values changed identity")
 	}
 	claim := digestVectorSpec(t)
-	claim.VEX.CheckAbsentPaths, claim.VEX.Assertions[0].AbsentPaths = new(false), nil
+	claim.VEX.Assertions[0].AbsentPaths = nil
 	want = requireDigest(t, claim)
 	claim.VEX.Assertions[0].AbsentPaths = []string{}
 	if requireDigest(t, claim) != want {
-		t.Fatal("waived nil/empty absence list changed identity")
+		t.Fatal("nil/empty absence list changed identity")
 	}
 }
 

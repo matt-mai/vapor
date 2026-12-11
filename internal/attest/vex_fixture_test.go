@@ -75,5 +75,5 @@ func unchecked() attest.Evidence {
 func evidenceFor(t *testing.T) attest.Evidence {
 	t.Helper()
 	input := newVEXInputWithTree(t)
-	return attest.Evidence{Tree: input.Tree, AbsentChecks: true}
+	return attest.Evidence{Tree: input.Tree}
 }

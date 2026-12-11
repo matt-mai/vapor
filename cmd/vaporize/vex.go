@@ -12,6 +12,7 @@ import (
 	"github.com/matt-mai/vapor/internal/builder"
 	"github.com/matt-mai/vapor/internal/cache"
 	"github.com/matt-mai/vapor/internal/oci"
+	"github.com/matt-mai/vapor/internal/schema/attestation"
 	"github.com/matt-mai/vapor/internal/schema/lock"
 	"github.com/matt-mai/vapor/internal/schema/spec"
 	"github.com/matt-mai/vapor/internal/ui"
@@ -95,6 +96,9 @@ func (options *vexOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) ([
 	if failure := checkEvidence(reporter, inputs, reportVEXPhase); failure != nil {
 		return nil, failure
 	}
+	if warnErr := warnAll(reporter, vexWarnings(inputs.spec.VEX)); warnErr != nil {
+		return nil, warnErr
+	}
 	documents, err := importDocuments(inputs.lock, inputs.store)
 	if err != nil {
 		return nil, err
@@ -154,6 +158,21 @@ func (options *vexOptions) statements(cmd *cobra.Command, reporter *ui.Reporter,
 	return paths, nil
 }
 
+// vexWarnings names the claims published without evidence, so a not_affected claim that
+// nothing confirms is never silent.
+func vexWarnings(vex attestation.VEX) []string {
+	var warnings []string
+	for i := range vex.Assertions {
+		claim := &vex.Assertions[i]
+		if claim.Status != attestation.StatusNotAffected || len(claim.AbsentPaths) != 0 {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf("%s is claimed not_affected with no absent "+
+			"paths, so nothing checked it", claim.Vulnerability))
+	}
+	return warnings
+}
+
 // statement builds one platform's tree, checks its claims against it and writes the
 // payload. A platform with no claim about its content produces no document, because
 // an OpenVEX document has to state something.
@@ -192,7 +211,6 @@ func (run *vexRun) vexPayload(built *builder.Image) ([]byte, error) {
 		Name:         run.spec.Image,
 		Subject:      built.Image.ManifestDigest,
 		Tree:         built.Tree,
-		AbsentChecks: *run.spec.VEX.CheckAbsentPaths,
 		Platform:     built.Platform.String(),
 		Distro:       run.lock.Provider.Distro,
 		Release:      run.lock.Provider.Release,

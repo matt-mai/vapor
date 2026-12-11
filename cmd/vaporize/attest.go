@@ -163,9 +163,8 @@ func (options *buildOptions) platformStatements(image *builder.Image,
 func (options *buildOptions) vexStatement(image *builder.Image) ([]statement, error) {
 	vexInput := &attest.VEXInput{
 		Name: options.spec.Image, Subject: image.Image.ManifestDigest, Tree: image.Tree,
-		AbsentChecks: *options.spec.VEX.CheckAbsentPaths,
-		Platform:     image.Platform.String(),
-		Distro:       options.lock.Provider.Distro, Release: options.lock.Provider.Release,
+		Platform: image.Platform.String(),
+		Distro:   options.lock.Provider.Distro, Release: options.lock.Provider.Release,
 		Repositories: options.lock.Repositories,
 		Claims:       options.spec.VEX.Assertions, Packages: options.lock.Packages,
 		Slices: options.lock.Slices, Artifacts: options.lock.Artifacts,

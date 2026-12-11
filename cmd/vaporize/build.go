@@ -184,6 +184,9 @@ func (options *buildOptions) execute(cmd *cobra.Command, reporter *ui.Reporter) 
 	if err := checkEvidence(reporter, inputs, options.reportPhase); err != nil {
 		return nil, err
 	}
+	if warnErr := warnAll(reporter, vexWarnings(inputs.spec.VEX)); warnErr != nil {
+		return nil, warnErr
+	}
 	if err := options.resolveAttestationInputs(inputs.lock, inputs.store); err != nil {
 		return nil, err
 	}

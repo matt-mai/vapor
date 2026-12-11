@@ -30,7 +30,7 @@ func TestLoadSpec_Attestations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *spec.SBOM.Enabled || !*spec.VEX.CheckAbsentPaths || spec.VEX.Inputs[0] != "nonexistent/review.json" {
+	if *spec.SBOM.Enabled || spec.VEX.Inputs[0] != "nonexistent/review.json" {
 		t.Fatal("attestation declarations/defaults changed")
 	}
 	if *spec.VEX.Assertions[0].Package != "example-library" || *spec.VEX.Assertions[1].Artifact != "server" {
@@ -44,7 +44,7 @@ func TestAttestationDefaults_PureIsolatedIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.SBOM.Enabled != nil || spec.VEX.CheckAbsentPaths != nil {
+	if spec.SBOM.Enabled != nil {
 		t.Fatal("decoder applied defaults")
 	}
 	applyDefaults(spec)
@@ -61,8 +61,8 @@ func TestAttestationDefaults_PureIsolatedIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	*spec.SBOM.Enabled, *spec.VEX.CheckAbsentPaths = false, false
-	if !*other.SBOM.Enabled || !*other.VEX.CheckAbsentPaths {
+	*spec.SBOM.Enabled = false
+	if !*other.SBOM.Enabled {
 		t.Fatal("defaults share state")
 	}
 }
@@ -85,10 +85,9 @@ func TestLoadSpec_VEXStatusesAndJustifications(t *testing.T) {
 			}
 		})
 	}
-	waived := strings.Replace(attestationFixture, "  inputs:", "  check-absent-paths: false\n  inputs:", 1)
-	waived = strings.Replace(waived, "      absent-paths: [/usr/bin/example]\n", "", 1)
-	spec, err := loadText(t, minimalSpec+waived)
-	if err != nil || spec == nil || *spec.VEX.CheckAbsentPaths {
-		t.Fatalf("explicit check waiver lost: %v", err)
+	unchecked := strings.Replace(attestationFixture, "      absent-paths: [/usr/bin/example]\n", "", 1)
+	spec, err := loadText(t, minimalSpec+unchecked)
+	if err != nil || spec == nil || spec.VEX.Assertions[0].AbsentPaths != nil {
+		t.Fatalf("a claim without absent paths was refused: %v", err)
 	}
 }

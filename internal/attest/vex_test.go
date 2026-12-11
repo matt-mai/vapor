@@ -44,7 +44,6 @@ func newVEXInputWithTree(t *testing.T) *attest.VEXInput {
 	input.Name = "fixture-image"
 	input.Subject = "sha256:" + strings.Repeat("ee", 32)
 	input.Tree = tree
-	input.AbsentChecks = true
 	return input
 }
 
@@ -83,19 +82,25 @@ func TestVEX_IsAnOpenVEXDocument(t *testing.T) {
 	}
 }
 
-// TestVEX_PublishesOnlyCheckedClaims checks the default: a not_affected claim without any
-// path that would hold the vulnerable code is refused instead of published.
-func TestVEX_PublishesOnlyCheckedClaims(t *testing.T) {
-	input := newVEXInputWithTree(t)
-	claim := vexAssertion("CVE-2026-0041", "coreutils", attestation.StatusNotAffected)
-	claim.Justification = new("vulnerable_code_not_present")
-	input.Claims = []attestation.VEXAssertion{claim}
-	_, err := attest.VEX(input)
-	if err == nil {
-		t.Fatal("a not_affected claim without evidence was published")
-	}
-	if !strings.Contains(err.Error(), "no absent path shows why") {
-		t.Fatalf("error = %v", err)
+// TestVEX_NotesAClaimWithoutEvidence checks the remaining rule: a claim is published
+// whatever it says, and a claim that names no absent path says that nothing in the image
+// confirms it.
+func TestVEX_NotesAClaimWithoutEvidence(t *testing.T) {
+	for _, justification := range []string{"component_not_present", "vulnerable_code_not_present",
+		"vulnerable_code_not_in_execute_path", "vulnerable_code_cannot_be_controlled_by_adversary",
+		"inline_mitigations_already_exist"} {
+		input := newVEXInputWithTree(t)
+		claim := vexAssertion("CVE-2026-0041", "coreutils", attestation.StatusNotAffected)
+		claim.Justification = new(justification)
+		input.Claims = []attestation.VEXAssertion{claim}
+		payload, err := attest.VEX(input)
+		if err != nil {
+			t.Fatalf("%s: %v", justification, err)
+		}
+		statement := decodeVEX(t, payload)["statements"].([]any)[0].(map[string]any)
+		if statement["justification"] != justification || statement["status_notes"] != attest.VEXUnchecked {
+			t.Fatalf("%s: statement = %v", justification, statement)
+		}
 	}
 }
 
@@ -152,24 +157,6 @@ func TestVEX_RefusesAnUnresolvablePath(t *testing.T) {
 	_, err := attest.VEX(input)
 	if err == nil || !strings.Contains(err.Error(), "cannot be checked") {
 		t.Fatalf("error = %v", err)
-	}
-}
-
-// TestVEX_DisabledCheckIsAVisibleWaiver checks the remaining rule: with the switch off, the
-// claim is published but says that nothing verified it.
-func TestVEX_DisabledCheckIsAVisibleWaiver(t *testing.T) {
-	input := newVEXInputWithTree(t)
-	input.AbsentChecks = false
-	claim := vexAssertion("CVE-2026-0046", "coreutils", attestation.StatusNotAffected)
-	claim.Justification = new("component_not_present")
-	input.Claims = []attestation.VEXAssertion{claim}
-	payload, err := attest.VEX(input)
-	if err != nil {
-		t.Fatalf("VEX: %v", err)
-	}
-	statement := decodeVEX(t, payload)["statements"].([]any)[0].(map[string]any)
-	if statement["status_notes"] != attest.VEXWaiver {
-		t.Fatalf("status_notes = %v", statement["status_notes"])
 	}
 }
 
