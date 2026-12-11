@@ -91,67 +91,11 @@ fi
 exec "$@"
 SH
 
-# The mock engine logs every call. It writes the container id the way Podman does, so
-# the runner can only name containers it actually started.
-cat > "$tmp/bin/podman" <<'SH'
-#!/bin/bash
-set -uo pipefail
-echo "$*" >> "$ENGINE_LOG"
-case "$1" in
-    info) echo x86_64 ;;
-    create) echo created-container ;;
-    export) cat "$EXPORT_TAR" ;;
-    logs) echo 'mock container log' ;;
-    rm)
-        # RM_FAILS refuses to remove the containers the run itself recorded. The
-        # filesystem helper's own container is still removed, so the run reaches
-        # the server step and only its recorded containers fail removal.
-        if [ "${RM_FAILS:-0}" = 1 ] && [ "$3" != created-container ]; then
-            echo 'mock engine refuses to remove' >&2
-            exit 1
-        fi
-        exit 0
-        ;;
-    run)
-        shift
-        all=$*
-        cidfile= detached=0 ready=0
-        while [ $# -gt 0 ]; do
-            case "$1" in
-                --cidfile) cidfile=$2; shift ;;
-                -d) detached=1 ;;
-                --not-a-flag) ready=1 ;;
-            esac
-            shift
-        done
-        if [ "$detached" = 1 ]; then
-            [ "${RUN_FAILS:-0}" = 1 ] && exit 125
-            if [ -n "${HANG_RUN:-}" ]; then
-                # A wedged engine can ignore TERM; only the kill grace stops it.
-                # Ignore TERM first (SIG_IGN survives the exec below), then log
-                # the branch and record the pid, so the test can prove the
-                # wedged process itself was killed once the grace had passed.
-                trap '' TERM
-                echo 'run: wedged, ignoring TERM' >> "$ENGINE_LOG"
-                echo $$ > "$HANG_PID_FILE"
-                exec sleep 30
-            fi
-            printf 'serving-container\n' > "$cidfile"
-            exit 0
-        fi
-        # A foreground run records its id the same way, so cleanup owns it too.
-        [ -n "$cidfile" ] && printf 'foreground-container\n' > "$cidfile"
-        case " $all " in
-            *'python ok'*) echo 'python ok' ;;
-            *'getuid'*) echo 1 ;;
-            *'tls.py'*) echo 'tls ok' ;;
-        esac
-        [ "$ready" = 1 ] && exit 2
-        exit 0
-        ;;
-    *) exit 1 ;;
-esac
-SH
+# The mock engine logs every call and answers the subcommands the runner uses. It is
+# shared with check-tarball_test.sh, so the two checks cannot drift apart.
+# shellcheck source=mock-engine.sh
+. "$here/mock-engine.sh"
+write_mock_engine "$tmp/bin/podman"
 # The CA bundle download succeeds; the server itself never answers unless HEALTHY
 # makes the mock answer, which is what reaches the healthy-server cleanup branch.
 cat > "$tmp/bin/curl" <<'SH'

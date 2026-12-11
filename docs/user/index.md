@@ -35,7 +35,7 @@ podman load -i image.tar
   go install github.com/matt-mai/vapor/cmd/vaporize@latest
   ```
 
-  Or take a tarball from the release page. Go 1.27.4 or newer is needed to build
+  Or take a tarball from the release page. Go 1.27.5 or newer is needed to build
   it yourself:
 
   ```bash

@@ -258,7 +258,9 @@ testdata/e2e/run.sh
 
 Each spec is a template with `@name@` placeholders replaced by the SHA256 of a staged
 local file, so the runner pins a hash it computed from the bytes it just handed to the
-build. The staged files are copied into a `files/` directory beside each rendered spec,
+build. The two builder images share `specs/builder.yaml.in`, whose `%NAME%` placeholders
+are filled from `specs/vars/<image>.sh`: one specification renders for both
+distributions, and only the archive and package set differ. The staged files are copied into a `files/` directory beside each rendered spec,
 because an artifact `path` may not leave the spec's own directory. The runner also
 swaps the remote catalogue URL for the checked-out copy, which keeps the lock on local
 bytes instead of re-fetching Git for every image. The test certificate authority sits one
@@ -267,8 +269,8 @@ directory above each rendered spec, so `runtime-packages` names it as
 
 Local paths are the normal shape, and the suite uses them for everything it generates:
 application scripts, the test binaries and the throwaway certificates. One artifact is
-a real download — the Go toolchain in `runtime-artifact` — so the `url` path is covered
-by an actual upstream release rather than only by unit tests.
+a real download — the Go toolchain in `builder-go` — so the `url` path is covered by an
+actual upstream release rather than only by unit tests.
 
 The runner asserts behaviour that unit tests cannot: the hardened runtime images contain
 no shell and no package manager, a rebuilt `index.json` and its statements are

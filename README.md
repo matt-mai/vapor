@@ -46,7 +46,7 @@ Or take the `linux/amd64` / `linux/arm64` tarball from the release page. You nee
 Linux, network access for `vaporize lock`, and `git` only for Ubuntu images or
 Debian slices. Podman or Docker only to run what you built.
 
-Building from source needs Go 1.27.4 or newer:
+Building from source needs Go 1.27.5 or newer:
 
 ```bash
 task build          # writes bin/vaporize

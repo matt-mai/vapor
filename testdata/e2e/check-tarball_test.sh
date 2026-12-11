@@ -6,55 +6,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export ARCHIVE="$tmp/image.tar" ENGINE_LOG="$tmp/engine.log"
 export PATH="$tmp:$PATH" TMPDIR="$tmp"
-cat > "$tmp/podman" <<'SH'
-#!/bin/bash
-set -euo pipefail
-[[ $1 == --root && $3 == --runroot && $5 == --tmpdir && $7 == --storage-driver && $8 == vfs ]]
-root=$2
-shift 8
-if [ -n "${HANG_ON:-}" ] && [ "$1 $2" = "$HANG_ON" ]; then
-    # A wedged engine can ignore TERM; only the kill grace stops it.
-    trap '' TERM
-    sleep 30
-fi
-case "$1 $2" in
-    'load --input')
-        [[ $3 == "$ARCHIVE" && ! -e "$root" && -f $3 ]]
-        mkdir "$root"
-        ;;
-    'image list')
-        [[ -d $root ]]
-        printf '%064d\n' 1
-        ;;
-    'run --cidfile')
-        [[ -d $root && " $* " == *' --pull=never '* && " $* " == *' --help ' ]]
-        # No --rm: the container has to stay in the store so cleanup can remove it
-        # through its id file and E2E_KEEP_CONTAINERS can leave it for inspection.
-        if [[ " $* " == *' --rm '* ]]; then
-            echo 'the run passed --rm, so an exited container would vanish on its own' >&2
-            exit 1
-        fi
-        while [ $# -gt 0 ]; do
-            [ "$1" = --cidfile ] && printf 'tarball-container\n' > "$2"
-            shift
-        done
-        printf '%s\n' "${HELP_OUTPUT:-port to listen on}"
-        ;;
-    'rm --force')
-        echo "rm $*" >> "$ENGINE_LOG"
-        if [ "${RM_FAILS:-0}" = 1 ]; then
-            echo 'mock engine refuses to remove' >&2
-            exit 1
-        fi
-        ;;
-    'image rm')
-        echo "image rm $*" >> "$ENGINE_LOG"
-        [[ -d $root ]]
-        ;;
-    *) exit 1 ;;
-esac
-SH
-chmod +x "$tmp/podman"
+# shellcheck source=mock-engine.sh
+. "$here/mock-engine.sh"
+write_mock_engine "$tmp/podman"
 if bash "$here/check-tarball.sh" "$ARCHIVE" /usr/bin/server 'port to listen on' --help; then
     echo 'missing archive unexpectedly passed' >&2
     exit 1

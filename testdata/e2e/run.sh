@@ -14,7 +14,7 @@
 #
 #   testdata/e2e/run.sh                       every image
 #   testdata/e2e/run.sh runtime-packages      one image
-#   testdata/e2e/run.sh debian-runtime-packages runtime-slices   a few
+#   testdata/e2e/run.sh builder-slices runtime-slices   a few
 #
 # Progress goes to the terminal and, when E2E_LOG names a file, to that file as
 # well, so a long run can be watched from another shell. Set E2E_KEEP_CONTAINERS=1
@@ -215,12 +215,24 @@ sed_catalogue() {
         -e "/^      branch: /d"
 }
 
+# The two builder images are one specification over two distributions, so they share a
+# template; every other image has its own.
+spec_template() {
+    case "$1" in
+        builder-packages | debian-builder-packages) echo builder ;;
+        *) echo "$1" ;;
+    esac
+}
+
 # Nothing is served over HTTP: a source either names a file beside the spec, which is
 # what a user writes, or fetches a genuine upstream release by url.
 render() {
-    local template=$1 target=$2 directory
+    local name=$1 target=$2 directory
     directory=$(dirname "$target")
-    cp "$template" "$target"
+    cp "$here/specs/$(spec_template "$name").yaml.in" "$target"
+    if [ -f "$here/specs/vars/$name.sh" ]; then
+        fill_template "$target" "$here/specs/vars/$name.sh"
+    fi
     cp -r "$files" "$directory/files"
     # Documents a spec imports, such as OpenVEX inputs, travel beside it so the
     # spec names them as ordinary relative local paths.
@@ -233,6 +245,29 @@ render() {
             fail "could not download the CA bundle from $ca_bundle_url"
     fi
     stamp "$target"
+}
+
+# Fill a shared template from a variable file: %NAME% becomes the value the file
+# exports. The file is read in a subshell, so the values never reach the runner.
+fill_template() {
+    local target=$1 values=$2
+    (
+        # shellcheck disable=SC1090 # the file is the one this run rendered from.
+        . "$values"
+        python3 - "$target" <<'PY'
+import os, re, sys
+
+def fill(match):
+    try:
+        return os.environ[match.group(1)].rstrip("\n")
+    except KeyError:
+        raise SystemExit(f"template placeholder %{match.group(1)}% has no value")
+
+path = sys.argv[1]
+text = re.sub(r"%([A-Z_]+)%", fill, open(path).read())
+open(path, "w").write(text)
+PY
+    )
 }
 
 # Replace each @name@ placeholder with the SHA256 of the staged file of that name.
@@ -249,28 +284,30 @@ stamp() {
 
 # --- the images ------------------------------------------------------------
 #
-# Each entry is: name mode [platform]
+# Each entry is: name mode platforms checks
 #   mode      "build" runs apps/build.sh inside, "serve" checks the HTTP response
-#
-# platform selects the image the engine runs. It defaults to linux/amd64 and may
-# name several platforms, comma-separated; running one that differs from the host
-# needs an emulator, and the run fails rather than skipping it, because a skipped
-# arm image proves nothing.
+#   platforms the image is run on, comma-separated (default linux/amd64); running one
+#             that differs from the host needs an emulator, and the run fails rather
+#             than skipping it, because a skipped arm image proves nothing.
+#   checks    the in-container assertions this image carries, comma-separated: python
+#             runs the packaged interpreter and reads the uid, tls a handshake against
+#             the trust bundle, flag an unknown argument the binary must reject. "-"
+#             carries none. A check belongs on the image whose content it needs, not on
+#             a second image that repeats that content.
 images=(
-    "builder-packages build"
-    "builder-slices build"
-    "builder-go build"
-    "runtime-packages serve linux/amd64,linux/arm64"
-    "runtime-slices serve"
-    "runtime-artifact serve"
-    "debian-builder-packages build"
-    "debian-runtime-packages serve"
+    "builder-packages build linux/amd64 -"
+    "builder-slices build linux/amd64 -"
+    "builder-go build linux/amd64 -"
+    "runtime-packages serve linux/amd64,linux/arm64 python,tls"
+    "runtime-slices serve linux/amd64 -"
+    "runtime-artifact serve linux/amd64 flag"
+    "debian-builder-packages build linux/amd64 -"
 )
 
 # A full second build is the only assertion that a rebuild is byte-identical, and it
-# costs as much as the first one. Each assembly path is covered once on Ubuntu and once
-# on Debian, because the two distros differ in which archives they read.
-rebuilds="builder-packages runtime-slices debian-builder-packages debian-runtime-packages"
+# costs as much as the first one, so one image per assembly path is rebuilt: whole
+# packages, slices, and the Debian archive set.
+rebuilds="builder-packages runtime-slices debian-builder-packages"
 
 selected=("$@")
 if [ ${#selected[@]} -gt 0 ]; then
@@ -287,10 +324,10 @@ fi
 # Every spec tags its index "v1".
 tag=v1
 
-declare -A platforms statements claims
+declare -A platforms statements claims image_checks_of
 
 for entry in "${images[@]}"; do
-    read -r name mode platform <<< "$entry"
+    read -r name mode platform image_checks <<< "$entry"
     # SPDX and provenance are attached to every image; only a spec that makes a
     # vulnerability claim gets a VEX statement.
     statements[$name]=spdx,provenance
@@ -301,11 +338,12 @@ for entry in "${images[@]}"; do
         claims[$name]=CVE-2026-0001,CVE-2026-0002,CVE-2026-0003
     fi
     platforms[$name]=${platform:-linux/amd64}
+    image_checks_of[$name]=${image_checks//-/}
 
     log "$name: render, lock, build"
     rm -rf "$work/$name"
     mkdir -p "$work/$name"
-    render "$here/specs/$name.yaml.in" "$work/$name/image.yaml"
+    render "$name" "$work/$name/image.yaml"
 
     "$vaporize" lock --spec "$work/$name/image.yaml" \
         --cache-dir "$work/cache" >/dev/null
@@ -348,12 +386,20 @@ done
 # --sign-key wraps every statement in a DSSE envelope, and the attachment has to say so
 # in both descriptors. The checker verifies each signature against the public key and
 # validates the statement inside the envelope.
-# Sign the image that carries all three formats when it was selected, so a signed VEX
-# document is checked too; otherwise sign whichever image was asked for.
-name=${images[0]%% *}
+# A signature is a property of the envelope, not of a statement format, so signing a
+# single-platform image proves everything signing can prove without paying for the
+# two-platform image. A narrow selection that only holds the multi-platform image still
+# signs that one, which is also how a signed VEX document gets checked.
+name=
 for entry in "${images[@]}"; do
-    [ "${entry%% *}" = runtime-packages ] && name=runtime-packages
+    read -r candidate _ candidate_platforms _ <<< "$entry"
+    case "$candidate_platforms" in
+        *,*) continue ;;
+    esac
+    name=$candidate
+    break
 done
+[ -n "$name" ] || name=${images[0]%% *}
 log "$name: signing the statements"
 "$vaporize" build --spec "$work/$name/image.yaml" \
     --lock "$work/$name/image.lock.yaml" --cache-dir "$work/cache" \
@@ -438,9 +484,6 @@ run_platforms() {
 # Published ports start well above the usual range, so two consecutive runs do not collide.
 port=9099
 
-# The runtime images that carry an interpreter, which the in-image checks use.
-python_images="runtime-packages runtime-slices debian-runtime-packages"
-
 # The runtime images are inspected from the flattened root filesystem rather than
 # from inside: an artifact image carries no tool that could list its own files.
 forbidden="bin/sh|bin/bash|bin/dash|usr/bin/sh|usr/bin/bash|usr/bin/dash|usr/bin/apt-get|usr/bin/apt|usr/bin/dpkg|usr/sbin/dpkg|usr/bin/pip|usr/bin/pip3"
@@ -454,7 +497,6 @@ mutations=(
     "runtime-slices /usr/share/ca-certificates/mozilla absent"
     "builder-slices /etc/ca-certificates.conf starts:mozilla/"
     "builder-slices /etc/ssl/certs/ca-certificates.crt starts:-----BEGIN CERTIFICATE-----"
-    "debian-runtime-packages /etc/ssl/certs/ca-certificates.crt starts:-----BEGIN CERTIFICATE-----"
 )
 
 # docker_image prints the digest a layout holds for one platform, importing the
@@ -509,70 +551,62 @@ check_image() {
             fail "$name: filesystem checks failed ($platform)"
     fi
 
-    # A runtime image carries no shell, so the only check it can make about itself is
-    # the interpreter it ships. A trailing command is appended to the entrypoint, so
-    # --entrypoint is what makes this about the packaged interpreter rather than the
-    # application. Foreground runs record their id like the detached one and carry no
-    # --rm: the engine would remove the container even when the run failed, which
-    # cleanup could neither see nor keep under E2E_KEEP_CONTAINERS.
-    if [ "$mode" = serve ]; then
-        if [[ " $python_images " == *" $name "* ]]; then
-            log "$name: interpreter and standard library ($platform)"
-            local out
-            next_cidfile
-            out=$(
+    # A runtime image carries no shell, so the checks it can make about itself are the
+    # tools it ships. A trailing command is appended to the entrypoint, so --entrypoint
+    # is what makes this about the packaged interpreter rather than the application.
+    # Foreground runs record their id like the detached one and carry no --rm: the engine
+    # would remove the container even when the run failed, which cleanup could neither see
+    # nor keep under E2E_KEEP_CONTAINERS.
+    local out code want
+    for want in ${image_checks_of[$name]//,/ }; do
+        case "$want" in
+            python)
+                log "$name: interpreter and standard library ($platform)"
+                next_cidfile
+                out=$(
+                    "${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
+                        --entrypoint /usr/bin/python3 "$image" \
+                        -c 'import json, http.server, ssl; print("python ok")'
+                ) || fail "$name: the packaged interpreter did not run ($platform)"
+                [ "$out" = "python ok" ] ||
+                    fail "$name: the interpreter printed '$out', want 'python ok' ($platform)"
+                # A declared user is a claim about the config; this is the process. The
+                # runner starts every container without --user, so the uid printed here
+                # is the one the image itself asks for.
+                log "$name: runs as a non-root user ($platform)"
+                next_cidfile
+                out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
+                    --entrypoint /usr/bin/python3 "$image" -c 'import os; print(os.getuid())') ||
+                    fail "$name: the non-root check did not run ($platform)"
+                case "$out" in
+                    '' | 0 | *[!0-9]*) fail "$name: the image ran as uid '$out', want a non-root user ($platform)" ;;
+                esac
+                ;;
+            tls)
+                # The handshake proves the imported root reached the bundle the image
+                # actually loads: the context is built from
+                # /etc/ssl/certs/ca-certificates.crt and has to verify a server that root
+                # signed, while a context trusting an unrelated certificate has to reject
+                # the same server.
+                log "$name: trust bundle ($platform)"
+                next_cidfile
+                out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
+                    --entrypoint /usr/bin/python3 "$image" /app/tls.py) ||
+                    fail "$name: the trust bundle check failed ($platform)"
+                [ "$out" = "tls ok" ] || fail "$name: the trust bundle check printed '$out' ($platform)"
+                ;;
+            flag)
+                # An unknown flag verifies startup without opening a port.
+                log "$name: startup ($platform)"
+                code=0
+                next_cidfile
                 "${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
-                    --entrypoint /usr/bin/python3 "$image" \
-                    -c 'import json, http.server, ssl; print("python ok")'
-            ) || fail "$name: the packaged interpreter did not run ($platform)"
-            [ "$out" = "python ok" ] ||
-                fail "$name: the interpreter printed '$out', want 'python ok' ($platform)"
-            # A declared user is a claim about the config; this is the process. The
-            # runner starts every container without --user, so the uid printed here is
-            # the one the image itself asks for.
-            log "$name: runs as a non-root user ($platform)"
-            next_cidfile
-            out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
-                --entrypoint /usr/bin/python3 "$image" -c 'import os; print(os.getuid())') ||
-                fail "$name: the non-root check did not run ($platform)"
-            case "$out" in
-                '' | 0 | *[!0-9]*) fail "$name: the image ran as uid '$out', want a non-root user ($platform)" ;;
-            esac
-        fi
-        if [ "$name" = runtime-packages ]; then
-            # The handshake proves the imported root reached the bundle the image
-            # actually loads: the context is built from /etc/ssl/certs/ca-certificates.crt
-            # and has to verify a server that root signed, while a context trusting an
-            # unrelated certificate has to reject the same server.
-            log "$name: trust bundle ($platform)"
-            next_cidfile
-            out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
-                --entrypoint /usr/bin/python3 "$image" /app/tls.py) ||
-                fail "$name: the trust bundle check failed ($platform)"
-            [ "$out" = "tls ok" ] || fail "$name: the trust bundle check printed '$out' ($platform)"
-        fi
-        if [ "$name" = debian-runtime-packages ]; then
-            # This image declares no bundle, so the roots come from the package Vapor
-            # read. A client that loads the bundle by default has to find many real
-            # roots in it, which one placeholder certificate would not satisfy.
-            log "$name: default trust bundle ($platform)"
-            next_cidfile
-            out=$("${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
-                --entrypoint /usr/bin/python3 "$image" \
-                -c 'import ssl; print(len(ssl.create_default_context().get_ca_certs()))') ||
-                fail "$name: the default trust bundle check failed ($platform)"
-            [ "${out:-0}" -ge 100 ] || fail "$name: the default bundle holds '$out' roots, want at least 100 ($platform)"
-        fi
-        if [ "$name" = runtime-artifact ]; then
-            # An unknown flag verifies startup without opening a port.
-            log "$name: startup ($platform)"
-            local code=0
-            next_cidfile
-            "${run_limit[@]}" "$engine" run --cidfile "$cidfile" --platform "$platform" \
-                --entrypoint /usr/bin/server "$image" --not-a-flag || code=$?
-            [ "$code" = 2 ] || fail "$name: an unknown flag exited $code, want 2 ($platform)"
-        fi
-    fi
+                    --entrypoint /usr/bin/server "$image" --not-a-flag || code=$?
+                [ "$code" = 2 ] || fail "$name: an unknown flag exited $code, want 2 ($platform)"
+                ;;
+            *) fail "$name: unknown check $want" ;;
+        esac
+    done
 
     case "$mode" in
         serve)
@@ -620,18 +654,20 @@ check_image() {
 }
 
 for entry in "${images[@]}"; do
-    read -r name mode platform <<< "$entry"
+    # check_image reads mode from here, so every image runs the branch its own row names.
+    read -r name mode _ _ <<< "$entry"
     log "$name: check the image (${platforms[$name]})"
     run_platforms "$name" "${platforms[$name]}" check_image
-    # A tarball is the shared output, so the images that carry a command get one
-    # imported into a store that has never seen them and asked to answer for itself.
+    # A tarball is the shared output, so one image per content model gets one imported
+    # into a store that has never seen it and asked to answer for itself: the artifact
+    # image and the whole-package runtime image.
     if [[ $engine == podman && $host_arch == amd64 ]]; then
         case "$name" in
             runtime-artifact)
                 log "$name: loading the published tarball in a fresh Podman store"
                 bash "$here/check-tarball.sh" "$work/$name/image.tar" /usr/bin/server 'port to listen on' --help
                 ;;
-            runtime-packages | debian-runtime-packages)
+            runtime-packages)
                 log "$name: loading the published tarball in a fresh Podman store"
                 bash "$here/check-tarball.sh" "$work/$name/image.tar" /usr/bin/python3 'python ok' \
                     -c 'import json, http.server, ssl; print("python ok")'

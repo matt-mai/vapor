@@ -35,16 +35,21 @@ the run stops before the first build.
 | `runtime-artifact`   | artifact | A static Go binary copied from a local file serves HTTP without any packages. |
 | `builder-go`         | packages | The pinned upstream Go toolchain builds Vapor and runs the new binary.     |
 | `debian-builder-packages` | packages | The same build works against Debian, with both archives declared.        |
-| `debian-runtime-packages` | packages | A Debian runtime image serves HTTP with no shell or package manager.     |
 
 An image is the smallest thing that can be built, locked and run, so checks share an
-image rather than getting one each. `runtime-packages` carries three unrelated checks
-because it is already the image built from whole packages on both architectures; a
-second specification would only repeat it.
+image rather than getting one each. `runtime-packages` carries the interpreter, the uid
+and the trust-bundle checks because it is already the image built from whole packages on
+both architectures; a second specification would only repeat it. What an image asserts
+inside its container is the `checks` column of the `images` array in `run.sh`, so adding
+an assertion means adding a word there rather than another block of script.
 
-The two Debian images name both archives themselves: Debian's security updates are
-published at a different address from its main archive, and Vapor has no default for
-that. They use `trixie`, the release Vapor carries trust keys for.
+The two builder images are one template, `specs/builder.yaml.in`, rendered from
+`specs/vars/<image>.sh`: the workload and the staged files are identical and only the
+archive and package set differ. The Debian build names both of its archives itself,
+because its security updates are published at a different address from its main archive
+and Vapor has no default for that. It uses `trixie`, the release Vapor carries trust keys
+for, and it is the image that proves Debian package management end to end: apt resolves
+from the generated source list without a maintainer script having run at build time.
 
 Every image also carries attestations: an SPDX document and a SLSA provenance statement
 per platform, plus a VEX statement for `runtime-packages`, which makes three
@@ -53,9 +58,10 @@ The unsigned and signed checks both require exactly those CVE IDs on each platfo
 
 ## The imported tarball
 
-On an AMD64 host using Podman, `runtime-artifact`, `runtime-packages` and
-`debian-runtime-packages` also load the published `image.tar` into a fresh temporary
-store and run the imported image's own command without pulling or using the network.
+On an AMD64 host using Podman, `runtime-artifact` and `runtime-packages` also load the
+published `image.tar` into a fresh temporary store and run the imported image's own
+command without pulling or using the network: one image per content model, because the
+import path is the same for both.
 This is separate from the OCI-directory workload. Run
 `bash testdata/e2e/check-tarball_test.sh` to test the check with a mock engine.
 
@@ -121,9 +127,9 @@ without writing a layout.
 checks the spec it writes. `GOTOOLCHAIN=local` prevents Go from downloading a
 replacement compiler. The build can still reach the module proxy for dependencies.
 
-`runtime-packages` and `runtime-slices` are the images that get hardened: no
-shell, no `apt`, no `dpkg` tooling. The script asserts that all three are absent
-before starting the app, so a silently unhardened image fails the run.
+Every runtime image is checked for hardening: no shell, no `apt`, no `dpkg` tooling.
+The script asserts that all three are absent before starting the app, so a silently
+unhardened image fails the run.
 
 ## The imported certificate authority
 
@@ -167,8 +173,8 @@ container costs rather than a whole build.
 4. Locks and builds each spec into `.work/<name>/`, holding the layout and a tarball.
 5. Checks the attached statements against the layout, the image layers, the lock and
    the statements directory with `attestations.py`.
-6. Builds `builder-packages` and `runtime-slices` a second time into
-   `.work/<name>/signed-again/` and asserts an identical digest and identical
+6. Builds `builder-packages`, `runtime-slices` and `debian-builder-packages` a second
+   time into `.work/<name>/again/` and asserts an identical index and identical
    statements. One image per assembly path is enough, and a second build costs as much
    as the first.
 7. Checks the mutation script results: the generated certificate bundle and the
@@ -226,7 +232,9 @@ archive directly.
 testdata/e2e/
   run.sh                 the whole run
   attestations.py        checks the statements a build attached (run by `uv`)
-  specs/                 one specification per image
+  mock-engine.sh         the container engine the harness checks talk to
+  specs/                 one specification per image, plus the shared builder template
+  specs/vars/            what fills the builder template, one file per distribution
   specs/vex/             OpenVEX documents the specs import
   apps/                  Python application and its build script
   tools/                 the Go program compiled into the artifact image

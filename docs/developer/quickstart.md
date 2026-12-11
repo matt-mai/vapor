@@ -20,7 +20,7 @@ change. It takes about ten minutes.
 
 ## What you need
 
-- Go 1.27.4 or newer. The module names that toolchain, so an older Go will
+- Go 1.27.5 or newer. The module names that toolchain, so an older Go will
   refuse to build it.
 - [Task](https://taskfile.dev) for the project shortcuts. Every command below
   also works if you type the underlying Go command yourself.

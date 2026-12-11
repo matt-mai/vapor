@@ -77,7 +77,7 @@ After bigger changes that could affect the entire application workflow, run eith
 targeted or the full end-to-end suite. The e2e suite builds real images from live
 archives, so it needs the network and a container engine, and the whole set takes
 about twenty minutes. `task test:e2e` runs everything; `task test:e2e <name>` runs
-only the named images (`runtime-packages`, `debian-runtime-packages`, ...). A single
+only the named images (`runtime-packages`, `debian-builder-packages`, ...). A single
 run is bounded: each container invocation has a timeout and a failed run removes its
 own containers, so a hang fails instead of blocking. Watch a run in progress with
 `E2E_LOG=/tmp/e2e.log`, which tees every step with a timestamp. Never wait on the

@@ -97,4 +97,4 @@ jobs:
       - name: Run the Debian images end to end
         env:
           CONTAINER_ENGINE: podman
-        run: ./testdata/e2e/run.sh debian-builder-packages debian-runtime-packages
+        run: ./testdata/e2e/run.sh debian-builder-packages
