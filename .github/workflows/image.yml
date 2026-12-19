@@ -29,6 +29,10 @@ jobs:
         run: |
           go build -o "$HOME/.local/bin/vaporize" ./cmd/vaporize
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # Same AppArmor restriction as the ci test job: the mutation sandbox needs
+      # unprivileged user namespaces, which Ubuntu 24.04+ runners deny by default.
+      - name: Allow the unprivileged user namespaces the sandbox needs
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io

@@ -94,6 +94,10 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           sudo apt-get update
           sudo apt-get install -y podman
+      # Same AppArmor restriction as the test job above: vaporize build spawns the
+      # mutation sandbox, which needs unprivileged user namespaces.
+      - name: Allow the unprivileged user namespaces the sandbox needs
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run the Debian images end to end
         env:
           CONTAINER_ENGINE: podman
